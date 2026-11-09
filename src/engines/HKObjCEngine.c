@@ -158,8 +158,6 @@ hk_mutation_state_t hk_objc_commit(const hk_objc_runtime_t *rt,
         a.kind = HK_ARTIFACT_OBJC_METHOD_CHANGE;
         a.state = HK_ARTIFACT_COMMITTED;
         a.effects = HK_EFFECT_OBJC_METADATA_MUTATION;
-        a.engine_id.data = "objc";
-        a.engine_id.length = 4;
         a.original_pointer = original;
         a.replacement_pointer = replacement;
         // Reversibility is a per-artifact fact here, not a per-engine one, and

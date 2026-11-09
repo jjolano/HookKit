@@ -7,11 +7,13 @@
 #include <string.h>
 
 #include "../internal/HKPointerAuth.h"
+#include "HKEngineScope.h"
 
-static hk_engine_capabilities_t reloc_describe(void) {
+static hk_engine_capabilities_t reloc_capabilities(const char *engine_id,
+                                                   bool dynamic_page) {
     hk_engine_capabilities_t caps;
     memset(&caps, 0, sizeof(caps));
-    caps.engine_id = "inline-relocating";
+    caps.engine_id = engine_id;
     caps.backend_group = "HookKit";
     caps.display_name = "HookKit";
     caps.target_kinds = HK_TARGET_KIND_BIT(HK_TARGET_FUNCTION_ADDRESS);
@@ -22,24 +24,21 @@ static hk_engine_capabilities_t reloc_describe(void) {
     caps.minimum_ios_version = HK_ENGINE_IOS_VERSION(15, 0, 0);
     caps.achievable_reach = HK_REACH_ENTRYPOINT |
                             HK_REACH_EXACT_IMAGE_SCOPE;
-    caps.exact_image_scope_targets = HK_TARGET_KIND_BIT(HK_TARGET_FUNCTION_ADDRESS);
-    // All three, and that is the whole reason this engine exists alongside the
-    // terminal one: it preserves the displaced prologue in a trampoline, so
-    // the original stays reachable in every form a request can ask for.
+    caps.exact_image_scope_targets =
+        HK_TARGET_KIND_BIT(HK_TARGET_FUNCTION_ADDRESS);
     caps.original_requirements = HK_ORIGINAL_REQ_ALL;
-    // The page is obtained and sealed during preparation; only the entry is
-    // changed during commit. Keeping the phases separate is what lets the
-    // router honor a no-dynamic-memory request before any target mutation.
-    caps.prepare_effects = HK_EFFECT_EXECUTABLE_ALLOCATION |
-                           HK_EFFECT_STATIC_CONTINUATION_USE;
-    // The continuation artifact is published with the commit report, so
-    // retain the resource effect in this upper bound as well as the target
-    // mutation. The prepare declaration is what makes pre-commit routing
-    // constraints enforceable.
+    caps.prepare_effects = HK_EFFECT_STATIC_CONTINUATION_USE;
     caps.commit_effects = HK_EFFECT_TARGET_TEXT_MUTATION |
-                          HK_EFFECT_EXECUTABLE_ALLOCATION |
                           HK_EFFECT_STATIC_CONTINUATION_USE;
+    if (dynamic_page) {
+        caps.prepare_effects |= HK_EFFECT_EXECUTABLE_ALLOCATION;
+        caps.commit_effects |= HK_EFFECT_EXECUTABLE_ALLOCATION;
+    }
     return caps;
+}
+
+static hk_engine_capabilities_t reloc_describe(void) {
+    return reloc_capabilities("inline-relocating", true);
 }
 
 // Each refusal is a distinct diagnosis. Messages are literals, per the diag
@@ -86,13 +85,9 @@ static hk_prepare_result_t reloc_prepare_one_ctx_status(void *engine_ctx,
     // address is not in the image the request named, reading its prologue is
     // already reading the wrong memory, and allocating for it would leak a
     // page for a hook that was never going to happen.
-    hk_image_scope_status_t scope =
-        hk_image_scope_check(ctx->catalog, &addr->expected_image,
-                             addr->expected_uuid_present, addr->expected_uuid,
-                             target_address);
-    if (scope != HK_IMAGE_SCOPE_OK && scope != HK_IMAGE_SCOPE_NO_CATALOG) {
-        out_diag->error_code = HK_RELOC_DIAG_IMAGE_SCOPE_BASE + (int64_t)scope;
-        out_diag->error_message = hk_image_scope_describe(scope);
+    if (!hk_engine_check_address_scope(
+            ctx->catalog, &addr->expected_image, addr->expected_uuid_present,
+            addr->expected_uuid, target_address, out_diag)) {
         return HK_PREPARE_FAILED;
     }
 
@@ -119,7 +114,7 @@ static hk_prepare_result_t reloc_prepare_one_ctx_status(void *engine_ctx,
     // concurrently executing. The page is reclaimed on the way out: refusing
     // must not leak what preparing allocated.
     if (!plan->atomic_entry_patch && !ctx->allow_non_atomic_entry_patch) {
-        out_diag->error_code = HK_RELOC_DIAG_NON_ATOMIC_PATCH;
+        out_diag->error_code = HK_ENGINE_DIAG_NON_ATOMIC_PATCH;
         out_diag->error_message =
             "entry patch would not be a single aligned store; a thread could enter the function part-patched";
         if (ctx->free_page && plan->trampoline) {
@@ -132,9 +127,8 @@ static hk_prepare_result_t reloc_prepare_one_ctx_status(void *engine_ctx,
     // Keep the caller's callable pointer, including PAC, separate from the
     // stripped branch destination used to emit instructions.
     plan->replacement = (uintptr_t)spec->replacement;
-    out_diag->observed_effects = plan->mapping.kind == HK_MAPPING_STATIC_HOOKKIT_SECTION
-        ? HK_EFFECT_STATIC_CONTINUATION_USE
-        : HK_EFFECT_EXECUTABLE_ALLOCATION;
+    out_diag->observed_effects =
+        hk_effect_for_mapping_kind(plan->mapping.kind);
     *out_prepared = plan;
     return HK_PREPARE_OK;
 }
@@ -210,38 +204,12 @@ static void reloc_release_prepared(void *engine_ctx, void *prepared) {
     free(prepared);
 }
 
-// The static variant: same mechanism, different declaration. See the header
-// for why the seams -- not this function -- are what make it true.
+// The static variant: same mechanism, different declaration.
 static hk_engine_capabilities_t static_describe(void) {
-    hk_engine_capabilities_t caps;
-    memset(&caps, 0, sizeof(caps));
-    caps.engine_id = "inline-static";
-    caps.backend_group = "HookKit";
-    caps.display_name = "HookKit";
-    caps.target_kinds = HK_TARGET_KIND_BIT(HK_TARGET_FUNCTION_ADDRESS);
-    caps.architectures = HK_ENGINE_ARCHITECTURE_ARM64 |
-                         HK_ENGINE_ARCHITECTURE_ARM64E;
-    caps.certified_architectures = HK_ENGINE_ARCHITECTURE_ARM64 |
-                                   HK_ENGINE_ARCHITECTURE_ARM64E;
-    caps.minimum_ios_version = HK_ENGINE_IOS_VERSION(15, 0, 0);
-    caps.achievable_reach = HK_REACH_ENTRYPOINT |
-                            HK_REACH_EXACT_IMAGE_SCOPE;
-    caps.exact_image_scope_targets = HK_TARGET_KIND_BIT(HK_TARGET_FUNCTION_ADDRESS);
-    caps.original_requirements = HK_ORIGINAL_REQ_ALL;
-    // The entry patch, and NOTHING else. No HK_EFFECT_EXECUTABLE_ALLOCATION:
-    // the slot was executable before the process ran a line of hook code.
-    // HK_EFFECT_STATIC_CONTINUATION_USE says which kind of continuation this
-    // is, and is separately forbiddable -- a caller can refuse static
-    // continuations without refusing dynamic ones, and vice versa.
-    caps.prepare_effects = HK_EFFECT_STATIC_CONTINUATION_USE;
-    caps.commit_effects = HK_EFFECT_TARGET_TEXT_MUTATION |
-                          HK_EFFECT_STATIC_CONTINUATION_USE;
-    return caps;
+    return reloc_capabilities("inline-static", false);
 }
 
 static const hk_engine_vtable_t g_static_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = static_describe,
     // Deliberately the SAME functions as the dynamic vtable below. If these
     // ever diverge, the two have stopped being one mechanism and the header's
@@ -258,8 +226,6 @@ const hk_engine_vtable_t *hk_static_inline_vtable(void) {
 }
 
 static const hk_engine_vtable_t g_reloc_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = reloc_describe,
     .prepare_one_ctx_status = reloc_prepare_one_ctx_status,
     .commit_one_ctx = reloc_commit_one_ctx,

@@ -45,7 +45,7 @@ typedef struct {
     uintptr_t base;      // start of the caller-supplied executable region
     size_t slot_size;    // bytes per slot; must be >= what the engine needs
     unsigned slot_count; // <= HK_STATIC_POOL_MAX_SLOTS
-    uint64_t used;       // one bit per slot
+    uint64_t used;
 } hk_static_pool_t;
 
 // Initialises a pool over [base, base + slot_size*slot_count). Returns false

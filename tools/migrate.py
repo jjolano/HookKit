@@ -2,7 +2,7 @@
 """
 migrate.py — migrate a generic Logos/Substrate tweak to HookKit.
 
-Substrate / substitute / libhooker / ElleKit raw calls → HookKit via HookKitCompat.h.
+Substrate / substitute / libhooker / ElleKit raw calls → manual HookKit C 3.0 port.
 %hook / %orig → HookKit via hookkit Logos generator (no source change, just Makefile).
 
 Idempotent. Dry-run by default.
@@ -19,8 +19,6 @@ import re
 import sys
 from pathlib import Path
 
-COMPAT_HEADER = "HookKit/HookKitCompat.h"
-COMPAT_IMPORT = f"#import <{COMPAT_HEADER}>"
 MAKE_FRAMEWORK = "Tweak_EXTRA_FRAMEWORKS += HookKit"
 # Theos expects per-instance variant: <instance>_EXTRA_FRAMEWORKS
 MAKE_FRAMEWORK_RE = re.compile(r'^\s*\w+_EXTRA_FRAMEWORKS\s*\+=.*HookKit', re.M)
@@ -48,12 +46,6 @@ def scan_file(p: Path):
     except Exception:
         return {}
     return {k: len(rx.findall(t)) for k, rx in PATTERNS.items() if rx.search(t)}
-
-def has_compat_import(p: Path):
-    try:
-        return COMPAT_HEADER in p.read_text()
-    except Exception:
-        return False
 
 def has_makefile_hookkit(p: Path):
     try:
@@ -83,7 +75,7 @@ def check(paths):
         else:
             # source files
             if any(k in counts for k in ("MSHookFunction","MSHookMessageEx","MSHookMemory","substitute_hook","LHHookFunctions","LBHookMessage","LHPatchMemory")):
-                print(f"  → needs HookKitCompat.h: {has_compat_import(p)}")
+                print("  → manual C 3.0 port required (no compat shim)")
             if "%hook" in counts:
                 print(f"  → needs generator=hookkit")
     if not overall:
@@ -113,39 +105,14 @@ def apply(paths):
                 p.write_text(text)
             continue
 
-        # Source: add Compat import before first substrate/substitute/libhooker import, or after Foundation
+        # Source: raw provider calls need a manual C 3.0 port; there is no
+        # compatibility shim to insert.
         counts = scan_file(p)
         needs_compat = any(k in counts for k in ("MSHookFunction","MSHookMessageEx","MSHookMemory","substitute_hook","LHHookFunctions","LBHookMessage","LHPatchMemory"))
-        if needs_compat and not has_compat_import(p):
-            # Find insertion point
-            inserted = False
-            for rx in (PATTERNS["substrate.h"], PATTERNS["substitute.h"], PATTERNS["libhooker.h"]):
-                m = rx.search(text)
-                if m:
-                    pos = m.start()
-                    text = text[:pos] + COMPAT_IMPORT + "\n" + text[pos:]
-                    print(f"{p}: inserted {COMPAT_IMPORT} before provider import")
-                    inserted = True
-                    break
-            if not inserted:
-                # fallback: after first #import <Foundation...>
-                m = re.search(r'#\s*(import|include)\s*[<"]Foundation', text)
-                if m:
-                    end = text.find("\n", m.end()) + 1
-                    text = text[:end] + COMPAT_IMPORT + "\n" + text[end:]
-                    print(f"{p}: inserted {COMPAT_IMPORT} after Foundation")
-                    inserted = True
-            if not inserted:
-                # top
-                text = COMPAT_IMPORT + "\n" + text
-                print(f"{p}: inserted {COMPAT_IMPORT} at top")
-            p.write_text(text)
-        elif needs_compat:
-            print(f"{p}: already has {COMPAT_HEADER}")
-        else:
-            # pure %hook tweak — no source change needed
-            if "%hook" in counts:
-                print(f"{p}: pure Logos tweak — no source change, Makefile handles it")
+        if needs_compat:
+            print(f"{p}: manual C 3.0 port required (no compat shim)")
+        elif "%hook" in counts:
+            print(f"{p}: pure Logos tweak — no source change, Makefile handles it")
     return 0
 
 def revert(paths):
@@ -161,12 +128,6 @@ def revert(paths):
                 p.write_text(text)
                 print(f"{p}: removed HookKit Makefile lines")
             continue
-        if COMPAT_HEADER in text:
-            # remove the import line we added
-            text = re.sub(r'^.*HookKitCompat\.h.*\n?', '', text, flags=re.M)
-            if text != orig:
-                p.write_text(text)
-                print(f"{p}: removed {COMPAT_HEADER}")
     return 0
 
 def collect_all():

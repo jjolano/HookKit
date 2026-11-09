@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "HKEngineScope.h"
+
 // A prepared memory patch needs the resolved address at commit as well as the
 // engine's plan -- resolving it twice would let an image-relative target land
 // somewhere else if the context moved in between.
@@ -86,14 +88,10 @@ static hk_prepare_result_t memory_prepare_one_ctx_status(void *engine_ctx,
     // requirement. Checked BEFORE the region is read: if the address is not in
     // the image the request named, reading it is already reading the wrong
     // memory.
-    if (mem->address_is_image_relative) {
-        hk_image_scope_status_t scope =
-            hk_image_scope_check(ctx->catalog, &mem->base_image, false, NULL, address);
-        if (scope != HK_IMAGE_SCOPE_OK && scope != HK_IMAGE_SCOPE_NO_CATALOG) {
-            out_diag->error_code = HK_MEMORY_DIAG_IMAGE_SCOPE_BASE + (int64_t)scope;
-            out_diag->error_message = hk_image_scope_describe(scope);
-            return HK_PREPARE_FAILED;
-        }
+    if (hk_engine_target_has_image_scope(spec) &&
+        !hk_engine_check_address_scope(ctx->catalog, &mem->base_image, false,
+                                       NULL, address, out_diag)) {
+        return HK_PREPARE_FAILED;
     }
 
     prepared_patch_t *p = malloc(sizeof(*p));
@@ -107,7 +105,7 @@ static hk_prepare_result_t memory_prepare_one_ctx_status(void *engine_ctx,
                                                   &p->plan);
     hk_prepare_result_t result = memory_classify(st, out_diag);
     if (result != HK_PREPARE_OK) {
-        free(p);  // nothing reserved on any non-OK status
+        free(p);
         return result;
     }
     *out_prepared = p;
@@ -155,8 +153,6 @@ static void memory_release_prepared(void *engine_ctx, void *prepared) {
 }
 
 static const hk_engine_vtable_t g_memory_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = memory_describe,
     .prepare_one_ctx_status = memory_prepare_one_ctx_status,
     .commit_one_ctx = memory_commit_one_ctx,

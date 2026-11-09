@@ -33,7 +33,6 @@ extern "C" {
 // Image-scope refusals are reported with codes offset past
 // hk_mempatch_status_t so a caller reading error_code can tell them apart
 // without a second field.
-#define HK_MEMORY_DIAG_IMAGE_SCOPE_BASE 100
 
 // Registered as the engine context; caller-owned and not copied, so it must
 // outlive the runtime it is registered with.

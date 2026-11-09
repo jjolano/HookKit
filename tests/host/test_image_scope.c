@@ -7,6 +7,7 @@
 // real decision path, not a stand-in for it.
 
 #include <assert.h>
+#include "test_fixtures.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,9 +21,6 @@
 #define IMG_SIZE 0x200u
 #define HDR      32u
 #define SEG_CMD  72u   // sizeof(segment_command_64)
-
-static void put_u32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, sizeof(v)); }
-static void put_u64(uint8_t *b, size_t off, uint64_t v) { memcpy(b + off, &v, sizeof(v)); }
 
 // Builds an image whose __TEXT is [vmaddr, vmaddr+vmsize).
 static uint8_t *build_image(uint64_t vmaddr, uint64_t vmsize) {

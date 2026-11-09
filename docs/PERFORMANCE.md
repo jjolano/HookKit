@@ -31,12 +31,12 @@ The change is resource lifetime and mutation safety, not routing speed:
 | Plan routing (`HKPlan.c`) | Each hook evaluates discovery, operation analysis, reach, original requirements, constraints, install context and platform. Preferred reach then route rank win; registration order breaks ties. Prepared state retains the selected engine/context. | Preserve ordering and fresh discovery, including future calls after a provider becomes available. |
 | Provider discovery (`HKRuntime.c`, `HKProviderVtable.c`) | Dobby is linked; Gum/ElleKit file preflights already have process caches. Substitute checks loaded function pointers and live `dlsym` before its file cache. Preparation activates providers separately. | No additional positive or negative cache. Linux fake-provider timings do not measure dyld, signature checks, vendor initialization, or vendor allocation. |
 | Native terminal, memory, ObjC adapters | One prepared heap object per operation, freed on failure/release. Core instruction/byte/pointer capture is embedded; no owned executable continuation in these adapters. | No speculative pooling. |
-| Rebind adapter/engine | Single-image plan or catalog-sized flexible bundle, with embedded per-image site arrays. Bundle release frees one allocation. Existing bounded caches: 4 file views, 8 symbol entries, 256 cache-patch entries; eviction releases owned paths/symbols/file mappings. | Potential bundle over-reservation needs a representative importer workload before redesign. Existing caches and slot revalidation remain unchanged. |
+| Rebind adapter/engine | One flexible bundle (single entry for a pinned image, catalog-sized otherwise), with embedded per-image site arrays. Bundle release frees one allocation. Existing bounded caches: 4 file views, 8 symbol entries, 256 cache-patch entries; eviction releases owned paths/symbols/file mappings. | Potential bundle over-reservation needs a representative importer workload before redesign. Existing caches and slot revalidation remain unchanged. |
 | Swift surface | Separate prepare/commit API, not the plan engine registry. One prepared metadata/slot object; release frees it, not executable code. | Allocation unchanged. Explicitly compare the pointer-write result to COMPLETE; any non-NONE attempt consumes the prepared slot plan so it cannot be retried. |
 | Provider adapter | One prepared object with embedded optional relocation plan. Native provider continuations are vendor-owned. Hybrid release already frees only before `provider_called`; provider failure after invocation is UNKNOWN and retains backing. | Preserve this boundary; do not apply native `activated` state to the provider-owned write path. |
 | Relocating/static adapters | One prepared object plus a page or pool slot; release previously freed only the object even when commit never ran. | Fix the demonstrated unactivated backing retention. |
 | Artifact ledger/report/snapshot | Stack-built engine artifacts are deep-copied into one packed payload per artifact; item arrays grow geometrically. Reports, runtime/process ledgers and snapshots own independent copies. Installed records and process artifacts intentionally outlive plans. | Preserve independent snapshots, accounting and process lifetime. No shared-payload reference counting or redundant packing work. |
-| Core plan allocations | Stable hook/domain objects, deep-copied request fields and canonical target keys; phase result arrays/reports; grouped-operation arrays; existing linear common-case commit ordering with general dependency ordering fallback. | No new index, cache, or ABI/layout refactor. |
+| Core plan allocations | Stable hook/domain objects, deep-copied request fields and canonical target keys; phase result arrays/reports; existing linear common-case commit ordering with general dependency ordering fallback. | No new index, cache, or ABI/layout refactor. |
 
 ## Publication Proof
 
@@ -45,7 +45,7 @@ All repository callers of `hk_reloc_prepare`,
 
 1. `HKRelocInlineVtable.c` is the only production caller of native
    `hk_reloc_prepare`/`hk_reloc_commit`. Both relocating and static vtables use
-   the same prepare/commit/release callbacks. Their grouped callbacks are NULL.
+   the same single-operation prepare/commit/release callbacks.
 2. Prepare writes/seals backing, but does not modify the target. Core
    `hk_hook_inspect_prepared_continuation` copies descriptive metadata, not an
    installed original slot. `HKEngineInternal.h` explicitly describes this as

@@ -3,6 +3,7 @@
 // pointers, so two consumers can intentionally chain the same target.
 
 #include "HKOwnership.h"
+#include "HKImageCatalog.h"
 
 #include "../internal/HKPointerAuth.h"
 
@@ -21,7 +22,6 @@ typedef struct hk_ownership_record {
     size_t key_size;
     char *engine_id;
     void *head_replacement;
-    void *predecessor;
     struct hk_ownership_record *next;
 } hk_ownership_record_t;
 
@@ -79,7 +79,7 @@ static bool key_string(hk_key_builder_t *builder, const char *value) {
            key_append(builder, value, (size_t)length);
 }
 
-#define HK_OWNERSHIP_MAX_IMAGE_SELECTOR_DEPTH 32u
+
 
 typedef struct {
     uint8_t *data;
@@ -137,7 +137,7 @@ static bool key_selector_collect(hk_key_blob_t **blobs,
                                  size_t *capacity,
                                  const hk_image_selector_t *selector,
                                  unsigned depth) {
-    if (!selector || depth > HK_OWNERSHIP_MAX_IMAGE_SELECTOR_DEPTH) {
+    if (!selector || depth > HK_MAX_IMAGE_SELECTOR_DEPTH) {
         return false;
     }
     if (selector->kind == HK_IMAGE_EXPLICIT_SET) {
@@ -165,7 +165,7 @@ static bool key_selector_collect(hk_key_blob_t **blobs,
 static bool key_selector(hk_key_builder_t *builder,
                           const hk_image_selector_t *selector,
                           unsigned depth) {
-    if (!selector || depth > HK_OWNERSHIP_MAX_IMAGE_SELECTOR_DEPTH) {
+    if (!selector || depth > HK_MAX_IMAGE_SELECTOR_DEPTH) {
         return false;
     }
 
@@ -318,19 +318,30 @@ void hk_ownership_lookup_locked(
     if (record) {
         out_state->present = true;
         out_state->head_replacement = record->head_replacement;
-        out_state->predecessor = record->predecessor;
         out_state->engine_id = record->engine_id;
     }
 }
 
 bool hk_ownership_record_locked(const uint8_t *key, size_t key_size,
                                 const char *engine_id,
-                                void *replacement,
-                                void *predecessor) {
+                                void *replacement) {
     hk_ownership_record_t *record = find_record(key, key_size);
     if (record) {
+        if (engine_id &&
+            (!record->engine_id || strcmp(record->engine_id, engine_id) != 0)) {
+            size_t length = strlen(engine_id) + 1;
+            char *copy = malloc(length);
+            if (!copy) {
+                return false;
+            }
+            memcpy(copy, engine_id, length);
+            free(record->engine_id);
+            record->engine_id = copy;
+        } else if (!engine_id) {
+            free(record->engine_id);
+            record->engine_id = NULL;
+        }
         record->head_replacement = replacement;
-        record->predecessor = predecessor;
         return true;
     }
 
@@ -356,7 +367,6 @@ bool hk_ownership_record_locked(const uint8_t *key, size_t key_size,
     }
     record->key_size = key_size;
     record->head_replacement = replacement;
-    record->predecessor = predecessor;
     record->next = g_ownership_records;
     g_ownership_records = record;
     return true;

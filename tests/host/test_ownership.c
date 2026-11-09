@@ -102,7 +102,6 @@ static void test_same_target_chains_after_runtime_release(void) {
     hk_ownership_lookup_locked(second->target_key, second->target_key_size,
                                &ownership);
     assert(ownership.present && ownership.head_replacement == second_spec.replacement);
-    assert(ownership.predecessor == first_spec.replacement);
     hk_ownership_unlock();
 
     hk_report_release(second_report);

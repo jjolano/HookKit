@@ -29,7 +29,7 @@ bool hk_export_read_uleb128(const uint8_t *buffer, size_t size,
 
     for (;;) {
         if (*offset >= size) {
-            return false;  // truncated: the encoding runs past the buffer
+            return false;
         }
         // A 64-bit ULEB128 is at most 10 bytes (10 * 7 = 70 bits); anything
         // longer is malformed, not merely large.
@@ -120,7 +120,7 @@ hk_export_status_t hk_export_trie_find(const void *trie_base, size_t size,
 
     for (unsigned depth = 0; depth <= HK_EXPORT_TRIE_MAX_DEPTH; depth++) {
         if (node >= size) {
-            return HK_EXPORT_MALFORMED;  // child offset outside the trie
+            return HK_EXPORT_MALFORMED;
         }
         size_t p = node;
 
@@ -129,17 +129,17 @@ hk_export_status_t hk_export_trie_find(const void *trie_base, size_t size,
             return HK_EXPORT_MALFORMED;
         }
         if (terminal_size > (uint64_t)(size - p)) {
-            return HK_EXPORT_MALFORMED;  // terminal data overruns the trie
+            return HK_EXPORT_MALFORMED;
         }
 
-        // The whole name is consumed and this node carries a definition.
+
         if (*remaining == '\0' && terminal_size > 0) {
             return decode_terminal(trie, p, p + (size_t)terminal_size, out_symbol);
         }
 
-        p += (size_t)terminal_size;  // skip any terminal data
+        p += (size_t)terminal_size;
         if (p >= size) {
-            return HK_EXPORT_MALFORMED;  // no room for the child count
+            return HK_EXPORT_MALFORMED;
         }
         uint8_t child_count = trie[p++];
 
@@ -150,10 +150,10 @@ hk_export_status_t hk_export_trie_find(const void *trie_base, size_t size,
                 p++;
             }
             if (p >= size) {
-                return HK_EXPORT_MALFORMED;  // unterminated edge string
+                return HK_EXPORT_MALFORMED;
             }
             size_t edge_length = p - edge_start;
-            p++;  // step over the NUL
+            p++;
 
             uint64_t child_offset = 0;
             if (!hk_export_read_uleb128(trie, size, &p, &child_offset)) {

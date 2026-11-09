@@ -268,7 +268,7 @@ static void test_has_literal_load(void) {
 
 static void test_branch_emit(void) {
     assert(hk_arm64_branch_size(0x1000, 0x1040) == 4);
-    assert(hk_arm64_branch_size(0x1000, 0x1000 + (1 << 27)) == 16);
+    assert(hk_arm64_branch_size(0x1000, 0x1000 + HK_A64_BRANCH_REACH_BYTES) == 16);
     assert(hk_arm64_branch_size(0x10000000, 0x0) == 16);
 
     memset(out, 0, sizeof(out));

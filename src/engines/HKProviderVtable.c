@@ -7,9 +7,9 @@
 #include <string.h>
 
 #include "../internal/HKPointerAuth.h"
+#include "HKEngineScope.h"
 
 typedef struct {
-    hk_provider_kind_t kind;
     const char *engine_id;
     const char *mechanism_id;
     const char *backend_group;
@@ -22,17 +22,15 @@ typedef struct {
     hk_original_requirement_mask_t original_requirements;
     hk_effects_t prepare_effects;
     hk_effects_t commit_effects;
-    bool activation_happens_at_commit;
     bool publishes_original_before_activation;
 } provider_profile_t;
 
 static const provider_profile_t g_dobby_profile = {
-    .kind = HK_PROVIDER_DOBBY,
     .engine_id = "provider-dobby",
     .mechanism_id = "DobbyHook",
     .backend_group = "dobby",
     .display_name = "Dobby",
-    .inspection_size = 16,
+    .inspection_size = HK_PROVIDER_DOBBY_INSPECTION_BYTES,
     .architectures = HK_ENGINE_ARCHITECTURE_ARM64 |
                      HK_ENGINE_ARCHITECTURE_ARM64E,
     .certified_architectures = HK_ENGINE_ARCHITECTURE_ARM64 |
@@ -50,12 +48,10 @@ static const provider_profile_t g_dobby_profile = {
                       HK_EFFECT_EXECUTABLE_ALLOCATION |
                       HK_EFFECT_PROVIDER_ACTIVATION |
                       HK_EFFECT_UNKNOWN_PROCESS_MUTATION,
-    .activation_happens_at_commit = true,
     .publishes_original_before_activation = true,
 };
 
 static const provider_profile_t g_gum_profile = {
-    .kind = HK_PROVIDER_GUM,
     .engine_id = "provider-gum",
     .mechanism_id = "hkgum_hook_function",
     .backend_group = "gum",
@@ -71,18 +67,14 @@ static const provider_profile_t g_gum_profile = {
                              HK_ORIGINAL_REQ_BIT(HK_ORIGINAL_CALLABLE_CONTINUATION),
     // dlopen may run Gum's provider initialization. The hook itself then
     // changes target text and obtains the provider's dynamic continuation.
-    .prepare_effects = HK_EFFECT_PROVIDER_IMAGE_LOAD |
-                       HK_EFFECT_PROVIDER_ACTIVATION |
-                       HK_EFFECT_UNKNOWN_PROCESS_MUTATION,
+    .prepare_effects = HK_PROVIDER_ACTIVATION_EFFECTS,
     .commit_effects = HK_EFFECT_TARGET_TEXT_MUTATION |
                       HK_EFFECT_EXECUTABLE_ALLOCATION |
                       HK_EFFECT_UNKNOWN_PROCESS_MUTATION,
-    .activation_happens_at_commit = false,
     .publishes_original_before_activation = true,
 };
 
 static const provider_profile_t g_ellekit_profile = {
-    .kind = HK_PROVIDER_ELLEKIT,
     .engine_id = "provider-ellekit",
     .mechanism_id = "LHHookFunctions",
     .backend_group = "ellekit",
@@ -109,12 +101,10 @@ static const provider_profile_t g_ellekit_profile = {
                       HK_EFFECT_EXECUTABLE_ALLOCATION |
                       HK_EFFECT_STATIC_CONTINUATION_USE |
                       HK_EFFECT_UNKNOWN_PROCESS_MUTATION,
-    .activation_happens_at_commit = false,
     .publishes_original_before_activation = false,
 };
 
 static const provider_profile_t g_substitute_profile = {
-    .kind = HK_PROVIDER_SUBSTITUTE,
     .engine_id = "provider-substitute",
     .mechanism_id = "substitute_hook_functions/MSHookFunction",
     .backend_group = "substitute",
@@ -133,13 +123,10 @@ static const provider_profile_t g_substitute_profile = {
                         HK_INSTALL_CONTEXT_BIT(HK_INSTALL_CONTEXT_MAIN_THREAD_SERIALIZED),
     .original_requirements = HK_ORIGINAL_REQ_BIT(HK_ORIGINAL_NONE) |
                              HK_ORIGINAL_REQ_BIT(HK_ORIGINAL_CALLABLE_CONTINUATION),
-    .prepare_effects = HK_EFFECT_PROVIDER_IMAGE_LOAD |
-                       HK_EFFECT_PROVIDER_ACTIVATION |
-                       HK_EFFECT_UNKNOWN_PROCESS_MUTATION,
+    .prepare_effects = HK_PROVIDER_ACTIVATION_EFFECTS,
     .commit_effects = HK_EFFECT_TARGET_TEXT_MUTATION |
                       HK_EFFECT_EXECUTABLE_ALLOCATION |
                       HK_EFFECT_UNKNOWN_PROCESS_MUTATION,
-    .activation_happens_at_commit = false,
     .publishes_original_before_activation = true,
 };
 
@@ -153,10 +140,20 @@ typedef struct {
     hk_reloc_plan_t continuation;
 } provider_prepared_t;
 
-static const hk_provider_engine_ctx_t *provider_context(void *engine_ctx,
-                                                         hk_provider_kind_t kind) {
+static const provider_profile_t *provider_profile_for_kind(
+    hk_provider_kind_t kind) {
+    switch (kind) {
+    case HK_PROVIDER_DOBBY:      return &g_dobby_profile;
+    case HK_PROVIDER_GUM:        return &g_gum_profile;
+    case HK_PROVIDER_ELLEKIT:    return &g_ellekit_profile;
+    case HK_PROVIDER_SUBSTITUTE: return &g_substitute_profile;
+    default:                     return NULL;
+    }
+}
+
+static const provider_profile_t *provider_profile_from_ctx(void *engine_ctx) {
     const hk_provider_engine_ctx_t *ctx = engine_ctx;
-    return ctx && ctx->kind == kind ? ctx : NULL;
+    return ctx ? provider_profile_for_kind(ctx->kind) : NULL;
 }
 
 static bool provider_hybrid_available(const hk_provider_engine_ctx_t *ctx) {
@@ -177,6 +174,26 @@ static uintptr_t provider_target_address(const hk_hook_spec_t *spec) {
         : spec->target.address.address;
 }
 
+// The catalog is a runtime-creation snapshot. Only an image the request
+// actually names can be enforced against it; ANY_LOADED would reject images
+// that loaded after the runtime was created.
+static bool provider_has_explicit_image_scope(const hk_hook_spec_t *spec) {
+    return spec->target.address.expected_image.kind != HK_IMAGE_ANY_LOADED ||
+           spec->target.address.expected_uuid_present;
+}
+
+static bool provider_read_entry(const hk_provider_engine_ctx_t *ctx,
+                                uintptr_t target, uint8_t *out, size_t size) {
+    if (!ctx || !out || size == 0) {
+        return false;
+    }
+    if (ctx->read) {
+        return ctx->read(ctx->provider_ctx, (const void *)target, out, size);
+    }
+    memcpy(out, (const void *)target, size);
+    return true;
+}
+
 static hk_engine_capabilities_t provider_describe(const provider_profile_t *profile) {
     hk_engine_capabilities_t caps;
     memset(&caps, 0, sizeof(caps));
@@ -191,7 +208,9 @@ static hk_engine_capabilities_t provider_describe(const provider_profile_t *prof
     caps.certified_architectures = profile->certified_architectures;
     caps.minimum_ios_version = profile->minimum_ios_version;
     caps.install_contexts = profile->install_contexts;
-    caps.achievable_reach = HK_REACH_ENTRYPOINT;
+    caps.achievable_reach = HK_REACH_ENTRYPOINT | HK_REACH_EXACT_IMAGE_SCOPE;
+    caps.exact_image_scope_targets =
+        HK_TARGET_KIND_BIT(HK_TARGET_FUNCTION_ADDRESS);
     // Vendor out_original values are callable trampolines, never an untouched
     // predecessor. A caller needing a direct predecessor must use another
     // mechanism rather than receive a plausible-but-wrong pointer.
@@ -217,44 +236,24 @@ static hk_engine_capabilities_t substitute_describe(void) {
     return provider_describe(&g_substitute_profile);
 }
 
-static bool provider_discover(void *engine_ctx, hk_engine_discovery_t *out,
-                              hk_provider_kind_t kind) {
-    const hk_provider_engine_ctx_t *ctx = provider_context(engine_ctx, kind);
+static bool provider_discover(void *engine_ctx, hk_engine_discovery_t *out) {
+    const hk_provider_engine_ctx_t *ctx = engine_ctx;
     if (out) {
         memset(out, 0, sizeof(*out));
     }
-    if (!ctx || !out) {
+    if (!ctx || !out || !provider_profile_for_kind(ctx->kind)) {
         return false;
     }
     out->available = !ctx->discover || ctx->discover(ctx->provider_ctx);
-    if (!out->available) {
-        out->error_message = "provider is unavailable without activation";
-    }
     return true;
 }
 
-static bool dobby_discover(void *engine_ctx, hk_engine_discovery_t *out) {
-    return provider_discover(engine_ctx, out, HK_PROVIDER_DOBBY);
-}
-
-static bool gum_discover(void *engine_ctx, hk_engine_discovery_t *out) {
-    return provider_discover(engine_ctx, out, HK_PROVIDER_GUM);
-}
-
-static bool ellekit_discover(void *engine_ctx, hk_engine_discovery_t *out) {
-    return provider_discover(engine_ctx, out, HK_PROVIDER_ELLEKIT);
-}
-
-static bool substitute_discover(void *engine_ctx, hk_engine_discovery_t *out) {
-    return provider_discover(engine_ctx, out, HK_PROVIDER_SUBSTITUTE);
-}
-
 static bool provider_analyze(void *engine_ctx, const hk_hook_spec_t *spec,
-                             hk_engine_analysis_t *out,
-                             const provider_profile_t *profile) {
-    const hk_provider_engine_ctx_t *ctx =
-        provider_context(engine_ctx, profile->kind);
-    if (!ctx || !spec || !out || spec->target_kind != HK_TARGET_FUNCTION_ADDRESS ||
+                             hk_engine_analysis_t *out) {
+    const hk_provider_engine_ctx_t *ctx = engine_ctx;
+    const provider_profile_t *profile = provider_profile_from_ctx(engine_ctx);
+    if (!ctx || !profile || !spec || !out ||
+        spec->target_kind != HK_TARGET_FUNCTION_ADDRESS ||
         !spec->replacement || provider_target_address(spec) == 0 || !ctx->hook) {
         return false;
     }
@@ -269,6 +268,19 @@ static bool provider_analyze(void *engine_ctx, const hk_hook_spec_t *spec,
         (hybrid && !provider_hybrid_available(ctx)) ||
         spec->target.address.expected_initial_bytes_size > inspection_size) {
         return true;
+    }
+
+    const uintptr_t target_address = provider_target_address(spec);
+    if (ctx->catalog && provider_has_explicit_image_scope(spec)) {
+        hk_prepare_diag_t scope_diag;
+        memset(&scope_diag, 0, sizeof(scope_diag));
+        if (!hk_engine_check_address_scope(
+                ctx->catalog, &spec->target.address.expected_image,
+                spec->target.address.expected_uuid_present,
+                spec->target.address.expected_uuid, target_address,
+                &scope_diag)) {
+            return true;
+        }
     }
 
     // A provider-specific preflight is safe during analysis: it only reads
@@ -288,39 +300,24 @@ static bool provider_analyze(void *engine_ctx, const hk_hook_spec_t *spec,
     out->achieved_reach = HK_REACH_ENTRYPOINT;
     out->required_prepare_effects = profile->prepare_effects;
     out->required_commit_effects = profile->commit_effects;
-    out->continuation_kind = hybrid || profile->publishes_original_before_activation
-        ? HK_CONTINUATION_KIND_DYNAMIC : HK_CONTINUATION_KIND_NONE;
     return true;
 }
 
-static bool dobby_analyze(void *engine_ctx, const hk_hook_spec_t *spec,
-                          hk_engine_analysis_t *out) {
-    return provider_analyze(engine_ctx, spec, out, &g_dobby_profile);
-}
 
-static bool gum_analyze(void *engine_ctx, const hk_hook_spec_t *spec,
-                        hk_engine_analysis_t *out) {
-    return provider_analyze(engine_ctx, spec, out, &g_gum_profile);
-}
 
-static bool ellekit_analyze(void *engine_ctx, const hk_hook_spec_t *spec,
-                            hk_engine_analysis_t *out) {
-    return provider_analyze(engine_ctx, spec, out, &g_ellekit_profile);
-}
 
-static bool substitute_analyze(void *engine_ctx, const hk_hook_spec_t *spec,
-                               hk_engine_analysis_t *out) {
-    return provider_analyze(engine_ctx, spec, out, &g_substitute_profile);
-}
+
+
+
+
 
 static hk_prepare_result_t provider_prepare(void *engine_ctx,
                                              const hk_hook_spec_t *spec,
                                              void **out_prepared,
-                                             hk_prepare_diag_t *out_diag,
-                                             const provider_profile_t *profile) {
-    const hk_provider_engine_ctx_t *ctx =
-        provider_context(engine_ctx, profile->kind);
-    if (!ctx || !spec || !out_prepared || !out_diag ||
+                                             hk_prepare_diag_t *out_diag) {
+    const hk_provider_engine_ctx_t *ctx = engine_ctx;
+    const provider_profile_t *profile = provider_profile_from_ctx(engine_ctx);
+    if (!ctx || !profile || !spec || !out_prepared || !out_diag ||
         spec->target_kind != HK_TARGET_FUNCTION_ADDRESS ||
         !spec->replacement || provider_target_address(spec) == 0 || !ctx->hook) {
         out_diag->error_message = "provider adapter received invalid hook state";
@@ -347,18 +344,18 @@ static hk_prepare_result_t provider_prepare(void *engine_ctx,
     }
     hk_hook_spec_t canonical = *spec;
     canonical.target.address.address = provider_target_address(spec);
+    if (provider_has_explicit_image_scope(spec) &&
+        !hk_engine_check_address_scope(
+            ctx->catalog, &canonical.target.address.expected_image,
+            canonical.target.address.expected_uuid_present,
+            canonical.target.address.expected_uuid,
+            canonical.target.address.address, out_diag)) {
+        return HK_PREPARE_FAILED;
+    }
     if (ctx->validate && !ctx->validate(ctx->provider_ctx, &canonical, out_diag)) {
         if (!out_diag->error_message) {
             out_diag->error_message = "provider preflight refused the target";
         }
-        return HK_PREPARE_FAILED;
-    }
-    if (spec->target.address.expected_initial_bytes_size != 0 &&
-        (!spec->target.address.expected_initial_bytes ||
-         memcmp((const void *)canonical.target.address.address,
-                spec->target.address.expected_initial_bytes,
-                spec->target.address.expected_initial_bytes_size) != 0)) {
-        out_diag->error_message = "target does not match the request's expected entry bytes";
         return HK_PREPARE_FAILED;
     }
     provider_prepared_t *prepared = calloc(1, sizeof(*prepared));
@@ -371,16 +368,21 @@ static hk_prepare_result_t provider_prepare(void *engine_ctx,
     prepared->inspection_size = inspection_size;
     prepared->hybrid = hybrid;
     // Capture before activation and compare immediately before the vendor
-    // call.  The old provider adapter reads through Mach VM so a malformed
-    // Thumb pointer cannot fault the process; established providers retain
-    // their direct, preflight-proven path.
+    // call, through the same read path commit uses.
     if (prepared->inspection_size != 0 &&
-        (ctx->read
-            ? !ctx->read(ctx->provider_ctx, (const void *)prepared->target,
-                         prepared->inspected, prepared->inspection_size)
-            : (memcpy(prepared->inspected, (const void *)prepared->target,
-                      prepared->inspection_size), false))) {
+        !provider_read_entry(ctx, prepared->target, prepared->inspected,
+                             prepared->inspection_size)) {
         out_diag->error_message = "provider entry bytes are unreadable";
+        free(prepared);
+        return HK_PREPARE_FAILED;
+    }
+    if (spec->target.address.expected_initial_bytes_size != 0 &&
+        (!spec->target.address.expected_initial_bytes ||
+         memcmp(prepared->inspected,
+                spec->target.address.expected_initial_bytes,
+                spec->target.address.expected_initial_bytes_size) != 0)) {
+        out_diag->error_message =
+            "target does not match the request's expected entry bytes";
         free(prepared);
         return HK_PREPARE_FAILED;
     }
@@ -413,44 +415,20 @@ static hk_prepare_result_t provider_prepare(void *engine_ctx,
         return HK_PREPARE_FAILED;
     }
     if (hybrid) {
-        out_diag->observed_effects |= prepared->continuation.mapping.kind == HK_MAPPING_STATIC_HOOKKIT_SECTION
-            ? HK_EFFECT_STATIC_CONTINUATION_USE : HK_EFFECT_EXECUTABLE_ALLOCATION;
+        out_diag->observed_effects |=
+            hk_effect_for_mapping_kind(prepared->continuation.mapping.kind);
     }
     *out_prepared = prepared;
     return HK_PREPARE_OK;
 }
 
-static hk_prepare_result_t dobby_prepare(void *engine_ctx,
-                                         const hk_hook_spec_t *spec,
-                                         void **out_prepared,
-                                         hk_prepare_diag_t *out_diag) {
-    return provider_prepare(engine_ctx, spec, out_prepared, out_diag,
-                            &g_dobby_profile);
-}
 
-static hk_prepare_result_t gum_prepare(void *engine_ctx,
-                                       const hk_hook_spec_t *spec,
-                                       void **out_prepared,
-                                       hk_prepare_diag_t *out_diag) {
-    return provider_prepare(engine_ctx, spec, out_prepared, out_diag,
-                            &g_gum_profile);
-}
 
-static hk_prepare_result_t ellekit_prepare(void *engine_ctx,
-                                           const hk_hook_spec_t *spec,
-                                           void **out_prepared,
-                                           hk_prepare_diag_t *out_diag) {
-    return provider_prepare(engine_ctx, spec, out_prepared, out_diag,
-                            &g_ellekit_profile);
-}
 
-static hk_prepare_result_t substitute_prepare(void *engine_ctx,
-                                              const hk_hook_spec_t *spec,
-                                              void **out_prepared,
-                                              hk_prepare_diag_t *out_diag) {
-    return provider_prepare(engine_ctx, spec, out_prepared, out_diag,
-                            &g_substitute_profile);
-}
+
+
+
+
 
 static void provider_record(hk_artifact_sink_t *sink,
                             const provider_profile_t *profile,
@@ -469,8 +447,6 @@ static void provider_record(hk_artifact_sink_t *sink,
     artifact.kind = kind;
     artifact.state = HK_ARTIFACT_COMMITTED;
     artifact.effects = effects;
-    artifact.engine_id.data = profile->engine_id;
-    artifact.engine_id.length = strlen(profile->engine_id);
     artifact.mechanism_id.data = profile->mechanism_id;
     artifact.mechanism_id.length = strlen(profile->mechanism_id);
     if (prepared) {
@@ -501,37 +477,6 @@ static void provider_record(hk_artifact_sink_t *sink,
             artifact.fully_inspected = false;
         }
     }
-    (void)hk_artifact_sink_record(sink, &artifact);
-}
-
-static void provider_record_hybrid_continuation(
-    hk_artifact_sink_t *sink, const provider_profile_t *profile,
-    const provider_prepared_t *prepared) {
-    if (!sink || !prepared || !prepared->hybrid) {
-        return;
-    }
-    hk_artifact_t artifact;
-    memset(&artifact, 0, sizeof(artifact));
-    artifact.struct_size = sizeof(artifact);
-    artifact.struct_version = HK_ABI_VERSION_3_0;
-    const bool is_static = prepared->continuation.mapping.kind == HK_MAPPING_STATIC_HOOKKIT_SECTION;
-    artifact.kind = is_static ? HK_ARTIFACT_STATIC_CONTINUATION : HK_ARTIFACT_TRAMPOLINE;
-    artifact.state = HK_ARTIFACT_COMMITTED;
-    artifact.effects = is_static ? HK_EFFECT_STATIC_CONTINUATION_USE : HK_EFFECT_EXECUTABLE_ALLOCATION;
-    artifact.engine_id.data = profile->engine_id;
-    artifact.engine_id.length = strlen(profile->engine_id);
-    artifact.mechanism_id.data = "hookkit-provider-hybrid";
-    artifact.mechanism_id.length = 23;
-    artifact.address = prepared->continuation.trampoline;
-    artifact.size = prepared->continuation.trampoline_size;
-    artifact.continuation_address =
-        hk_pac_make_callable(prepared->continuation.original_entry);
-    artifact.jump_back_destination = prepared->target +
-                                     prepared->continuation.patch_size;
-    artifact.mapping = prepared->continuation.mapping;
-    artifact.current_protection.read = true;
-    artifact.current_protection.execute = true;
-    artifact.fully_inspected = true;
     (void)hk_artifact_sink_record(sink, &artifact);
 }
 
@@ -576,12 +521,11 @@ static void provider_record_unknown(hk_artifact_sink_t *sink,
 static hk_mutation_state_t provider_commit(void *engine_ctx,
                                             const hk_hook_spec_t *spec,
                                             void *prepared_state,
-                                            hk_artifact_sink_t *sink,
-                                            const provider_profile_t *profile) {
-    const hk_provider_engine_ctx_t *ctx =
-        provider_context(engine_ctx, profile->kind);
+                                            hk_artifact_sink_t *sink) {
+    const hk_provider_engine_ctx_t *ctx = engine_ctx;
+    const provider_profile_t *profile = provider_profile_from_ctx(engine_ctx);
     provider_prepared_t *prepared = prepared_state;
-    if (!ctx || !spec || !prepared || !ctx->hook ||
+    if (!ctx || !profile || !spec || !prepared || !ctx->hook ||
         spec->target_kind != HK_TARGET_FUNCTION_ADDRESS ||
         prepared->target != provider_target_address(spec) ||
         prepared->replacement != spec->replacement ||
@@ -592,13 +536,10 @@ static hk_mutation_state_t provider_commit(void *engine_ctx,
     }
     if (prepared->inspection_size != 0) {
         uint8_t current[HK_RELOC_MAX_PATCH];
-        bool read_ok = ctx->read
-            ? ctx->read(ctx->provider_ctx, (const void *)prepared->target,
-                        current, prepared->inspection_size)
-            : (memcpy(current, (const void *)prepared->target,
-                      prepared->inspection_size), true);
-        if (!read_ok || memcmp(current, prepared->inspected,
-                               prepared->inspection_size) != 0) {
+        if (!provider_read_entry(ctx, prepared->target, current,
+                                 prepared->inspection_size) ||
+            memcmp(current, prepared->inspected,
+                   prepared->inspection_size) != 0) {
             return HK_MUTATION_NONE;
         }
     }
@@ -626,7 +567,8 @@ static hk_mutation_state_t provider_commit(void *engine_ctx,
         // The provider's documented failure semantics permit a partial patch.
         // UNKNOWN prevents fallback and records the one fact we can prove.
         if (hybrid) {
-            provider_record_hybrid_continuation(sink, profile, prepared);
+            hk_reloc_record_continuation(
+                sink, &prepared->continuation, "hookkit-provider-hybrid", true);
         }
         provider_record_unknown(sink, profile, prepared, spec);
         return HK_MUTATION_UNKNOWN;
@@ -638,20 +580,22 @@ static hk_mutation_state_t provider_commit(void *engine_ctx,
         original = (void *)hk_pac_make_callable((uintptr_t)original);
     }
 
-    if (profile->activation_happens_at_commit) {
+    if ((profile->commit_effects & HK_EFFECT_PROVIDER_ACTIVATION) != 0) {
         provider_record(sink, profile, HK_ARTIFACT_PROVIDER_ACTIVATION,
                         HK_EFFECT_PROVIDER_ACTIVATION, prepared, spec, NULL);
         provider_record_unknown(sink, profile, prepared, spec);
     }
     if (hybrid) {
-        provider_record_hybrid_continuation(sink, profile, prepared);
+        hk_reloc_record_continuation(
+                sink, &prepared->continuation, "hookkit-provider-hybrid", true);
     }
     provider_record(sink, profile, HK_ARTIFACT_TARGET_TEXT_PATCH,
                     HK_EFFECT_TARGET_TEXT_MUTATION, prepared, spec, original);
     if (original) {
         provider_record(sink, profile, HK_ARTIFACT_ORIGINAL_POINTER,
-                        hybrid && prepared->continuation.mapping.kind == HK_MAPPING_STATIC_HOOKKIT_SECTION
-                            ? HK_EFFECT_STATIC_CONTINUATION_USE : HK_EFFECT_EXECUTABLE_ALLOCATION,
+                        hybrid ? hk_effect_for_mapping_kind(
+                                     prepared->continuation.mapping.kind)
+                               : HK_EFFECT_EXECUTABLE_ALLOCATION,
                         prepared, spec, original);
     }
     if (sink) {
@@ -665,43 +609,22 @@ static hk_mutation_state_t provider_commit(void *engine_ctx,
     return HK_MUTATION_COMPLETE;
 }
 
-static hk_mutation_state_t dobby_commit(void *engine_ctx,
-                                        const hk_hook_spec_t *spec,
-                                        void *prepared,
-                                        hk_artifact_sink_t *sink) {
-    return provider_commit(engine_ctx, spec, prepared, sink, &g_dobby_profile);
-}
 
-static hk_mutation_state_t gum_commit(void *engine_ctx,
-                                      const hk_hook_spec_t *spec,
-                                      void *prepared,
-                                      hk_artifact_sink_t *sink) {
-    return provider_commit(engine_ctx, spec, prepared, sink, &g_gum_profile);
-}
 
-static hk_mutation_state_t ellekit_commit(void *engine_ctx,
-                                          const hk_hook_spec_t *spec,
-                                          void *prepared,
-                                          hk_artifact_sink_t *sink) {
-    return provider_commit(engine_ctx, spec, prepared, sink, &g_ellekit_profile);
-}
 
-static hk_mutation_state_t substitute_commit(void *engine_ctx,
-                                             const hk_hook_spec_t *spec,
-                                             void *prepared,
-                                             hk_artifact_sink_t *sink) {
-    return provider_commit(engine_ctx, spec, prepared, sink,
-                           &g_substitute_profile);
-}
+
+
+
+
 
 static hk_verify_result_t provider_verify(void *engine_ctx,
                                           const hk_hook_spec_t *spec,
                                           void *prepared_state,
-                                          hk_verify_diag_t *out_diag,
-                                          hk_provider_kind_t kind) {
-    const hk_provider_engine_ctx_t *ctx = provider_context(engine_ctx, kind);
+                                          hk_verify_diag_t *out_diag) {
+    const hk_provider_engine_ctx_t *ctx = engine_ctx;
     const provider_prepared_t *prepared = prepared_state;
-    if (!ctx || !spec || !prepared || prepared->target != provider_target_address(spec) ||
+    if (!ctx || !provider_profile_from_ctx(engine_ctx) || !spec || !prepared ||
+        prepared->target != provider_target_address(spec) ||
         prepared->replacement != spec->replacement) {
         out_diag->error_message = "provider verification received invalid prepared state";
         return HK_VERIFY_FAILED;
@@ -719,41 +642,13 @@ static hk_verify_result_t provider_verify(void *engine_ctx,
     return HK_VERIFY_OK;
 }
 
-static hk_verify_result_t dobby_verify(void *engine_ctx,
-                                       const hk_hook_spec_t *spec,
-                                       void *prepared,
-                                       hk_verify_diag_t *out_diag) {
-    return provider_verify(engine_ctx, spec, prepared, out_diag, HK_PROVIDER_DOBBY);
-}
-
-static hk_verify_result_t gum_verify(void *engine_ctx,
-                                     const hk_hook_spec_t *spec,
-                                     void *prepared,
-                                     hk_verify_diag_t *out_diag) {
-    return provider_verify(engine_ctx, spec, prepared, out_diag, HK_PROVIDER_GUM);
-}
-
-static hk_verify_result_t ellekit_verify(void *engine_ctx,
-                                         const hk_hook_spec_t *spec,
-                                         void *prepared,
-                                         hk_verify_diag_t *out_diag) {
-    return provider_verify(engine_ctx, spec, prepared, out_diag, HK_PROVIDER_ELLEKIT);
-}
-
-static hk_verify_result_t substitute_verify(void *engine_ctx,
-                                            const hk_hook_spec_t *spec,
-                                            void *prepared,
-                                            hk_verify_diag_t *out_diag) {
-    return provider_verify(engine_ctx, spec, prepared, out_diag,
-                           HK_PROVIDER_SUBSTITUTE);
-}
-
 static hk_verify_result_t provider_inspect_continuation(
     void *engine_ctx, const hk_hook_spec_t *spec, void *prepared_state,
     hk_continuation_info_t *out_info, hk_verify_diag_t *out_diag) {
     const hk_provider_engine_ctx_t *ctx = engine_ctx;
     const provider_prepared_t *prepared = prepared_state;
-    if (!ctx || !spec || !prepared || !out_info ||
+    if (!ctx || !provider_profile_from_ctx(engine_ctx) || !spec || !prepared ||
+        !out_info ||
         prepared->target != provider_target_address(spec)) {
         out_diag->error_message =
             "provider continuation inspection received invalid prepared state";
@@ -769,7 +664,8 @@ static hk_verify_result_t provider_inspect_continuation(
 static void provider_release(void *engine_ctx, void *prepared_state) {
     const hk_provider_engine_ctx_t *ctx = engine_ctx;
     provider_prepared_t *prepared = prepared_state;
-    if (ctx && prepared && prepared->hybrid && !prepared->provider_called &&
+    if (ctx && provider_profile_from_ctx(engine_ctx) && prepared &&
+        prepared->hybrid && !prepared->provider_called &&
         ctx->free_page && prepared->continuation.trampoline) {
         ctx->free_page(ctx->seam_ctx, prepared->continuation.trampoline,
                        prepared->continuation.trampoline_size);
@@ -778,53 +674,45 @@ static void provider_release(void *engine_ctx, void *prepared_state) {
 }
 
 static const hk_engine_vtable_t g_dobby_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = dobby_describe,
-    .discover = dobby_discover,
-    .analyze_operation = dobby_analyze,
-    .prepare_one_ctx_status = dobby_prepare,
-    .commit_one_ctx = dobby_commit,
-    .verify_one_ctx = dobby_verify,
+    .discover = provider_discover,
+    .analyze_operation = provider_analyze,
+    .prepare_one_ctx_status = provider_prepare,
+    .commit_one_ctx = provider_commit,
+    .verify_one_ctx = provider_verify,
     .release_prepared = provider_release,
     .inspect_continuation = provider_inspect_continuation,
 };
 
 static const hk_engine_vtable_t g_gum_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = gum_describe,
-    .discover = gum_discover,
-    .analyze_operation = gum_analyze,
-    .prepare_one_ctx_status = gum_prepare,
-    .commit_one_ctx = gum_commit,
-    .verify_one_ctx = gum_verify,
+    .discover = provider_discover,
+    .analyze_operation = provider_analyze,
+    .prepare_one_ctx_status = provider_prepare,
+    .commit_one_ctx = provider_commit,
+    .verify_one_ctx = provider_verify,
     .release_prepared = provider_release,
     .inspect_continuation = provider_inspect_continuation,
 };
 
 static const hk_engine_vtable_t g_ellekit_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = ellekit_describe,
-    .discover = ellekit_discover,
-    .analyze_operation = ellekit_analyze,
-    .prepare_one_ctx_status = ellekit_prepare,
-    .commit_one_ctx = ellekit_commit,
-    .verify_one_ctx = ellekit_verify,
+    .discover = provider_discover,
+    .analyze_operation = provider_analyze,
+    .prepare_one_ctx_status = provider_prepare,
+    .commit_one_ctx = provider_commit,
+    .verify_one_ctx = provider_verify,
     .release_prepared = provider_release,
     .inspect_continuation = provider_inspect_continuation,
 };
 
 static const hk_engine_vtable_t g_substitute_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = substitute_describe,
-    .discover = substitute_discover,
-    .analyze_operation = substitute_analyze,
-    .prepare_one_ctx_status = substitute_prepare,
-    .commit_one_ctx = substitute_commit,
-    .verify_one_ctx = substitute_verify,
+    .discover = provider_discover,
+    .analyze_operation = provider_analyze,
+    .prepare_one_ctx_status = provider_prepare,
+    .commit_one_ctx = provider_commit,
+    .verify_one_ctx = provider_verify,
     .release_prepared = provider_release,
     .inspect_continuation = provider_inspect_continuation,
 };

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../internal/HKPointerAuth.h"
+#include "HKEngineScope.h"
 
 static hk_engine_capabilities_t inline_describe(void) {
     hk_engine_capabilities_t caps;
@@ -74,17 +75,9 @@ static hk_prepare_result_t inline_prepare_one_ctx_status(void *engine_ctx,
     uintptr_t target_address = addr->may_strip_pac_or_thumb_state
         ? hk_pac_strip_code(addr->address) : addr->address;
 
-    // Image scope first, before anything is read from the target: if the
-    // address is not in the image the request named, reading its prologue is
-    // already reading the wrong memory. A NULL/empty catalog reports
-    // NO_CATALOG, which is a skip and not a refusal -- see HKImageScope.h.
-    hk_image_scope_status_t scope =
-        hk_image_scope_check(ctx->catalog, &addr->expected_image,
-                             addr->expected_uuid_present, addr->expected_uuid,
-                             target_address);
-    if (scope != HK_IMAGE_SCOPE_OK && scope != HK_IMAGE_SCOPE_NO_CATALOG) {
-        out_diag->error_code = HK_INLINE_DIAG_IMAGE_SCOPE_BASE + (int64_t)scope;
-        out_diag->error_message = hk_image_scope_describe(scope);
+    if (!hk_engine_check_address_scope(
+            ctx->catalog, &addr->expected_image, addr->expected_uuid_present,
+            addr->expected_uuid, target_address, out_diag)) {
         return HK_PREPARE_FAILED;
     }
 
@@ -105,7 +98,7 @@ static hk_prepare_result_t inline_prepare_one_ctx_status(void *engine_ctx,
                                               plan);
     hk_prepare_result_t result = inline_classify(st, out_diag);
     if (result != HK_PREPARE_OK) {
-        free(plan);  // nothing was written on any non-OK status
+        free(plan);
         return result;
     }
 
@@ -114,7 +107,7 @@ static hk_prepare_result_t inline_prepare_one_ctx_status(void *engine_ctx,
     // unless the caller has said the target is not concurrently executing --
     // see the header for the observed crash this default exists to prevent.
     if (plan->size != 4 && !ctx->allow_non_atomic_entry_patch) {
-        out_diag->error_code = HK_INLINE_DIAG_NON_ATOMIC_PATCH;
+        out_diag->error_code = HK_ENGINE_DIAG_NON_ATOMIC_PATCH;
         out_diag->error_message =
             "entry patch would not be a single aligned store; a thread could enter the function part-patched";
         free(plan);
@@ -169,8 +162,6 @@ static void inline_release_prepared(void *engine_ctx, void *prepared) {
 }
 
 static const hk_engine_vtable_t g_inline_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = inline_describe,
     .prepare_one_ctx_status = inline_prepare_one_ctx_status,
     .commit_one_ctx = inline_commit_one_ctx,

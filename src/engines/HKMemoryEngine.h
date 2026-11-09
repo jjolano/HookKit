@@ -46,8 +46,8 @@ extern "C" {
 typedef enum {
     HK_MEMPATCH_OK = 0,
     HK_MEMPATCH_INVALID_ARGUMENT,
-    HK_MEMPATCH_TOO_LARGE,          // region exceeds HK_MEMPATCH_MAX
-    HK_MEMPATCH_PRECONDITION_FAILED, // region does not hold expected_bytes
+    HK_MEMPATCH_TOO_LARGE,
+    HK_MEMPATCH_PRECONDITION_FAILED,
 } hk_mempatch_status_t;
 
 // The device-only store. NONE proves no write; COMPLETE includes protection

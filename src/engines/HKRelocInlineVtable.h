@@ -36,9 +36,7 @@ extern "C" {
 
 // Image-scope refusals are reported with codes offset past hk_reloc_status_t
 // so a caller reading error_code can tell them apart without a second field.
-#define HK_RELOC_DIAG_IMAGE_SCOPE_BASE 100
 // Refusing a non-atomic entry patch -- see allow_non_atomic_entry_patch.
-#define HK_RELOC_DIAG_NON_ATOMIC_PATCH 200
 
 // Registered as the engine context. Caller-owned and not copied: it must
 // outlive the runtime it is registered with.

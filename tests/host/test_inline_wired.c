@@ -6,6 +6,7 @@
 // the report.
 
 #include <assert.h>
+#include "test_harness.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #include "../../src/core/HKReportInternal.h"
 #include "../../src/core/HKRuntimeInternal.h"
 #include "../../src/engines/HKInlineVtable.h"
+#include "../../src/engines/HKEngineScope.h"
 
 #define A64_NOP 0xD503201Fu
 #define A64_RET 0xD65F03C0u
@@ -171,7 +173,7 @@ static void test_continuation_request_fails_at_prepare(void) {
     assert(hook->result.outcome == HK_OUTCOME_NO_ROUTE);
     assert(hook->result.retryable);   // registering a relocating engine changes this
     assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-    assert(fn[0] == A64_NOP);  // untouched
+    assert(fn[0] == A64_NOP);
 
     // The engine still refuses the requirement itself, as defence in depth --
     // routing is not the only thing standing between a bad request and a
@@ -378,7 +380,7 @@ static void test_expected_image_is_enforced_when_a_catalog_is_supplied(void) {
     // The refusal says it was the image scope, not an inline-engine refusal --
     // that is what the diag-code offset is for.
     assert(hw->result.error_code ==
-           HK_INLINE_DIAG_IMAGE_SCOPE_BASE + (int64_t)HK_IMAGE_SCOPE_NO_MATCH);
+           HK_ENGINE_DIAG_IMAGE_SCOPE_BASE + (int64_t)HK_IMAGE_SCOPE_NO_MATCH);
     assert(hw->result.error_message.data &&
            strcmp(hw->result.error_message.data,
                   hk_image_scope_describe(HK_IMAGE_SCOPE_NO_MATCH)) == 0);
@@ -434,7 +436,7 @@ static void test_non_atomic_entry_patch_is_refused_by_default(void) {
     assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
 
     assert(hook->result.outcome == HK_OUTCOME_FAILED_SAFE);
-    assert(hook->result.error_code == HK_INLINE_DIAG_NON_ATOMIC_PATCH);
+    assert(hook->result.error_code == HK_ENGINE_DIAG_NON_ATOMIC_PATCH);
     assert(hook->result.error_message.data);
     assert(fn[0] == A64_NOP);   // and nothing was written
     hk_plan_release(plan);
@@ -496,7 +498,6 @@ static void test_atomic_patch_is_unaffected_by_the_guard(void) {
 }
 
 int main(void) {
-    #define RUN_TEST(test) do { hk_ownership_reset_for_testing(); test(); } while (0)
     RUN_TEST(test_full_lifecycle_patches_and_reports);
     RUN_TEST(test_continuation_request_fails_at_prepare);
     RUN_TEST(test_pinned_prologue_mismatch_fails_at_prepare);

@@ -1,4 +1,5 @@
 #include <assert.h>
+#include "test_fixtures.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,9 +16,6 @@
 #define SLOT1_OFF 0xA08u
 #define GOT_OFF 0xC00u
 #define PATCH_OFF 0x1000u
-
-static void put_u32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, 4); }
-static void put_u64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, 8); }
 
 static uint32_t old_bits(bool auth, bool addr_div, uint8_t key,
                          uint16_t diversity, uint8_t addend) {
@@ -528,6 +526,13 @@ int main(void) {
            HK_CACHE_PATCH_MALFORMED);
     build_cache(cache, 4);
     put_u64(cache, 160, 32);
+    assert(hk_dyld_cache_iterate_symbol_uses(
+               &target, "foo", HK_SYMBOL_NAME_C, collect, &result) ==
+           HK_CACHE_PATCH_MALFORMED);
+    // A header too small to hold even the version word must be refused
+    // before it is read.
+    build_cache(cache, 4);
+    put_u64(cache, 160, 2);
     assert(hk_dyld_cache_iterate_symbol_uses(
                &target, "foo", HK_SYMBOL_NAME_C, collect, &result) ==
            HK_CACHE_PATCH_MALFORMED);

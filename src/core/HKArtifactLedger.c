@@ -274,15 +274,21 @@ bool hk_artifact_sink_record(hk_artifact_sink_t *sink, const hk_artifact_t *arti
         return false;
     }
     sink->observed_effects |= artifact->effects;
-    // Copy the engine's mechanism facts, then overwrite the four contextual
-    // IDs -- the sink is authoritative for those, the engine cannot know
-    // them (see the header). artifact_id is freshly generated per record;
-    // two artifacts from one commit get distinct ids.
+    // Copy the engine's mechanism facts, then overwrite the contextual
+    // identity -- the sink is authoritative for it. artifact_id is freshly
+    // generated per record; two artifacts from one commit get distinct ids.
     hk_artifact_t stamped = *artifact;
     stamped.artifact_id = hk_id_generate();
     stamped.plan_id = sink->plan_id;
     stamped.request_id = sink->request_id;
     stamped.runtime_owner_id = sink->runtime_owner_id;
+    if (sink->engine_id) {
+        stamped.engine_id.data = sink->engine_id;
+        stamped.engine_id.length = strlen(sink->engine_id);
+    } else {
+        stamped.engine_id.data = NULL;
+        stamped.engine_id.length = 0;
+    }
     bool ok = hk_artifact_ledger_append(sink->ledger, &stamped);
     if (!ok) {
         sink->record_failed = true;

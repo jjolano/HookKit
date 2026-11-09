@@ -214,7 +214,8 @@ size_t hk_arm64_branch_size(uint64_t from, uint64_t to) {
     int64_t delta = (int64_t)to - (int64_t)from;
 
     // B reaches +/-128MB
-    if(delta >= -(int64_t)(1LL << 27) && delta < (int64_t)(1LL << 27)) {
+    if(delta >= -(int64_t)HK_A64_BRANCH_REACH_BYTES &&
+       delta < (int64_t)HK_A64_BRANCH_REACH_BYTES) {
         return 4;
     }
 
@@ -259,7 +260,7 @@ static size_t relocate_one(uint32_t insn, uint64_t pc, uint64_t patch_start, uin
         uint64_t target = branch_target(pc, sign_extend(insn & 0x03FFFFFFu, 26));
 
         if(target >= patch_start && target < patch_end) {
-            return 0;   // lands inside the bytes being overwritten
+            return 0;
         }
 
         if(!(insn & 0x80000000u)) {
@@ -304,7 +305,7 @@ static size_t relocate_one(uint32_t insn, uint64_t pc, uint64_t patch_start, uin
 
         if(conditional) {
             if(target >= patch_start && target < patch_end) {
-                return 0;   // lands inside the bytes being overwritten
+                return 0;
             }
 
             out[0] = retargeted;

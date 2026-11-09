@@ -7,6 +7,7 @@
 // table index, and the string table offset.
 
 #include <assert.h>
+#include "test_fixtures.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,9 +42,6 @@
 #define STR_MALLOC 1u
 #define STR_FREE   9u
 #define STR_LOCAL  15u
-
-static void put_u32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, sizeof(v)); }
-static void put_u64(uint8_t *b, size_t off, uint64_t v) { memcpy(b + off, &v, sizeof(v)); }
 
 static void write_section(uint8_t *b, size_t off, const char *name, uint64_t addr,
                           uint64_t size, uint32_t flags, uint32_t reserved1) {
@@ -413,6 +411,18 @@ static void test_loaded_image_translates_the_indirect_table(void) {
     printf("  loaded-image-translates-the-indirect-table: PASS\n");
 }
 
+static void test_loaded_image_missing_linkedit_is_malformed(void) {
+    // An image that declares an indirect symbol table but no __LINKEDIT has
+    // nowhere for that table to live. It is malformed, not an image with no
+    // tables: reporting OK here would silently hand back an empty table.
+    _Alignas(8) uint8_t img[IMG_SIZE];
+    build_image(img);
+    hk_import_tables_t tables;
+    assert(hk_import_tables_from_loaded_image(img, sizeof(img), 0, &tables)
+           == HK_IMPORT_MALFORMED);
+    printf("  loaded-image-missing-linkedit-is-malformed: PASS\n");
+}
+
 int main(void) {
     verify_string_offsets();
     test_iterates_slots_with_names();
@@ -425,6 +435,7 @@ int main(void) {
     test_absent_tables_are_not_errors();
     test_null_arguments();
     test_loaded_image_translates_the_indirect_table();
+    test_loaded_image_missing_linkedit_is_malformed();
     printf("all import slot tests passed\n");
     return 0;
 }

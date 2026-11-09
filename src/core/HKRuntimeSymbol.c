@@ -1,4 +1,5 @@
 #include "HKRuntimeInternal.h"
+#include "HKPlatformPath.h"
 
 #if defined(__APPLE__)
 #include "HKImageCatalog.h"
@@ -6,6 +7,7 @@
 #include "../resolvers/HKSymbolResolve.h"
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <mach-o/dyld.h>
 
 #if !defined(__LP64__)
@@ -41,6 +43,12 @@ static bool hk_runtime_find_symbol_64(void *opaque, size_t index,
             entry->slide, lookup->symbol_name, HK_SYMBOL_NAME_C,
             HK_SYMBOL_VISIBILITY_PRIVATE_ALLOWED, &resolved) == HK_RESOLVE_OK &&
         resolved.address != 0) {
+        if ((resolved.export_flags & HK_EXPORT_FLAGS_KIND_ABSOLUTE) != 0) {
+            // An absolute export is not tied to a section, so there is no
+            // code/data classification to make.
+            lookup->address = (void *)resolved.address;
+            return false;
+        }
         bool is_code = false;
         hk_macho_status_t classification;
         if (resolved.source == HK_RESOLVE_SOURCE_SYMBOL_TABLE &&
@@ -123,12 +131,13 @@ static bool hk_runtime_load_legacy_resolver_locked(
         return true;
     }
 
-    static const char *const paths[] = {
-        "/usr/lib/libsubstitute.0.dylib",
-        "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
-    };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        void *handle = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
+    size_t path_count = 0;
+    const char *const *paths = hk_platform_substitute_paths(&path_count);
+    for (size_t i = 0; i < path_count; i++) {
+        char buf[PATH_MAX];
+        const char *resolved =
+            hk_platform_jb_path(paths[i], buf, sizeof(buf));
+        void *handle = dlopen(resolved, RTLD_LAZY | RTLD_LOCAL);
         if (!handle) {
             continue;
         }
@@ -248,6 +257,7 @@ hk_status_t hk_runtime_find_symbol(hk_runtime_t *runtime, const char *image_path
     *out_address = hk_runtime_find_symbol_legacy(image_path, symbol_name);
     return *out_address ? HK_STATUS_OK : HK_STATUS_UNAVAILABLE;
 #else
+    (void)image_path;
     return HK_STATUS_UNAVAILABLE;
 #endif
 }

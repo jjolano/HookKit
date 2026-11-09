@@ -3,13 +3,12 @@
 
 #if defined(__arm64__) || defined(__aarch64__)
 
+#include "../resolvers/HKMachO.h"
+#include "../resolvers/HKSymbolTable.h"
+
 #include <dispatch/dispatch.h>
-#include <dlfcn.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <mach-o/nlist.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,62 +16,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-struct hk_image {
-    void *map;                      // owned mmap of an on-disk Mach-O, or NULL for cache images
-    size_t map_size;
-    intptr_t slide;
-    const struct nlist_64 *nlist;
-    uint32_t nlist_count;
-    const char *strings;
-    uint32_t strings_size;
-    void *dl_handle;                // fallback for exported symbols
-    uint32_t *sect_flags;           // section flags in n_sect order (loaded image), or NULL
-    uint32_t sect_count;
-};
-
 // Pointer authentication (arm64e only; identity on plain arm64): private
 // symbols that resolve into instruction sections are returned signed with the
 // function-pointer key, discriminator 0 -- the same recipe hk_native.c uses
 // for the originals it hands out. Data symbols stay unsigned.
 #define hk_sym_strip(p) ((void *)hk_pac_strip_code((uintptr_t)(p)))
 #define hk_sym_sign(p)  ((void *)hk_pac_make_callable((uintptr_t)(p)))
-
-#pragma mark - Loaded image lookup
-
-static bool find_loaded_image(const char *path, const struct mach_header_64 **out_header, intptr_t *out_slide) {
-    uint32_t count = _dyld_image_count();
-
-    for(uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-
-        if(name && strcmp(name, path) == 0) {
-            *out_header = (const struct mach_header_64 *)_dyld_get_image_header(i);
-            *out_slide = _dyld_get_image_vmaddr_slide(i);
-            return true;
-        }
-    }
-
-    // Second pass through symlinks. Shared cache images have no file on disk,
-    // so realpath fails for them -- they can only match the pass above.
-    char resolved[PATH_MAX];
-
-    if(!realpath(path, resolved)) {
-        return false;
-    }
-
-    for(uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        char other[PATH_MAX];
-
-        if(name && realpath(name, other) && strcmp(other, resolved) == 0) {
-            *out_header = (const struct mach_header_64 *)_dyld_get_image_header(i);
-            *out_slide = _dyld_get_image_vmaddr_slide(i);
-            return true;
-        }
-    }
-
-    return false;
-}
 
 #pragma mark - dyld shared cache local symbols
 
@@ -101,9 +50,7 @@ struct hk_local_symbols_info {
 };
 
 struct hk_cache_symbols {
-    const uint8_t *map;
-    size_t map_size;
-    const struct nlist_64 *nlist;
+    const hk_macho_nlist64_t *nlist;
     uint32_t nlist_count;
     const char *strings;
     uint32_t strings_size;
@@ -112,8 +59,7 @@ struct hk_cache_symbols {
     size_t entry_stride;            // 12 (uint32 dylibOffset) or 16 (uint64)
     // Sorted (dylibOffset, entryIndex) index over `entries`, built once so
     // bind_cache_symbols is O(log entries) instead of a linear scan per
-    // image. The NULL-image private-symbol scan opens every loaded image, so
-    // the linear scan was ~5000 comparisons × ~600 images per lookup.
+    // image.
     struct hk_cache_entry_index *entry_index;
     uint32_t entry_index_count;
     bool valid;
@@ -204,8 +150,12 @@ static bool parse_cache_symbols(const uint8_t *map, size_t map_size, struct hk_c
     struct hk_local_symbols_info info;
     memcpy(&info, region, sizeof(info));
 
-    // Every sub-range must sit inside the local symbols region.
-    if((uint64_t)info.nlistOffset + ((uint64_t)info.nlistCount * sizeof(struct nlist_64)) > syms_size) {
+
+    if((uint64_t)info.nlistOffset + ((uint64_t)info.nlistCount * sizeof(hk_macho_nlist64_t)) > syms_size) {
+        return false;
+    }
+    uintptr_t nlist_address = (uintptr_t)(region + info.nlistOffset);
+    if((nlist_address % _Alignof(hk_macho_nlist64_t)) != 0) {
         return false;
     }
 
@@ -231,9 +181,7 @@ static bool parse_cache_symbols(const uint8_t *map, size_t map_size, struct hk_c
         return false;
     }
 
-    out->map = map;
-    out->map_size = map_size;
-    out->nlist = (const struct nlist_64 *)(region + info.nlistOffset);
+    out->nlist = (const hk_macho_nlist64_t *)(region + info.nlistOffset);
     out->nlist_count = info.nlistCount;
     out->strings = (const char *)(region + info.stringsOffset);
     out->strings_size = info.stringsSize;
@@ -251,7 +199,7 @@ static const struct hk_cache_symbols *cache_symbols(void) {
     static dispatch_once_t once = 0;
 
     dispatch_once(&once, ^{
-        // Deliberately NOT routed through HKJBPath. That prefixes the
+        // Deliberately NOT routed through the jailbreak-root helper. That prefixes the
         // jailbreak root (/var/jb/...) onto paths a rootless install
         // relocates, and the shared cache is not one of them -- it stays at
         // its system path on every jailbreak. Prefixing here would only ever
@@ -336,15 +284,23 @@ static bool cache_image_offset(const void *header, uint64_t *out_offset) {
     return true;
 }
 
-static bool bind_entry(const struct hk_cache_symbols *symbols, const uint8_t *entry, struct hk_image *image) {
-    image->nlist = symbols->nlist + entry_nlist_start(entry, symbols->entry_stride);
-    image->nlist_count = entry_nlist_count(entry, symbols->entry_stride);
-    image->strings = symbols->strings;
-    image->strings_size = symbols->strings_size;
+static bool bind_entry(const struct hk_cache_symbols *symbols, const uint8_t *entry,
+                       hk_symbol_table_view_t *out_view) {
+    uint32_t start = entry_nlist_start(entry, symbols->entry_stride);
+    uint32_t count = entry_nlist_count(entry, symbols->entry_stride);
+
+    if((uint64_t)start + count > symbols->nlist_count) {
+        return false;
+    }
+
+    out_view->nlist = symbols->nlist + start;
+    out_view->nlist_count = count;
+    out_view->strings = symbols->strings;
+    out_view->strings_size = symbols->strings_size;
     return true;
 }
 
-static bool bind_cache_symbols(const void *header, struct hk_image *image) {
+static bool bind_cache_symbols(const void *header, hk_symbol_table_view_t *out_view) {
     const struct hk_cache_symbols *symbols = cache_symbols();
     uint64_t dylib_offset = 0;
 
@@ -368,7 +324,7 @@ static bool bind_cache_symbols(const void *header, struct hk_image *image) {
         }
 
         if(lo < symbols->entry_index_count && symbols->entry_index[lo].dylib_offset == dylib_offset) {
-            return bind_entry(symbols, symbols->entries + ((size_t)symbols->entry_index[lo].entry_index * symbols->entry_stride), image);
+            return bind_entry(symbols, symbols->entries + ((size_t)symbols->entry_index[lo].entry_index * symbols->entry_stride), out_view);
         }
 
         return false;
@@ -381,271 +337,30 @@ static bool bind_cache_symbols(const void *header, struct hk_image *image) {
             continue;
         }
 
-        return bind_entry(symbols, entry, image);
+        return bind_entry(symbols, entry, out_view);
     }
 
     return false;
-}
-
-#pragma mark - On-disk Mach-O symbol table
-
-static bool bind_ondisk_symbols(const char *path, struct hk_image *image) {
-    int fd = open(path, O_RDONLY);
-
-    if(fd < 0) {
-        return false;
-    }
-
-    struct stat st;
-
-    if(fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(struct mach_header_64)) {
-        close(fd);
-        return false;
-    }
-
-    size_t size = (size_t)st.st_size;
-    void *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-
-    if(map == MAP_FAILED) {
-        return false;
-    }
-
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)map;
-
-    // Thin arm64 images only. iOS ships thin binaries; a fat header here means
-    // we simply fall through to dlsym.
-    if(mh->magic != MH_MAGIC_64) {
-        munmap(map, size);
-        return false;
-    }
-
-    const uint8_t *cursor = (const uint8_t *)map + sizeof(struct mach_header_64);
-    const uint8_t *limit = (const uint8_t *)map + size;
-
-    if((uint64_t)sizeof(struct mach_header_64) + mh->sizeofcmds > size) {
-        munmap(map, size);
-        return false;
-    }
-
-    for(uint32_t i = 0; i < mh->ncmds; i++) {
-        if(cursor + sizeof(struct load_command) > limit) {
-            break;
-        }
-
-        const struct load_command *lc = (const struct load_command *)cursor;
-
-        if(lc->cmdsize < sizeof(struct load_command) || cursor + lc->cmdsize > limit) {
-            break;
-        }
-
-        if(lc->cmd == LC_SYMTAB && lc->cmdsize >= sizeof(struct symtab_command)) {
-            const struct symtab_command *symtab = (const struct symtab_command *)lc;
-            uint64_t symend = (uint64_t)symtab->symoff + ((uint64_t)symtab->nsyms * sizeof(struct nlist_64));
-            uint64_t strend = (uint64_t)symtab->stroff + symtab->strsize;
-
-            if(symtab->nsyms == 0 || symend > size || strend > size) {
-                break;
-            }
-
-            image->map = map;
-            image->map_size = size;
-            image->nlist = (const struct nlist_64 *)((const uint8_t *)map + symtab->symoff);
-            image->nlist_count = symtab->nsyms;
-            image->strings = (const char *)map + symtab->stroff;
-            image->strings_size = symtab->strsize;
-            return true;
-        }
-
-        cursor += lc->cmdsize;
-    }
-
-    munmap(map, size);
-    return false;
-}
-
-#pragma mark - Section flags
-
-// Section flags of a *loaded* image's header, in n_sect order (1-based,
-// concatenated across segments in load-command order). Used to tell code
-// symbols (instruction sections, PAC-signed on arm64e) from data symbols
-// (plain pointers). The header belongs to a live image, so the command list
-// is dyld-validated; only a degenerate cmdsize is guarded.
-static uint32_t *collect_section_flags(const struct mach_header_64 *header, uint32_t *out_count) {
-    uint32_t count = 0;
-    const uint8_t *cursor = (const uint8_t *)header + sizeof(struct mach_header_64);
-
-    for(uint32_t i = 0; i < header->ncmds; i++) {
-        const struct load_command *lc = (const struct load_command *)cursor;
-
-        if(lc->cmdsize < sizeof(struct load_command)) {
-            break;
-        }
-
-        if(lc->cmd == LC_SEGMENT_64) {
-            count += ((const struct segment_command_64 *)lc)->nsects;
-        }
-
-        cursor += lc->cmdsize;
-    }
-
-    if(count == 0) {
-        *out_count = 0;
-        return NULL;
-    }
-
-    uint32_t *flags = malloc((size_t)count * sizeof(uint32_t));
-
-    if(!flags) {
-        *out_count = 0;
-        return NULL;
-    }
-
-    uint32_t idx = 0;
-    cursor = (const uint8_t *)header + sizeof(struct mach_header_64);
-
-    for(uint32_t i = 0; i < header->ncmds; i++) {
-        const struct load_command *lc = (const struct load_command *)cursor;
-
-        if(lc->cmdsize < sizeof(struct load_command)) {
-            break;
-        }
-
-        if(lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            const struct section_64 *sect = (const struct section_64 *)(seg + 1);
-
-            for(uint32_t s = 0; s < seg->nsects; s++) {
-                flags[idx++] = sect[s].flags;
-            }
-        }
-
-        cursor += lc->cmdsize;
-    }
-
-    *out_count = count;
-    return flags;
 }
 
 #pragma mark - Public API
 
-hk_image *hk_native_open_image(const char *path) {
-    if(!path || !*path) {
-        return NULL;
+// The load-command region of a live image: the fixed header plus its declared
+// sizeofcmds. The header is dyld-validated; this is the honest bound the
+// bounded Mach-O parser requires.
+static bool loaded_header_region(const void *header, size_t *out_size) {
+    hk_macho_header_t parsed;
+
+    if(hk_macho_peek_header(header, HK_MACHO_HEADER_64_SIZE, &parsed) != HK_MACHO_OK) {
+        return false;
     }
 
-    const struct mach_header_64 *header = NULL;
-    intptr_t slide = 0;
-
-    // Without a loaded image there is no slide, and therefore no runtime
-    // address any symbol could resolve to.
-    if(!find_loaded_image(path, &header, &slide)) {
-        return NULL;
+    if((uint64_t)parsed.sizeofcmds > SIZE_MAX - HK_MACHO_HEADER_64_SIZE) {
+        return false;
     }
 
-    struct hk_image *image = calloc(1, sizeof(struct hk_image));
-
-    if(!image) {
-        return NULL;
-    }
-
-    image->slide = slide;
-
-    image->dl_handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
-
-    image->sect_flags = collect_section_flags(header, &image->sect_count);
-
-    if(!bind_cache_symbols(header, image)) {
-        bind_ondisk_symbols(path, image);
-    }
-
-    // Even with no symbol table the handle is useful: dlsym still resolves
-    // exported symbols.
-    return (hk_image *)image;
-}
-
-void hk_native_close_image(hk_image *image) {
-    if(!image) {
-        return;
-    }
-
-    if(image->map) {
-        munmap(image->map, image->map_size);
-    }
-
-    if(image->dl_handle) {
-        dlclose(image->dl_handle);
-    }
-
-    free(image->sect_flags);
-    free(image);
-}
-
-// Substrate-style names arrive without the leading underscore that Mach-O
-// symbol tables carry ("malloc"); C++ mangled names keep theirs.
-static bool symbol_matches(const char *entry, const char *name) {
-    if(strcmp(entry, name) == 0) {
-        return true;
-    }
-
-    return entry[0] == '_' && strcmp(entry + 1, name) == 0;
-}
-
-static void *find_nlist_symbol(hk_image *image, const char *name,
-                               uint64_t *out_raw_value) {
-    if(image->nlist && image->strings) {
-        for(uint32_t i = 0; i < image->nlist_count; i++) {
-            const struct nlist_64 *symbol = &image->nlist[i];
-
-            if(symbol->n_un.n_strx == 0 || symbol->n_un.n_strx >= image->strings_size) {
-                continue;
-            }
-
-            if((symbol->n_type & N_TYPE) != N_SECT || symbol->n_value == 0) {
-                continue;
-            }
-
-            if(symbol_matches(image->strings + symbol->n_un.n_strx, name)) {
-                void *addr = (void *)(uintptr_t)((intptr_t)symbol->n_value + image->slide);
-
-                if(out_raw_value) {
-                    *out_raw_value = symbol->n_value;
-                }
-
-                // Sign code only: n_sect identifies the Mach-O section the
-                // symbol lives in. Instruction sections (code) get the
-                // function-pointer signature; data symbols and unknown
-                // sections stay unsigned (fail closed -- the callers that
-                // consume these strip them anyway).
-                if(symbol->n_sect > 0 && symbol->n_sect <= image->sect_count
-                   && (image->sect_flags[symbol->n_sect - 1]
-                       & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS))) {
-                    addr = hk_sym_sign(hk_sym_strip(addr));
-                }
-
-                return addr;
-            }
-        }
-    }
-
-    return NULL;
-}
-
-void *hk_native_find_symbol(hk_image *image, const char *name) {
-    if(!image || !name || !*name) {
-        return NULL;
-    }
-
-    void *found = find_nlist_symbol(image, name, NULL);
-    if(found) {
-        return found;
-    }
-
-    if(image->dl_handle) {
-        return dlsym(image->dl_handle, name);
-    }
-
-    return NULL;
+    *out_size = HK_MACHO_HEADER_64_SIZE + (size_t)parsed.sizeofcmds;
+    return true;
 }
 
 void *hk_native_find_loaded_cache_symbol(const void *header, intptr_t slide,
@@ -658,35 +373,47 @@ void *hk_native_find_loaded_cache_symbol(const void *header, intptr_t slide,
         return NULL;
     }
 
-    struct hk_image image;
-    memset(&image, 0, sizeof(image));
-    image.slide = slide;
-    image.sect_flags = collect_section_flags(header, &image.sect_count);
-    if(!bind_cache_symbols(header, &image)) {
-        free(image.sect_flags);
+    hk_symbol_table_view_t view;
+
+    if(!bind_cache_symbols(header, &view)) {
         return NULL;
     }
 
-    void *found = find_nlist_symbol(&image, name, out_raw_value);
-    free(image.sect_flags);
-    return found;
+    hk_symbol_query_t query = {
+        .name = name,
+        .convention = HK_SYMBOL_NAME_C,
+        .visibility = HK_SYMBOL_VISIBILITY_ANY,
+    };
+    hk_symbol_match_t match;
+
+    if(!hk_symbol_table_find(&view, &query, &match)) {
+        return NULL;
+    }
+
+    void *address = (void *)(uintptr_t)((intptr_t)match.n_value + slide);
+
+    // Sign code only: n_sect identifies the Mach-O section the symbol lives
+    // in. Instruction sections (code) get the function-pointer signature;
+    // data symbols and unknown sections stay unsigned (fail closed -- the
+    // callers that consume these strip them anyway).
+    size_t header_region = 0;
+    uint32_t section_flags = 0;
+
+    if(match.n_sect != 0 &&
+       loaded_header_region(header, &header_region) &&
+       hk_macho_section_flags(header, header_region, match.n_sect, &section_flags) == HK_MACHO_OK &&
+       hk_macho_section_is_code(section_flags)) {
+        address = hk_sym_sign(hk_sym_strip(address));
+    }
+
+    if(out_raw_value) {
+        *out_raw_value = match.n_value;
+    }
+
+    return address;
 }
 
 #else   // !arm64
-
-hk_image *hk_native_open_image(const char *path) {
-    (void)path;
-    return NULL;
-}
-
-void hk_native_close_image(hk_image *image) {
-    (void)image;
-}
-
-void *hk_native_find_symbol(hk_image *image, const char *name) {
-    (void)image; (void)name;
-    return NULL;
-}
 
 void *hk_native_find_loaded_cache_symbol(const void *header, intptr_t slide,
                                          const char *name,

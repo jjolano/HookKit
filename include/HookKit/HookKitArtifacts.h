@@ -4,12 +4,8 @@
 // filters them by caller identity.
 //
 // Field-for-field transcription of metadata/schemas/hookkit-artifact.schema.json,
-// which was itself designed from the spec's prose (section 7.3) back in
-// Milestone 1 -- writing the header from the schema, not from the prose a
-// second time, is what keeps the two from drifting apart. Real, stated
-// gap left over from Milestone 3 until now: this header didn't exist, so
-// no artifact ledger could produce anything of this shape -- closed here
-// before Milestone 4's ledger work continues on top of it.
+// which was designed from the spec's prose (section 7.3). Generating the header
+// from the schema keeps the two from drifting apart.
 
 #ifndef HOOKKIT_ARTIFACTS_H
 #define HOOKKIT_ARTIFACTS_H
@@ -89,10 +85,8 @@ typedef struct {
     bool execute;
 } hk_vm_protection_t;
 
-// Real, stated gap: this is a minimal identity (path + UUID + slide), not
-// a full resolved image-catalog entry -- Milestone 5's image catalog owns
-// that richer concept. An artifact only needs enough to identify WHICH
-// image, not everything the catalog will eventually know about it.
+// Minimal identity (path + UUID + slide), not a full resolved image-catalog
+// entry: an artifact only needs enough to identify which image.
 typedef struct {
     HK_STRUCT_HEADER;
 

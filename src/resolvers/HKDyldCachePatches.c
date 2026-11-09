@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "HKByteOrder.h"
 #include "HKMachO.h"
 #include "HKSymbolResolve.h"
 
@@ -38,18 +39,6 @@
 #define CACHE_GOT_EXPORT_V3_SIZE     12u
 #define CACHE_GOT_LOCATION_V3_SIZE   16u
 #define CACHE_GOT_LOCATION_V4_SIZE   16u
-
-static uint32_t read_u32(const uint8_t *p) {
-    uint32_t value;
-    memcpy(&value, p, sizeof(value));
-    return value;
-}
-
-static uint64_t read_u64(const uint8_t *p) {
-    uint64_t value;
-    memcpy(&value, p, sizeof(value));
-    return value;
-}
 
 static bool range_at(const uint8_t *base, size_t size, uint64_t offset,
                      uint64_t count, size_t stride, const uint8_t **out) {
@@ -183,25 +172,6 @@ static bool patch_array(const cache_view_t *view, uint64_t address,
            bytes <= view->patch_size - (start - patch_start);
 }
 
-static const char *bounded_string(const uint8_t *pool, size_t size,
-                                  uint32_t offset) {
-    if (offset >= size) {
-        return NULL;
-    }
-    const uint8_t *start = pool + offset;
-    return memchr(start, 0, size - offset) ? (const char *)start : NULL;
-}
-
-static bool candidate_matches(const hk_symbol_candidates_t *candidates,
-                              const char *name) {
-    for (unsigned i = 0; i < candidates->count; i++) {
-        if (strcmp(candidates->names[i], name) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static hk_pac_schema_t schema_v1_v3(uint32_t bits) {
     hk_pac_schema_t schema;
     memset(&schema, 0, sizeof(schema));
@@ -308,48 +278,48 @@ static hk_cache_patch_status_t parse_v1(
     }
     const uint8_t *p = view->patch;
     const uint8_t *images, *exports, *locations, *names;
-    uint64_t image_count = read_u64(p + 8);
-    uint64_t export_count = read_u64(p + 24);
-    uint64_t location_count = read_u64(p + 40);
-    uint64_t names_size = read_u64(p + 56);
-    if (!patch_array(view, read_u64(p), image_count, CACHE_IMAGE_PATCH_V1_SIZE, &images) ||
-        !patch_array(view, read_u64(p + 16), export_count, CACHE_EXPORT_V1_SIZE, &exports) ||
-        !patch_array(view, read_u64(p + 32), location_count, CACHE_LOCATION_V1_SIZE, &locations) ||
-        !patch_array(view, read_u64(p + 48), names_size, 1u, &names)) {
+    uint64_t image_count = hk_read_u64(p + 8);
+    uint64_t export_count = hk_read_u64(p + 24);
+    uint64_t location_count = hk_read_u64(p + 40);
+    uint64_t names_size = hk_read_u64(p + 56);
+    if (!patch_array(view, hk_read_u64(p), image_count, CACHE_IMAGE_PATCH_V1_SIZE, &images) ||
+        !patch_array(view, hk_read_u64(p + 16), export_count, CACHE_EXPORT_V1_SIZE, &exports) ||
+        !patch_array(view, hk_read_u64(p + 32), location_count, CACHE_LOCATION_V1_SIZE, &locations) ||
+        !patch_array(view, hk_read_u64(p + 48), names_size, 1u, &names)) {
         return HK_CACHE_PATCH_MALFORMED;
     }
     for (uint64_t i = 0; i < image_count; i++) {
         const uint8_t *image = images + i * CACHE_IMAGE_PATCH_V1_SIZE;
-        uint32_t first = read_u32(image);
-        uint32_t count = read_u32(image + 4);
+        uint32_t first = hk_read_u32(image);
+        uint32_t count = hk_read_u32(image + 4);
         if ((uint64_t)first + count > export_count) {
             return HK_CACHE_PATCH_MALFORMED;
         }
         for (uint32_t j = 0; j < count; j++) {
             const uint8_t *export = exports + (uint64_t)(first + j) * CACHE_EXPORT_V1_SIZE;
-            const char *name = bounded_string(names, (size_t)names_size,
-                                              read_u32(export + 12));
+            const char *name = hk_macho_string_in(names, (size_t)names_size,
+                                              hk_read_u32(export + 12));
             if (!name) {
                 return HK_CACHE_PATCH_MALFORMED;
             }
-            if (!candidate_matches(candidates, name)) {
+            if (!hk_symbol_candidates_contain(candidates, name)) {
                 continue;
             }
-            uint32_t loc_first = read_u32(export + 4);
-            uint32_t loc_count = read_u32(export + 8);
+            uint32_t loc_first = hk_read_u32(export + 4);
+            uint32_t loc_count = hk_read_u32(export + 8);
             if ((uint64_t)loc_first + loc_count > location_count) {
                 return HK_CACHE_PATCH_MALFORMED;
             }
             for (uint32_t k = 0; k < loc_count; k++) {
                 const uint8_t *loc = locations +
                     (uint64_t)(loc_first + k) * CACHE_LOCATION_V1_SIZE;
-                uint64_t offset = read_u32(loc);
+                uint64_t offset = hk_read_u32(loc);
                 uintptr_t address = (uintptr_t)view->base + (uintptr_t)offset;
                 if (!belongs_to_importer(target, address)) {
                     continue;
                 }
                 hk_cache_patch_status_t status = emit_location(
-                    target, view, offset, read_u32(loc + 8), false, false,
+                    target, view, offset, hk_read_u32(loc + 8), false, false,
                     visit, ctx);
                 if (status != HK_CACHE_PATCH_OK) {
                     return status;
@@ -385,14 +355,14 @@ typedef struct {
 static bool load_v2(const cache_view_t *view, uint32_t version,
                     table_v2_t *out) {
     const uint8_t *p = view->patch;
-    if (view->patch_size < (version >= 3 ? 152u : 104u) || read_u32(p + 4) != 0) {
+    if (view->patch_size < (version >= 3 ? 152u : 104u) || hk_read_u32(p + 4) != 0) {
         return false;
     }
     memset(out, 0, sizeof(*out));
 #define LOAD_PAIR(field, count_field, off, stride) \
     do { \
-        out->count_field = read_u64(p + (off) + 8u); \
-        if (!patch_array(view, read_u64(p + (off)), out->count_field, \
+        out->count_field = hk_read_u64(p + (off) + 8u); \
+        if (!patch_array(view, hk_read_u64(p + (off)), out->count_field, \
                          (stride), &out->field)) return false; \
     } while (0)
     LOAD_PAIR(images, image_count, 8u, CACHE_IMAGE_PATCH_V2_SIZE);
@@ -516,10 +486,10 @@ static bool cache_index_build(const cache_view_t *view, uint32_t version,
     size_t capacity = 0;
     for (uint64_t def = 0; def < table.image_count; def++) {
         const uint8_t *image = table.images + def * CACHE_IMAGE_PATCH_V2_SIZE;
-        uint32_t client_first = read_u32(image);
-        uint32_t client_count = read_u32(image + 4);
-        uint32_t export_first = read_u32(image + 8);
-        uint32_t export_count = read_u32(image + 12);
+        uint32_t client_first = hk_read_u32(image);
+        uint32_t client_count = hk_read_u32(image + 4);
+        uint32_t export_first = hk_read_u32(image + 8);
+        uint32_t export_count = hk_read_u32(image + 12);
         if ((uint64_t)client_first + client_count > table.client_count ||
             (uint64_t)export_first + export_count > table.image_export_count ||
             capacity > SIZE_MAX - export_count) {
@@ -543,15 +513,15 @@ static bool cache_index_build(const cache_view_t *view, uint32_t version,
     size_t used = 0;
     for (uint64_t def = 0; def < table.image_count; def++) {
         const uint8_t *image = table.images + def * CACHE_IMAGE_PATCH_V2_SIZE;
-        uint32_t export_first = read_u32(image + 8);
-        uint32_t export_count = read_u32(image + 12);
+        uint32_t export_first = hk_read_u32(image + 8);
+        uint32_t export_count = hk_read_u32(image + 12);
         for (uint32_t e = 0; e < export_count; e++) {
             uint32_t global_export = export_first + e;
             const uint8_t *export = table.image_exports +
                 (uint64_t)global_export * CACHE_IMAGE_EXPORT_V2_SIZE;
-            const char *name = bounded_string(
+            const char *name = hk_macho_string_in(
                 table.names, (size_t)table.names_size,
-                read_u32(export + 4) & 0x0FFFFFFFu);
+                hk_read_u32(export + 4) & 0x0FFFFFFFu);
             if (!name) {
                 free(entries);
                 return false;
@@ -623,18 +593,18 @@ static hk_cache_patch_status_t emit_client_export(
     const table_v2_t *table, uint32_t version, uint32_t global_export,
     const uint8_t *client_export, hk_cache_patch_visit_fn visit, void *ctx,
     bool *found) {
-    if (read_u32(client_export) != global_export) {
+    if (hk_read_u32(client_export) != global_export) {
         return HK_CACHE_PATCH_OK;
     }
-    uint32_t first = read_u32(client_export + 4);
-    uint32_t count = read_u32(client_export + 8);
+    uint32_t first = hk_read_u32(client_export + 4);
+    uint32_t count = hk_read_u32(client_export + 8);
     if ((uint64_t)first + count > table->location_count) {
         return HK_CACHE_PATCH_MALFORMED;
     }
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *loc = table->locations +
             (uint64_t)(first + i) * CACHE_LOCATION_V2_SIZE;
-        uint32_t offset = read_u32(loc);
+        uint32_t offset = hk_read_u32(loc);
         uint64_t image_offset = (uintptr_t)target->image_header -
                                 (uintptr_t)view->base;
         if (image_offset > view->size || offset > view->size - image_offset) {
@@ -642,7 +612,7 @@ static hk_cache_patch_status_t emit_client_export(
         }
         hk_cache_patch_status_t status = emit_location(
             target, view, image_offset + offset,
-            read_u32(loc + 4), version == 4, false, visit, ctx);
+            hk_read_u32(loc + 4), version == 4, false, visit, ctx);
         if (status != HK_CACHE_PATCH_OK) {
             return status;
         }
@@ -656,11 +626,11 @@ static hk_cache_patch_status_t emit_got_export(
     const table_v2_t *table, uint32_t version, uint32_t global_export,
     const uint8_t *got_export, hk_cache_patch_visit_fn visit, void *ctx,
     bool *found) {
-    if (read_u32(got_export) != global_export) {
+    if (hk_read_u32(got_export) != global_export) {
         return HK_CACHE_PATCH_OK;
     }
-    uint32_t first = read_u32(got_export + 4);
-    uint32_t count = read_u32(got_export + 8);
+    uint32_t first = hk_read_u32(got_export + 4);
+    uint32_t count = hk_read_u32(got_export + 8);
     if ((uint64_t)first + count > table->got_location_count) {
         return HK_CACHE_PATCH_MALFORMED;
     }
@@ -672,7 +642,7 @@ static hk_cache_patch_status_t emit_got_export(
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *loc = table->got_locations + (uint64_t)(first + i) * stride;
         hk_cache_patch_status_t status = emit_location(
-            target, view, read_u64(loc), read_u32(loc + 8), version == 4,
+            target, view, hk_read_u64(loc), hk_read_u32(loc + 8), version == 4,
             true, visit, ctx);
         if (status != HK_CACHE_PATCH_OK) {
             return status;
@@ -694,20 +664,20 @@ static hk_cache_patch_status_t emit_export_uses(
     uint64_t def, uint32_t global_export, hk_cache_patch_visit_fn visit,
     void *ctx, bool *found) {
     const uint8_t *image = table->images + def * CACHE_IMAGE_PATCH_V2_SIZE;
-    uint32_t client_first = read_u32(image);
-    uint32_t client_count = read_u32(image + 4);
+    uint32_t client_first = hk_read_u32(image);
+    uint32_t client_count = hk_read_u32(image + 4);
     if ((uint64_t)client_first + client_count > table->client_count) {
         return HK_CACHE_PATCH_MALFORMED;
     }
     for (uint32_t c = 0; c < client_count; c++) {
         const uint8_t *client = table->clients +
             (uint64_t)(client_first + c) * CACHE_CLIENT_V2_SIZE;
-        uint32_t ce_first = read_u32(client + 4);
-        uint32_t ce_count = read_u32(client + 8);
+        uint32_t ce_first = hk_read_u32(client + 4);
+        uint32_t ce_count = hk_read_u32(client + 8);
         if ((uint64_t)ce_first + ce_count > table->client_export_count) {
             return HK_CACHE_PATCH_MALFORMED;
         }
-        if (read_u32(client) != importer_index) {
+        if (hk_read_u32(client) != importer_index) {
             continue;
         }
         for (uint32_t ce = 0; ce < ce_count; ce++) {
@@ -726,8 +696,8 @@ static hk_cache_patch_status_t emit_export_uses(
     }
     const uint8_t *got_client = table->got_clients +
         def * CACHE_GOT_CLIENT_V3_SIZE;
-    uint32_t ge_first = read_u32(got_client);
-    uint32_t ge_count = read_u32(got_client + 4);
+    uint32_t ge_first = hk_read_u32(got_client);
+    uint32_t ge_count = hk_read_u32(got_client + 4);
     if ((uint64_t)ge_first + ge_count > table->got_export_count) {
         return HK_CACHE_PATCH_MALFORMED;
     }
@@ -792,7 +762,7 @@ static hk_cache_patch_status_t parse_v2_v4(
             const cache_index_entry_t *entry = &index->entries[next[pick]++];
             const uint8_t *export = table.image_exports +
                 (uint64_t)entry->export_index * CACHE_IMAGE_EXPORT_V2_SIZE;
-            if ((read_u32(export + 4) >> 28) != 0) {
+            if ((hk_read_u32(export + 4) >> 28) != 0) {
                 return HK_CACHE_PATCH_UNSUPPORTED;
             }
             lookup_append(lookup, entry->defining_image, entry->export_index);
@@ -814,9 +784,9 @@ static hk_cache_patch_status_t parse_v2_v4(
             def = lookup->matches[match].defining_image;
         }
         const uint8_t *image = table.images + def * CACHE_IMAGE_PATCH_V2_SIZE;
-        uint32_t export_first = read_u32(image + 8);
-        uint32_t export_count = read_u32(image + 12);
-        if ((uint64_t)read_u32(image) + read_u32(image + 4) > table.client_count ||
+        uint32_t export_first = hk_read_u32(image + 8);
+        uint32_t export_count = hk_read_u32(image + 12);
+        if ((uint64_t)hk_read_u32(image) + hk_read_u32(image + 4) > table.client_count ||
             (uint64_t)export_first + export_count > table.image_export_count) {
             return HK_CACHE_PATCH_MALFORMED;
         }
@@ -829,14 +799,14 @@ static hk_cache_patch_status_t parse_v2_v4(
             uint32_t global_export = export_first + e;
             const uint8_t *export = table.image_exports +
                 (uint64_t)global_export * CACHE_IMAGE_EXPORT_V2_SIZE;
-            uint32_t name_and_kind = read_u32(export + 4);
+            uint32_t name_and_kind = hk_read_u32(export + 4);
             if (!reuse) {
-                const char *name = bounded_string(table.names, (size_t)table.names_size,
+                const char *name = hk_macho_string_in(table.names, (size_t)table.names_size,
                                                   name_and_kind & 0x0FFFFFFFu);
                 if (!name) {
                     return HK_CACHE_PATCH_MALFORMED;
                 }
-                if (!candidate_matches(candidates, name)) {
+                if (!hk_symbol_candidates_contain(candidates, name)) {
                     continue;
                 }
                 lookup_append(lookup, def, global_export);
@@ -874,28 +844,28 @@ hk_cache_patch_status_t hk_dyld_cache_iterate_symbol_uses_with_lookup(
         (uintptr_t)target->image_header - cache_start >= target->cache_size) {
         return HK_CACHE_PATCH_NOT_CACHE;
     }
-    uint32_t mapping_offset = read_u32(base + DCH_MAPPING_OFFSET);
-    uint32_t mapping_count = read_u32(base + DCH_MAPPING_COUNT);
+    uint32_t mapping_offset = hk_read_u32(base + DCH_MAPPING_OFFSET);
+    uint32_t mapping_count = hk_read_u32(base + DCH_MAPPING_COUNT);
     const uint8_t *mappings;
     if (mapping_count == 0 ||
         !range_at(base, target->cache_size, mapping_offset, mapping_count,
-                  DCH_MAPPING_INFO_SIZE, &mappings) || read_u64(mappings + 16) != 0) {
+                  DCH_MAPPING_INFO_SIZE, &mappings) || hk_read_u64(mappings + 16) != 0) {
         return HK_CACHE_PATCH_MALFORMED;
     }
-    uint64_t unslid_base = read_u64(mappings);
+    uint64_t unslid_base = hk_read_u64(mappings);
     uintptr_t slide = cache_start - (uintptr_t)unslid_base;
     if (target->image_slide != slide) {
         return HK_CACHE_PATCH_MALFORMED;
     }
 
-    uint32_t images_offset = read_u32(base + DCH_IMAGES_OFFSET_OLD);
-    uint32_t images_count = read_u32(base + DCH_IMAGES_COUNT_OLD);
+    uint32_t images_offset = hk_read_u32(base + DCH_IMAGES_OFFSET_OLD);
+    uint32_t images_count = hk_read_u32(base + DCH_IMAGES_COUNT_OLD);
     if (mapping_offset >= DCH_IMAGES_COUNT + sizeof(uint32_t)) {
         if (target->cache_size < DCH_IMAGES_COUNT + sizeof(uint32_t)) {
             return HK_CACHE_PATCH_MALFORMED;
         }
-        images_offset = read_u32(base + DCH_IMAGES_OFFSET);
-        images_count = read_u32(base + DCH_IMAGES_COUNT);
+        images_offset = hk_read_u32(base + DCH_IMAGES_OFFSET);
+        images_count = hk_read_u32(base + DCH_IMAGES_COUNT);
     }
     const uint8_t *images;
     if (!range_at(base, target->cache_size, images_offset, images_count,
@@ -905,15 +875,15 @@ hk_cache_patch_status_t hk_dyld_cache_iterate_symbol_uses_with_lookup(
     uint32_t importer_index = UINT32_MAX;
     for (uint32_t i = 0; i < images_count; i++) {
         const uint8_t *image = images + (size_t)i * DCH_IMAGE_INFO_SIZE;
-        uint64_t address = read_u64(image);
+        uint64_t address = hk_read_u64(image);
         if (address < unslid_base ||
             address - unslid_base >= target->cache_size ||
             cache_start + (uintptr_t)(address - unslid_base) !=
                 (uintptr_t)target->image_header) {
             continue;
         }
-        const char *path = bounded_string(base, target->cache_size,
-                                          read_u32(image + 24));
+        const char *path = hk_macho_string_in(base, target->cache_size,
+                                          hk_read_u32(image + 24));
         if (!path || strcmp(path, target->image_path) != 0) {
             return HK_CACHE_PATCH_MALFORMED;
         }
@@ -928,19 +898,19 @@ hk_cache_patch_status_t hk_dyld_cache_iterate_symbol_uses_with_lookup(
         if (mapping_offset < DCH_IMAGES_TEXT_COUNT + 8u) {
             return HK_CACHE_PATCH_MALFORMED;
         }
-        uint64_t text_offset = read_u64(base + DCH_IMAGES_TEXT_OFFSET);
-        uint64_t text_count = read_u64(base + DCH_IMAGES_TEXT_COUNT);
+        uint64_t text_offset = hk_read_u64(base + DCH_IMAGES_TEXT_OFFSET);
+        uint64_t text_count = hk_read_u64(base + DCH_IMAGES_TEXT_COUNT);
         const uint8_t *texts;
         if (!range_at(base, target->cache_size, text_offset, text_count,
                       DCH_TEXT_INFO_SIZE, &texts)) {
             return HK_CACHE_PATCH_MALFORMED;
         }
         bool uuid_match = false;
-        uint64_t image_unslid = read_u64(images +
+        uint64_t image_unslid = hk_read_u64(images +
             (size_t)importer_index * DCH_IMAGE_INFO_SIZE);
         for (uint64_t i = 0; i < text_count; i++) {
             const uint8_t *text = texts + i * DCH_TEXT_INFO_SIZE;
-            if (read_u64(text + 16) == image_unslid) {
+            if (hk_read_u64(text + 16) == image_unslid) {
                 uuid_match = memcmp(text, target->uuid, 16) == 0;
                 break;
             }
@@ -950,8 +920,8 @@ hk_cache_patch_status_t hk_dyld_cache_iterate_symbol_uses_with_lookup(
         }
     }
 
-    uint64_t patch_addr = read_u64(base + DCH_PATCH_INFO_ADDR);
-    uint64_t patch_size = read_u64(base + DCH_PATCH_INFO_SIZE);
+    uint64_t patch_addr = hk_read_u64(base + DCH_PATCH_INFO_ADDR);
+    uint64_t patch_size = hk_read_u64(base + DCH_PATCH_INFO_SIZE);
     if (patch_addr == 0 || patch_size == 0) {
         if (mapping_offset >= DCH_FORMAT_FLAGS + sizeof(uint32_t) &&
             target->cache_size < DCH_FORMAT_FLAGS + sizeof(uint32_t)) {
@@ -959,7 +929,7 @@ hk_cache_patch_status_t hk_dyld_cache_iterate_symbol_uses_with_lookup(
         }
         bool built_from_chains =
             mapping_offset >= DCH_FORMAT_FLAGS + sizeof(uint32_t) &&
-            (read_u32(base + DCH_FORMAT_FLAGS) & (1u << 11)) != 0;
+            (hk_read_u32(base + DCH_FORMAT_FLAGS) & (1u << 11)) != 0;
         return built_from_chains ? HK_CACHE_PATCH_MALFORMED
                                  : HK_CACHE_PATCH_NO_METADATA;
     }
@@ -979,13 +949,16 @@ hk_cache_patch_status_t hk_dyld_cache_iterate_symbol_uses_with_lookup(
         HK_RESOLVE_OK) {
         return HK_CACHE_PATCH_INVALID_ARGUMENT;
     }
+    if (view.patch_size < 4u) {
+        return HK_CACHE_PATCH_MALFORMED;
+    }
     uint32_t version = mapping_offset <= DCH_SWIFT_OPTS_SIZE
-        ? 1u : read_u32(view.patch);
+        ? 1u : hk_read_u32(view.patch);
     if (view.patch_size < 24u) {
         return HK_CACHE_PATCH_MALFORMED;
     }
     uint64_t patch_image_count = version == 1
-        ? read_u64(view.patch + 8) : read_u64(view.patch + 16);
+        ? hk_read_u64(view.patch + 8) : hk_read_u64(view.patch + 16);
     if (patch_image_count != images_count) {
         return HK_CACHE_PATCH_MALFORMED;
     }

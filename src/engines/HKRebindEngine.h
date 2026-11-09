@@ -80,13 +80,12 @@ typedef struct {
 } hk_rebind_target_t;
 
 typedef struct {
-    uintptr_t address;   // runtime address of the slot
+    uintptr_t address;
     uint64_t original;   // value read during prepare, before any write
     uint64_t callable_original; // standard IA/discriminator-zero base target
     int64_t addend;
     hk_pac_schema_t schema;
     bool weak_import;
-    bool from_chained;   // found via chained fixups rather than LC_DYSYMTAB
     bool from_cache;
 } hk_rebind_site_t;
 

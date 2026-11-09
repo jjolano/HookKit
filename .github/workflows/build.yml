@@ -93,22 +93,7 @@ jobs:
           HOOKKIT_SKIP_OBJC: "1"
         run: |
           set -euo pipefail
-          make test-header-compile \
-            test-shadow-manifest test-provider-evidence \
-            test-runtime-lifecycle test-plan-lifecycle test-hook-add \
-            test-plan-analyze test-engine-registry test-backend-policy \
-            test-backend-enumeration test-plan-prepare test-plan-commit \
-            test-ownership test-domain-gate test-artifact-ledger \
-            test-installed-original test-plan-model test-fault-injection \
-            test-image-catalog test-symbol-table test-macho test-export-trie \
-            test-symbol-resolve test-import-slots test-chained-fixups \
-            test-pointer-auth test-cache-patches test-rebind-engine \
-            test-rebind-pac test-rebind-wired test-memory-engine \
-            test-memory-wired test-objc-engine test-objc-wired \
-            test-inline-engine test-inline-wired test-image-scope \
-            test-reloc-inline-engine test-reloc-inline-wired \
-            test-static-continuation test-provider-vtable \
-            test-reloc test-swift-abi test-swift-engine
+          make test
 
   pac:
     name: macos-pac

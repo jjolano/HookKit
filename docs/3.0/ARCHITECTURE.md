@@ -107,14 +107,14 @@ The repository uses:
 
 ```text
 include/
-  HookKit.h                    # Objective-C v1/2 compatibility umbrella
+  HookKit.h                    # Objective-C HKSubstitutor compatibility umbrella
   HookKit/
     HookKit.h                  # C API umbrella
-    Compat.h Core.h Hook.h Module.h
+    HookKitLegacyTypes.h       # legacy scalar types shared with the ObjC umbrella
     HookKitBase.h HookKitTargets.h HookKitRuntime.h HookKitPlan.h
     HookKitResults.h HookKitArtifacts.h HookKitObjC.h HookKitSwift.h
 src/
-  compatibility/              # v1/2 facade and module-class translators
+  compatibility/              # HKSubstitutor facade and C bridge
   core/                       # runtime, plans, reports, ownership, artifacts
   engines/                    # built-in engines and provider adapters
   internal/                   # framework-private Objective-C/platform seams
@@ -147,6 +147,7 @@ docs/3.0/
 .theos/                       # generated build, release, bench, and rebuild output
 ```
 
-HookKit 3 ships the `hk_*` runtime together with the v1/2 compatibility
-facade, compatibility classes, headers, and linker surface. Historical ABI
-snapshot tooling is not part of the repository or release gate.
+HookKit 3 ships the `hk_*` runtime together with the reduced `HKSubstitutor`
+compatibility facade for Shadow 3.7.6. The v1 module classes and the old
+provider-call shim are not part of the framework. Historical ABI snapshot
+tooling is not part of the repository or release gate.

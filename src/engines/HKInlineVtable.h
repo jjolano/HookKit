@@ -36,10 +36,8 @@ extern "C" {
 // Image-scope refusals are reported with codes offset past the engine's own
 // hk_inline_status_t values, so a caller reading error_code can tell an
 // image-scope refusal from an inline-engine one without a second field.
-#define HK_INLINE_DIAG_IMAGE_SCOPE_BASE 100
 // Refusing a non-atomic entry patch. Distinct code so it is not confused with
 // an engine refusal or an image-scope one.
-#define HK_INLINE_DIAG_NON_ATOMIC_PATCH 200
 
 // Registered as the engine context. Caller-owned and not copied: it must
 // outlive the runtime it is registered with.

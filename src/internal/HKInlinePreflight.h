@@ -3,7 +3,7 @@
 // hk_inline_preflight_basic — the backend-INDEPENDENT checks: PAC strip,
 // 4-byte alignment, self-hook rejection, readable+executable replacement and
 // target entry. Every inline-capable dispatch runs these before any engine is
-// reached (see hk_shared_inline_preflight_ok), so a misaligned, self-hooked,
+// reached, so a misaligned, self-hooked,
 // unmapped or non-executable target is refused side-effect-free on EVERY
 // inline backend, whatever its relocator.
 //

@@ -3,9 +3,7 @@
 
 #include <mach/mach_time.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 static int (*dobbyOriginal)(int);
 static int (*nativeOriginal)(int);
@@ -145,24 +143,19 @@ int main(void) {
         int failures = 0;
         volatile int argument = 10;
 
-        // These explicit raw IDs pin the built-in engines for this probe; the
-        // provider path has its own dedicated device-provider*-smoke coverage.
-
-        HKSubstitutor *dobby = [HKSubstitutor
-            substitutorWithBackendIDs:@[@"inline-relocating", @"memory"]];
+        // Automatic routing: the provider path has its own dedicated
+        // device-provider*-smoke coverage.
+        HKSubstitutor *dobby = [HKSubstitutor defaultSubstitutor];
         hookkit_status_t status = [dobby hookFunction:(void *)dobbyTarget
             withReplacement:(void *)dobbyReplacement outOldPtr:(void **)&dobbyOriginal];
         int dobbyValue = dobbyTarget(argument);
-        // This raw-ID override deliberately pins the built-in engines, so the
-        // hook is verified by its observable effect rather than activeType.
         BOOL dobbyOK = status == HK_OK &&
             dobbyOriginal && dobbyHits == 1 && dobbyValue == 155 && dobbyOriginal(argument) == 55;
         printf("Dobby: %s status=%d original=%p hits=%d value=%d\n",
             dobbyOK ? "PASS" : "FAIL", status, dobbyOriginal, dobbyHits, dobbyValue);
         failures += !dobbyOK;
 
-        HKSubstitutor *native = [HKSubstitutor
-            substitutorWithBackendIDs:@[@"inline-relocating", @"memory"]];
+        HKSubstitutor *native = [HKSubstitutor defaultSubstitutor];
         status = [native hookFunction:(void *)nativeTarget
             withReplacement:(void *)nativeReplacement outOldPtr:(void **)&nativeOriginal];
         int nativeValue = nativeTarget(argument);
@@ -172,7 +165,7 @@ int main(void) {
             nativeOK ? "PASS" : "FAIL", status, nativeOriginal, nativeHits, nativeValue);
         failures += !nativeOK;
 
-        HKSubstitutor *message = [HKSubstitutor substitutorWithCategory:HK_CAT_MESSAGE];
+        HKSubstitutor *message = [HKSubstitutor new];
         status = [message hookMessageInClass:DeviceSmokeProbe.class withSelector:@selector(value)
             withReplacement:(void *)messageReplacement outOldPtr:(void **)&messageOriginal];
         NSInteger messageValue = [[DeviceSmokeProbe new] value];
@@ -180,22 +173,6 @@ int main(void) {
         printf("Message: %s status=%d original=%p value=%ld\n",
             messageOK ? "PASS" : "FAIL", status, messageOriginal, (long)messageValue);
         failures += !messageOK;
-
-        void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
-            MAP_ANON | MAP_PRIVATE, -1, 0);
-        uint32_t before = 0xD65F03C0;
-        uint32_t after = 0xD503201F;
-        BOOL memoryOK = page != MAP_FAILED;
-        if(memoryOK) {
-            memcpy(page, &before, sizeof(before));
-            status = [dobby hookMemory:page withData:&after size:sizeof(after)];
-            uint32_t actual = 0;
-            memcpy(&actual, page, sizeof(actual));
-            memoryOK = status == HK_OK && actual == after;
-            munmap(page, 4096);
-        }
-        printf("Memory: %s\n", memoryOK ? "PASS" : "FAIL");
-        failures += !memoryOK;
 
         // Entry patch shape: with a trampoline page placed within +/-128MB of
         // the target, the entry is a single B (0b000101 in the top 6 bits),
@@ -208,8 +185,7 @@ int main(void) {
         printf("Entry patch: %s insn=0x%08x\n",
             (entry & 0xFC000000u) == 0x14000000u ? "atomic B" : "16-byte fallback", entry);
 
-        HKSubstitutor *stress = [HKSubstitutor
-            substitutorWithBackendIDs:@[@"inline-relocating", @"memory"]];
+        HKSubstitutor *stress = [HKSubstitutor defaultSubstitutor];
         int installed = 0;
         BOOL stressOK = YES;
 

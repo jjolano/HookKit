@@ -2,34 +2,10 @@
 // why decoding uses shifts/masks rather than the vendored bitfield structs.
 
 #include "HKChainedFixups.h"
+#include "HKByteOrder.h"
+#include "HKMachO.h"
 
 #include <string.h>
-
-static uint32_t read_u32(const uint8_t *p) {
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static uint64_t read_u64(const uint8_t *p) {
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-// Returns the NUL-terminated string at `offset` within the pool, or NULL if
-// the offset is out of range or the string never terminates inside it.
-static const char *pool_string(const uint8_t *pool, size_t pool_size, uint64_t offset) {
-    if (offset >= (uint64_t)pool_size) {
-        return NULL;
-    }
-    for (size_t i = (size_t)offset; i < pool_size; i++) {
-        if (pool[i] == '\0') {
-            return (const char *)pool + offset;
-        }
-    }
-    return NULL;
-}
 
 static uint32_t import_entry_size(uint32_t format) {
     switch (format) {
@@ -53,13 +29,13 @@ hk_chained_status_t hk_chained_fixups_parse(const void *blob, size_t size,
     memset(out_fixups, 0, sizeof(*out_fixups));
     out_fixups->blob = base;
     out_fixups->size = size;
-    out_fixups->fixups_version = read_u32(base + 0);
-    out_fixups->starts_offset  = read_u32(base + 4);
-    out_fixups->imports_offset = read_u32(base + 8);
-    out_fixups->symbols_offset = read_u32(base + 12);
-    out_fixups->imports_count  = read_u32(base + 16);
-    out_fixups->imports_format = read_u32(base + 20);
-    out_fixups->symbols_format = read_u32(base + 24);
+    out_fixups->fixups_version = hk_read_u32(base + 0);
+    out_fixups->starts_offset  = hk_read_u32(base + 4);
+    out_fixups->imports_offset = hk_read_u32(base + 8);
+    out_fixups->symbols_offset = hk_read_u32(base + 12);
+    out_fixups->imports_count  = hk_read_u32(base + 16);
+    out_fixups->imports_format = hk_read_u32(base + 20);
+    out_fixups->symbols_format = hk_read_u32(base + 24);
 
     // Only version 0 is defined. A newer payload may lay its fields out
     // differently, so refuse rather than misparse it as if it were version 0.
@@ -78,7 +54,7 @@ hk_chained_status_t hk_chained_fixups_parse(const void *blob, size_t size,
     }
     out_fixups->import_entry_size = entry_size;
 
-    // Every declared region must lie inside the blob.
+
     if (out_fixups->starts_offset > size ||
         out_fixups->imports_offset > size ||
         out_fixups->symbols_offset > size) {
@@ -113,7 +89,7 @@ hk_chained_status_t hk_chained_import_at(const hk_chained_fixups_t *fixups,
     case HK_CHAINED_IMPORT:
     case HK_CHAINED_IMPORT_ADDEND: {
         // lib_ordinal:8, weak_import:1, name_offset:23
-        uint32_t word = read_u32(entry);
+        uint32_t word = hk_read_u32(entry);
         out_import->lib_ordinal = (int32_t)(int8_t)(uint8_t)(word & 0xffu);
         out_import->weak_import = ((word >> 8) & 0x1u) != 0;
         name_offset = (word >> 9) & 0x7fffffu;
@@ -126,19 +102,19 @@ hk_chained_status_t hk_chained_import_at(const hk_chained_fixups_t *fixups,
     }
     case HK_CHAINED_IMPORT_ADDEND64: {
         // lib_ordinal:16, weak_import:1, reserved:15, name_offset:32
-        uint64_t word = read_u64(entry);
+        uint64_t word = hk_read_u64(entry);
         out_import->lib_ordinal = (int32_t)(int16_t)(uint16_t)(word & 0xffffu);
         out_import->weak_import = ((word >> 16) & 0x1u) != 0;
         name_offset = (word >> 32) & 0xffffffffull;
-        out_import->addend = (int64_t)read_u64(entry + 8);
+        out_import->addend = (int64_t)hk_read_u64(entry + 8);
         break;
     }
     default:
         return HK_CHAINED_UNSUPPORTED_FORMAT;
     }
 
-    const char *name = pool_string(fixups->blob + fixups->symbols_offset,
-                                   fixups->symbols_size, name_offset);
+    const char *name = hk_macho_string_in(fixups->blob + fixups->symbols_offset,
+                                          fixups->symbols_size, name_offset);
     if (!name) {
         return HK_CHAINED_MALFORMED;
     }
@@ -153,7 +129,7 @@ hk_chained_status_t hk_chained_imports_find(const hk_chained_fixups_t *fixups,
     if (!fixups || !name || !out_import) {
         return HK_CHAINED_INVALID_ARGUMENT;
     }
-    // The same normalization rule as every other resolver, from one place.
+
     hk_symbol_candidates_t candidates;
     hk_resolve_status_t rc = hk_symbol_build_candidates(name, convention, &candidates);
     if (rc == HK_RESOLVE_NAME_TOO_LONG) {
@@ -169,23 +145,15 @@ hk_chained_status_t hk_chained_imports_find(const hk_chained_fixups_t *fixups,
         if (status != HK_CHAINED_OK) {
             return status;  // a malformed entry is not something to skip past
         }
-        for (unsigned c = 0; c < candidates.count; c++) {
-            if (strcmp(import.symbol_name, candidates.names[c]) == 0) {
-                *out_import = import;
-                return HK_CHAINED_OK;
-            }
+        if (hk_symbol_candidates_contain(&candidates, import.symbol_name)) {
+            *out_import = import;
+            return HK_CHAINED_OK;
         }
     }
     return HK_CHAINED_NOT_FOUND;
 }
 
 // ---- traversal ----------------------------------------------------------
-
-static uint16_t read_u16(const uint8_t *p) {
-    uint16_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
 
 // Stride in bytes between consecutive chain entries, per pointer format.
 // Returns 0 for a format this parser does not decode -- callers must reject
@@ -267,7 +235,7 @@ typedef struct {
     uint64_t storage_segment_size;
     uint16_t pointer_format;
     uint32_t stride;
-    uint64_t segment_start;   // segment_offset
+    uint64_t segment_start;
     uint64_t segment_end;     // segment_offset + page_count * page_size
     uint32_t segment_index;
     hk_chained_bind_visit_fn visit;
@@ -292,7 +260,7 @@ static hk_chained_status_t walk_chain(chain_ctx_t *c, uint64_t offset) {
             return HK_CHAINED_MALFORMED;
         }
 
-        uint64_t raw = read_u64(c->storage + (size_t)c->storage_segment_start +
+        uint64_t raw = hk_read_u64(c->storage + (size_t)c->storage_segment_start +
                                 (size_t)within_segment);
         chained_ptr_t ptr;
         decode_pointer(raw, c->pointer_format, &ptr);
@@ -316,7 +284,7 @@ static hk_chained_status_t walk_chain(chain_ctx_t *c, uint64_t offset) {
         }
 
         if (ptr.next == 0) {
-            return HK_CHAINED_OK;  // end of chain
+            return HK_CHAINED_OK;
         }
         uint64_t advanced = offset + (uint64_t)ptr.next * (uint64_t)c->stride;
         // Defense in depth: with a nonzero stride this cannot fail, which is
@@ -344,11 +312,11 @@ static hk_chained_status_t walk_segment(const hk_chained_fixups_t *fixups,
     }
     const uint8_t *seg = blob + seg_info_offset;
 
-    uint32_t declared_size = read_u32(seg + 0);
-    uint16_t page_size     = read_u16(seg + 4);
-    uint16_t ptr_format    = read_u16(seg + 6);
-    uint64_t segment_off   = read_u64(seg + 8);
-    uint16_t page_count    = read_u16(seg + 20);
+    uint32_t declared_size = hk_read_u32(seg + 0);
+    uint16_t page_size     = hk_read_u16(seg + 4);
+    uint16_t ptr_format    = hk_read_u16(seg + 6);
+    uint64_t segment_off   = hk_read_u64(seg + 8);
+    uint16_t page_count    = hk_read_u16(seg + 20);
 
     if (page_size == 0) {
         return HK_CHAINED_MALFORMED;  // would make every page start identical
@@ -408,9 +376,9 @@ static hk_chained_status_t walk_segment(const hk_chained_fixups_t *fixups,
     const uint8_t *page_start = seg + HK_CHAINED_STARTS_IN_SEGMENT_HEADER;
 
     for (uint16_t page = 0; page < page_count; page++) {
-        uint16_t start = read_u16(page_start + (size_t)page * sizeof(uint16_t));
+        uint16_t start = hk_read_u16(page_start + (size_t)page * sizeof(uint16_t));
         if (start == HK_CHAINED_PTR_START_NONE) {
-            continue;  // no fixups on this page
+            continue;
         }
         uint64_t page_base = segment_off + (uint64_t)page * (uint64_t)page_size;
 
@@ -421,9 +389,9 @@ static hk_chained_status_t walk_segment(const hk_chained_fixups_t *fixups,
             for (;;) {
                 uint64_t entry_off = (uint64_t)index * sizeof(uint16_t);
                 if (entry_off + sizeof(uint16_t) > starts_extent) {
-                    return HK_CHAINED_MALFORMED;  // list runs past the starts array
+                    return HK_CHAINED_MALFORMED;
                 }
-                uint16_t entry = read_u16(page_start + (size_t)entry_off);
+                uint16_t entry = hk_read_u16(page_start + (size_t)entry_off);
                 uint16_t offset_in_page = entry & ~HK_CHAINED_PTR_START_LAST;
 
                 hk_chained_status_t status = walk_chain(&c, page_base + offset_in_page);
@@ -469,7 +437,7 @@ static hk_chained_status_t iterate_binds(
     if (starts > blob_size || blob_size - starts < sizeof(uint32_t)) {
         return HK_CHAINED_MALFORMED;
     }
-    uint32_t seg_count = read_u32(blob + starts);
+    uint32_t seg_count = hk_read_u32(blob + starts);
     uint64_t table_bytes = (uint64_t)seg_count * sizeof(uint32_t);
     if (table_bytes > (uint64_t)(blob_size - starts - sizeof(uint32_t))) {
         return HK_CHAINED_MALFORMED;
@@ -480,9 +448,9 @@ static hk_chained_status_t iterate_binds(
 
     for (uint32_t i = 0; i < seg_count && !stopped; i++) {
         uint32_t seg_info_offset =
-            read_u32(blob + starts + sizeof(uint32_t) + (size_t)i * sizeof(uint32_t));
+            hk_read_u32(blob + starts + sizeof(uint32_t) + (size_t)i * sizeof(uint32_t));
         if (seg_info_offset == 0) {
-            continue;  // this segment has no fixups
+            continue;
         }
         if (segments && i >= segment_count) {
             return HK_CHAINED_MALFORMED;

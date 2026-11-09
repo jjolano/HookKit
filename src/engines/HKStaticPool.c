@@ -44,7 +44,7 @@ uintptr_t hk_static_pool_claim(hk_static_pool_t *pool, size_t size, uintptr_t ne
         }
     }
     if (best == pool->slot_count) {
-        return 0;  // exhausted -- an expected outcome for a fixed budget
+        return 0;
     }
     pool->used |= (1ull << best);
     return pool->base + (uintptr_t)best * pool->slot_size;
@@ -56,7 +56,7 @@ void hk_static_pool_release(hk_static_pool_t *pool, uintptr_t slot) {
     }
     uintptr_t offset = slot - pool->base;
     if (offset % pool->slot_size != 0) {
-        return;  // not a slot base: ignore rather than corrupt the bitmap
+        return;
     }
     uintptr_t index = offset / pool->slot_size;
     if (index >= pool->slot_count) {

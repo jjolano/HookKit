@@ -6,27 +6,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "HKIDs.h"
 #include "HKArtifactLedger.h"
 
 // Builds an owned report from `count` result snapshots. Copies by value
 // (see HKReportInternal.h on why that's sufficient today). Returns NULL on
 // OOM -- callers propagate HK_STATUS_OUT_OF_MEMORY.
-hk_report_t *hk_report_create(const hk_hook_result_t *results, size_t count) {
+hk_report_t *hk_report_create(const hk_hook_result_t *results, size_t count,
+                              hk_artifact_ledger_t *ledger) {
     hk_report_t *report = (hk_report_t *)calloc(1, sizeof(hk_report_t));
     if (!report) {
         return NULL;
     }
-    report->report_id = hk_id_generate();
-    report->artifacts = hk_artifact_ledger_create();
-    if (!report->artifacts) {
-        free(report);
-        return NULL;
-    }
+    report->artifacts = ledger;  // NULL is a valid empty ledger
     if (count > 0) {
         report->results = (hk_hook_result_t *)malloc(count * sizeof(hk_hook_result_t));
         if (!report->results) {
-            hk_artifact_ledger_destroy(report->artifacts);
             free(report);
             return NULL;
         }
@@ -43,18 +37,6 @@ void hk_report_release(hk_report_t *report) {
     hk_artifact_ledger_destroy(report->artifacts);
     free(report->results);
     free(report);
-}
-
-// Swaps a populated ledger in for the empty one the report was born with,
-// destroying the empty one. Ownership of `ledger` moves to the report.
-void hk_report_adopt_artifact_ledger(hk_report_t *report, hk_artifact_ledger_t *ledger) {
-    if (!report) {
-        return;
-    }
-    if (report->artifacts != ledger) {
-        hk_artifact_ledger_destroy(report->artifacts);
-        report->artifacts = ledger;
-    }
 }
 
 // Public (HookKitArtifacts.h). Deep-copies the report's artifact ledger

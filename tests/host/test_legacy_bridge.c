@@ -108,7 +108,7 @@ int main(void) {
                 hk_hook_spec_t specs[2];
                 char ids[2][48];
                 void **originals[2];
-                int results[2] = {0};
+                hookkit_status_t results[2] = {0};
                 for (size_t i = 0; i < count; i++) {
                     fixture.targets[i] = fixture_aligned_alloc(16, 32);
                     assert(fixture.targets[i]);
@@ -116,16 +116,18 @@ int main(void) {
                     originals[i] = &fixture.originals[i];
                     assert(hk_legacy_build_function_spec(fixture.targets[i],
                         (void *)((uintptr_t)fixture.targets[i] + 64), originals[i],
-                        ids[i], sizeof(ids[i]), &specs[i]) == HK_LEGACY_OK);
+                        ids[i], sizeof(ids[i]), &specs[i]) == HK_OK);
                 }
-                int expected = mode == SUCCESS ? HK_LEGACY_OK : mode == REFUSE ? HK_LEGACY_ERR_NOT_SUPPORTED :
-                    mode == WRITE_PARTIAL ? HK_LEGACY_ERR_PARTIAL : HK_LEGACY_ERR;
+                hookkit_status_t expected = mode == SUCCESS ? HK_OK : mode == REFUSE ? HK_ERR_NOT_SUPPORTED :
+                    mode == WRITE_PARTIAL ? HK_ERR_PARTIAL : HK_ERR;
                 if (single) {
-                    int status = hk_legacy_hook_function(fixture.targets[0], specs[0].replacement, originals[0]);
-                    assert(status == (api_error ? HK_LEGACY_ERR : expected));
+                    hookkit_status_t status = hk_legacy_hook_function(
+                        fixture.targets[0], specs[0].replacement,
+                        originals[0], NULL);
+                    assert(status == expected);
                 } else {
-                    int status = hk_legacy_apply_specs(specs, originals, count, results);
-                    assert(status == (mode == SUCCESS ? HK_LEGACY_OK : HK_LEGACY_ERR));
+                    hookkit_status_t status = hk_legacy_apply_specs(specs, originals, count, results, NULL);
+                    assert(status == (mode == SUCCESS ? HK_OK : HK_ERR));
                     for (size_t i = 0; i < count; i++) assert(results[i] == expected);
                 }
                 assert(fixture.allocations == count && fixture.writes == count);

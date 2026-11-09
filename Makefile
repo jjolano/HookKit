@@ -45,7 +45,7 @@ HK_HOST_ONLY_GOALS = test test-legacy-bridge test-native-write test-reloc test-s
 	test-ownership test-domain-gate test-artifact-ledger \
 	test-installed-original test-plan-model test-fault-injection \
 	test-image-catalog test-symbol-table test-macho test-export-trie \
-	test-symbol-resolve test-import-slots test-chained-fixups \
+	test-migrate test-symbol-resolve test-import-slots test-chained-fixups \
 	test-pointer-auth test-cache-patches test-rebind-engine \
 	test-rebind-pac test-rebind-file-cache test-rebind-wired test-memory-engine \
 	test-memory-wired test-objc-engine test-objc-wired \
@@ -74,10 +74,10 @@ FRAMEWORK_NAME = HookKit
 HookKit_FILES = \
 	src/compatibility/HKSubstitutor.m \
 	src/compatibility/HKLegacyFacade.c \
-	src/compatibility/HKLegacyModules.m \
 	src/core/HKArtifactLedger.c src/core/HKIDs.c src/core/HKOwnership.c \
 	src/core/HKImageCatalog.c src/core/HKImageScope.c \
 	src/core/HKInstalled.c src/core/HKPlan.c src/core/HKReport.c \
+	src/core/HKPlatformPath.c \
 	src/core/HKRuntime.c src/core/HKRuntimeSymbol.c \
 	src/engines/HKInlineEngine.c src/engines/HKInlineVtable.c \
 	src/engines/HKMemoryEngine.c src/engines/HKMemoryVtable.c \
@@ -237,7 +237,7 @@ test-rebind-file-cache:
 # targets; no fake engine.
 .PHONY: test-memory-wired
 test-memory-wired:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_memory_wired tests/host/test_memory_wired.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_memory_wired$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_memory_wired tests/host/test_memory_wired.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_memory_wired$(ECHO_END)
 
 .PHONY: test-memory-engine
 test-memory-engine:
@@ -269,7 +269,7 @@ test-reloc-inline-engine:
 # original-requirement routing criterion earns its keep.
 .PHONY: test-reloc-inline-wired
 test-reloc-inline-wired:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_reloc_inline_wired tests/host/test_reloc_inline_wired.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_reloc_inline_wired$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_reloc_inline_wired tests/host/test_reloc_inline_wired.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_reloc_inline_wired$(ECHO_END)
 
 # HookKit 3.0 static continuation (Milestone 9): a fixed pool of trampoline
 # slots that were executable at load, driven by the SAME relocating engine
@@ -278,7 +278,7 @@ test-reloc-inline-wired:
 # does.
 .PHONY: test-static-continuation
 test-static-continuation:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_static_continuation tests/host/test_static_continuation.c src/engines/HKStaticPool.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_static_continuation$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_static_continuation tests/host/test_static_continuation.c src/engines/HKStaticPool.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_static_continuation$(ECHO_END)
 
 # HookKit 3.0 image-scope check (src/core/HKImageScope.c): does an address
 # actually lie in the image a request named, and is that image the expected
@@ -305,7 +305,7 @@ test-inline-engine:
 # address-target path. No fake engine; the only fake is the write seam.
 .PHONY: test-inline-wired
 test-inline-wired:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_inline_wired tests/host/test_inline_wired.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_inline_wired$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_inline_wired tests/host/test_inline_wired.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_inline_wired$(ECHO_END)
 
 # HookKit 3.0 end-to-end: the plan lifecycle driving the REAL ObjC engine
 # through its runtime adapter (Milestone 6). Third engine wired in, and the
@@ -313,7 +313,7 @@ test-inline-wired:
 # ObjC-target path. No fake engine; the only fake is the runtime seam.
 .PHONY: test-objc-wired
 test-objc-wired:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_objc_wired tests/host/test_objc_wired.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_objc_wired$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_objc_wired tests/host/test_objc_wired.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_objc_wired$(ECHO_END)
 
 # HookKit 3.0 end-to-end: the plan lifecycle driving the REAL rebind engine
 # through its runtime adapter (Milestone 6). Real analyze/prepare/commit, real
@@ -321,7 +321,7 @@ test-objc-wired:
 # buffer-backed seam, real artifacts in the report. No fake engine.
 .PHONY: test-rebind-wired
 test-rebind-wired:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_rebind_wired tests/host/test_rebind_wired.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_rebind_wired$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_rebind_wired tests/host/test_rebind_wired.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_rebind_wired$(ECHO_END)
 
 # Milestone 5 conformance run against a REAL Mach-O image. Deliberately NOT
 # part of `make test`: it needs a specimen pulled off a device, and specimens
@@ -347,13 +347,27 @@ conformance:
 HK_SANITIZE_FLAGS = $(if $(HOOKKIT_SANITIZE),-fsanitize=$(HOOKKIT_SANITIZE) -fno-omit-frame-pointer -g)
 HK_TEST_CC = clang $(HK_SANITIZE_FLAGS)
 HK_TEST_CXX = clang++ $(HK_SANITIZE_FLAGS)
+HK_HOST_TEST_TARGETS = test-native-write test-legacy-bridge \
+	test-reloc test-swift-abi test-swift-engine test-header-compile \
+	test-shadow-manifest test-provider-evidence test-runtime-lifecycle \
+	test-plan-lifecycle test-hook-add test-plan-analyze test-engine-registry \
+	test-backend-policy test-backend-enumeration test-plan-prepare \
+	test-plan-commit test-ownership test-domain-gate test-artifact-ledger \
+	test-installed-original test-plan-model test-fault-injection \
+	test-image-catalog test-symbol-table test-macho test-export-trie \
+	test-migrate test-symbol-resolve test-import-slots test-chained-fixups \
+	test-pointer-auth test-cache-patches test-rebind-engine test-rebind-pac \
+	test-rebind-file-cache test-rebind-wired test-memory-engine \
+	test-memory-wired test-objc-engine test-objc-wired test-inline-engine \
+	test-inline-wired test-image-scope test-reloc-inline-engine \
+	test-reloc-inline-wired test-static-continuation test-provider-vtable
+
 .PHONY: test
-test: test-native-write test-legacy-bridge
-	$(ECHO_NOTHING)$(MAKE) test-reloc test-swift-abi test-swift-engine test-header-compile test-shadow-manifest test-provider-evidence test-runtime-lifecycle test-plan-lifecycle test-hook-add test-plan-analyze test-engine-registry test-backend-policy test-backend-enumeration test-plan-prepare test-plan-commit test-ownership test-domain-gate test-artifact-ledger test-installed-original test-plan-model test-fault-injection test-image-catalog test-symbol-table test-macho test-export-trie test-symbol-resolve test-import-slots test-chained-fixups test-pointer-auth test-cache-patches test-rebind-engine test-rebind-pac test-rebind-file-cache test-rebind-wired test-memory-engine test-memory-wired test-objc-engine test-objc-wired test-inline-engine test-inline-wired test-image-scope test-reloc-inline-engine test-reloc-inline-wired test-static-continuation test-provider-vtable$(ECHO_END)
+test: $(HK_HOST_TEST_TARGETS)
 
 .PHONY: test-legacy-bridge
 test-legacy-bridge:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_legacy_bridge tests/host/test_legacy_bridge.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c src/engines/HKSwiftEngine.c src/native/hk_swift.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_legacy_bridge$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_legacy_bridge tests/host/test_legacy_bridge.c $(HK_CORE_SOURCES) src/engines/HKSwiftEngine.c src/native/hk_swift.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_legacy_bridge$(ECHO_END)
 
 .PHONY: test-native-write
 # The native-vm fixtures shadow the platform <mach/mach.h> and
@@ -373,6 +387,10 @@ test-pointer-auth:
 test-cache-patches:
 	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -DHK_CACHE_PATCH_TEST -o $(THEOS_OBJ_DIR)/test_cache_patches tests/host/test_cache_patches.c src/resolvers/HKDyldCachePatches.c src/resolvers/HKMachO.c src/resolvers/HKSymbolResolve.c src/resolvers/HKSymbolTable.c src/resolvers/HKExportTrie.c src/native/hk_symbols.c && $(THEOS_OBJ_DIR)/test_cache_patches$(ECHO_END)
 
+.PHONY: test-migrate
+test-migrate:
+	$(ECHO_NOTHING)python3 tools/test_migrate.py$(ECHO_END)
+
 .PHONY: test-shadow-manifest
 test-shadow-manifest:
 	$(ECHO_NOTHING)python3 tools/shadow-manifest-extract/test_extract.py && python3 tools/shadow-manifest-extract/test_logos_extract.py$(ECHO_END)
@@ -383,7 +401,7 @@ test-provider-evidence:
 
 .PHONY: test-provider-vtable
 test-provider-vtable:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_provider_vtable tests/host/test_provider_vtable.c src/engines/HKProviderVtable.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_provider_vtable$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_provider_vtable tests/host/test_provider_vtable.c src/engines/HKProviderVtable.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_provider_vtable$(ECHO_END)
 
 # Host-side relocator test. Runs on the build machine, not the device: it only
 # exercises instruction decode/re-encode, which is where the crashes come from.
@@ -429,7 +447,7 @@ test-header-compile:
 # calls returned OK. -lpthread for pthread_once (the process-nonce guard).
 .PHONY: test-runtime-lifecycle
 test-runtime-lifecycle:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_runtime_lifecycle tests/host/test_runtime_lifecycle.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKInstalled.c src/core/HKReport.c src/core/HKArtifactLedger.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_runtime_lifecycle$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_runtime_lifecycle tests/host/test_runtime_lifecycle.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_runtime_lifecycle$(ECHO_END)
 
 # HookKit 3.0 plan lifecycle + domain registration test (Milestone 4):
 # real src/core/HKPlan.c. The critical property this exercises is
@@ -439,7 +457,7 @@ test-runtime-lifecycle:
 # rather than stored inline in that array.
 .PHONY: test-plan-lifecycle
 test-plan-lifecycle:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_lifecycle tests/host/test_plan_lifecycle.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_lifecycle$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_lifecycle tests/host/test_plan_lifecycle.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_lifecycle$(ECHO_END)
 
 # HookKit 3.0 hook registration test (Milestone 4): real hk_plan_add_hook,
 # the deep copy of the full target union (symbol/address/objc/memory).
@@ -448,7 +466,7 @@ test-plan-lifecycle:
 # and recursive HK_IMAGE_EXPLICIT_SET ownership.
 .PHONY: test-hook-add
 test-hook-add:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_hook_add tests/host/test_hook_add.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_hook_add$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_hook_add tests/host/test_hook_add.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_hook_add$(ECHO_END)
 
 # HookKit 3.0 plan analysis test (Milestone 4): real hk_plan_analyze +
 # hk_report_t (src/core/HKReport.c). No engine registry exists yet, so
@@ -458,7 +476,7 @@ test-hook-add:
 # exist yet.
 .PHONY: test-plan-analyze
 test-plan-analyze:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_analyze tests/host/test_plan_analyze.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_analyze$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_analyze tests/host/test_plan_analyze.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_analyze$(ECHO_END)
 
 # HookKit 3.0 engine registry test (Milestone 4's "fake engines"): proves
 # hk_plan_analyze actually consults registered engines now (see
@@ -469,16 +487,16 @@ test-plan-analyze:
 # an ineligible engine registered earlier.
 .PHONY: test-engine-registry
 test-engine-registry:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_engine_registry tests/host/test_engine_registry.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_engine_registry$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_engine_registry tests/host/test_engine_registry.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_engine_registry$(ECHO_END)
 
 # HookKit 3.0 runtime ordering plus strict backend-ID selection.
 .PHONY: test-backend-policy
 test-backend-policy:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_backend_policy tests/host/test_backend_policy.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_backend_policy$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_backend_policy tests/host/test_backend_policy.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_backend_policy$(ECHO_END)
 
 .PHONY: test-backend-enumeration
 test-backend-enumeration:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_backend_enumeration tests/host/test_backend_enumeration.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_backend_enumeration$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_backend_enumeration tests/host/test_backend_enumeration.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_backend_enumeration$(ECHO_END)
 
 # HookKit 3.0 plan preparation test (Milestone 4): real hk_plan_prepare.
 # Covers the per-hook outcome transitions (ANALYZED -> PREPARED/
@@ -488,7 +506,7 @@ test-backend-enumeration:
 # tests/host/fake_engines.h with test-engine-registry.
 .PHONY: test-plan-prepare
 test-plan-prepare:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_prepare tests/host/test_plan_prepare.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_prepare$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_prepare tests/host/test_plan_prepare.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_prepare$(ECHO_END)
 
 # HookKit 3.0 plan commit test (Milestone 4): real hk_plan_commit. The
 # property under test is the mutation-state -> outcome mapping (spec
@@ -498,11 +516,11 @@ test-plan-prepare:
 # from reading the switch statement.
 .PHONY: test-plan-commit
 test-plan-commit:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_commit tests/host/test_plan_commit.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKOwnership.c src/core/HKRuntime.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_commit$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_commit tests/host/test_plan_commit.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_commit$(ECHO_END)
 
 .PHONY: test-ownership
 test-ownership:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_ownership tests/host/test_ownership.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKOwnership.c src/core/HKRuntime.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_ownership$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_ownership tests/host/test_ownership.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_ownership$(ECHO_END)
 
 # HookKit 3.0 domain preparation gate test (spec section 15.1): a domain
 # with require_all_mandatory_prepared set, containing a mandatory hook
@@ -514,7 +532,7 @@ test-ownership:
 # rollup depends on) -- see the fix's comment in HKPlan.c.
 .PHONY: test-domain-gate
 test-domain-gate:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_domain_gate tests/host/test_domain_gate.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_domain_gate$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_domain_gate tests/host/test_domain_gate.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_domain_gate$(ECHO_END)
 
 # HookKit 3.0 artifact ledger test (spec section 7 / Milestone 4). Exercises
 # the append + immutable-snapshot read path directly (no engine populates
@@ -532,7 +550,7 @@ test-artifact-ledger:
 # core set since it drives a real commit end to end.
 .PHONY: test-installed-original
 test-installed-original:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_installed_original tests/host/test_installed_original.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_installed_original$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_installed_original tests/host/test_installed_original.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_installed_original$(ECHO_END)
 
 # HookKit 3.0 model-based test of the plan lifecycle state machine (Milestone
 # 4). An independent reference model predicts accept/reject + resulting state
@@ -542,7 +560,7 @@ test-installed-original:
 # test-plan-prepare / test-plan-commit.
 .PHONY: test-plan-model
 test-plan-model:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_model tests/host/test_plan_model.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_model$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_plan_model tests/host/test_plan_model.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_plan_model$(ECHO_END)
 
 # HookKit 3.0 fault-injection (OOM) sweep (Milestone 4). Wraps
 # malloc/calloc/realloc via the linker so it can fail the Nth allocation, then
@@ -552,7 +570,7 @@ test-plan-model:
 # also catch OOM-path leaks; here it catches crashes and the state invariant.
 .PHONY: test-fault-injection
 test-fault-injection:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 $(if $(filter Linux,$(HOST_OS)),-Wl$(comma)--wrap=malloc$(comma)--wrap=calloc$(comma)--wrap=realloc) -o $(THEOS_OBJ_DIR)/test_fault_injection tests/host/test_fault_injection.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_fault_injection$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 $(if $(filter Linux,$(HOST_OS)),-Wl$(comma)--wrap=malloc$(comma)--wrap=calloc$(comma)--wrap=realloc) -o $(THEOS_OBJ_DIR)/test_fault_injection tests/host/test_fault_injection.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_fault_injection$(ECHO_END)
 
 # HookKit 3.0 image catalog test (Milestone 5). The platform-agnostic half:
 # selector matching (all 6 hk_image_selector_kind_t cases + EXPLICIT_SET
@@ -663,6 +681,9 @@ comma := ,
 # compile) stays green. HOOKKIT_CANONICAL_3-gated providers (Dobby/Gum/
 # ElleKit/Substitute) are deliberately excluded: host tests never define
 # HOOKKIT_CANONICAL_3, so those stay unreferenced either way.
+HK_CORE_SOURCES = src/core/HKImageCatalog.c src/core/HKIDs.c \
+	src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c \
+	src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c
 HK_PLATFORM_ENGINE_SOURCES = src/core/HKImageScope.c src/engines/HKInlineEngine.c src/engines/HKInlineVtable.c src/engines/HKMemoryEngine.c src/engines/HKMemoryVtable.c src/engines/HKObjCEngine.c src/engines/HKObjCVtable.c src/engines/HKRebindEngine.c src/engines/HKRebindVtable.c src/engines/HKRelocInlineEngine.c src/engines/HKRelocInlineVtable.c src/resolvers/HKChainedFixups.c src/resolvers/HKDyldCachePatches.c src/resolvers/HKExportTrie.c src/resolvers/HKImportSlots.c src/resolvers/HKMachO.c src/resolvers/HKSymbolResolve.c src/resolvers/HKSymbolTable.c src/native/hk_arm64.c src/native/hk_native.c src/native/hk_symbols.c
 HK_PLATFORM_ENGINE_LDFLAGS = $(if $(filter Darwin,$(HOST_OS)),-lobjc)
 MODERN_TOOLCHAIN ?= $(THEOS)/toolchain/modern/linux/iphone
@@ -728,7 +749,7 @@ DEVICE_SMOKE_TARGETS := device-smoke
 # 9-13 predates Swift's stable ABI), so select them on the driver actually
 # existing instead of failing that lane on a missing binary.
 DEVICE_SWIFT_REAL_TARGETS := $(if $(wildcard $(DEVICE_CANONICAL_SWIFTC)),\
-	device-swift-real-smoke device-swift-facade-real-smoke)
+	device-swift-real-smoke)
 DEVICE_CANONICAL_TARGETS := device-lifecycle-smoke device-objc-smoke device-swift-smoke \
 	$(DEVICE_SWIFT_REAL_TARGETS) \
 	device-catalog-smoke device-resolver-smoke device-rebind-smoke \
@@ -792,10 +813,6 @@ device-swift-smoke:
 device-swift-real-smoke:
 	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(call DEVICE_CANONICAL_SWIFT_OBJECT,$(THEOS_OBJ_DIR)/device_swift_real_probe.o,tests/device/device_swift_real_probe.swift) && $(call DEVICE_CANONICAL_SWIFT_ABI_GUARD,$(THEOS_OBJ_DIR)/device_swift_real_probe.o) && $(DEVICE_CANONICAL_CLANG) -Wall -Wextra -Werror -O0 -fno-inline -target $(DEVICE_CANONICAL_ARCH)-apple-ios$(DEVICE_CANONICAL_MIN) -isysroot $(DEVICE_CANONICAL_SDK) -I$(CURDIR)/include -c -o $(THEOS_OBJ_DIR)/device_swift_real_smoke.o tests/device/device_swift_real_smoke.c && $(DEVICE_CANONICAL_SWIFTC) -target $(DEVICE_CANONICAL_ARCH)-apple-ios$(DEVICE_CANONICAL_MIN) -sdk $(DEVICE_CANONICAL_SDK) $(SWIFT_DEVICE_RESOURCE_DIR_FLAG) -use-ld=$(DEVICE_CANONICAL_LD) -F$(CURDIR)/.theos/obj -framework HookKit -Xlinker -rpath -Xlinker /Library/Frameworks -Xlinker -rpath -Xlinker /var/jb/Library/Frameworks -Xlinker -rpath -Xlinker /usr/lib/swift -o $(THEOS_OBJ_DIR)/device_swift_real_smoke $(THEOS_OBJ_DIR)/device_swift_real_smoke.o $(THEOS_OBJ_DIR)/device_swift_real_probe.o && $(DEVICE_CANONICAL_LDID) -S$(CURDIR)/tests/device/device_smoke.entitlements $(THEOS_OBJ_DIR)/device_swift_real_smoke$(ECHO_END)
 
-.PHONY: device-swift-facade-real-smoke
-device-swift-facade-real-smoke:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(call DEVICE_CANONICAL_SWIFT_OBJECT,$(THEOS_OBJ_DIR)/device_swift_real_probe.o,tests/device/device_swift_real_probe.swift) && $(call DEVICE_CANONICAL_SWIFT_ABI_GUARD,$(THEOS_OBJ_DIR)/device_swift_real_probe.o) && $(DEVICE_CANONICAL_CLANG) -Wall -Wextra -Werror -O0 -fno-inline -fobjc-arc -target $(DEVICE_CANONICAL_ARCH)-apple-ios$(DEVICE_CANONICAL_MIN) -isysroot $(DEVICE_CANONICAL_SDK) -I$(CURDIR)/include -c -o $(THEOS_OBJ_DIR)/device_swift_facade_real_smoke.o tests/device/device_swift_facade_real_smoke.m && $(DEVICE_CANONICAL_SWIFTC) -target $(DEVICE_CANONICAL_ARCH)-apple-ios$(DEVICE_CANONICAL_MIN) -sdk $(DEVICE_CANONICAL_SDK) $(SWIFT_DEVICE_RESOURCE_DIR_FLAG) -use-ld=$(DEVICE_CANONICAL_LD) -F$(CURDIR)/.theos/obj -framework HookKit -Xlinker -framework -Xlinker Foundation -Xlinker -rpath -Xlinker /Library/Frameworks -Xlinker -rpath -Xlinker /var/jb/Library/Frameworks -Xlinker -rpath -Xlinker /usr/lib/swift -o $(THEOS_OBJ_DIR)/device_swift_facade_real_smoke $(THEOS_OBJ_DIR)/device_swift_facade_real_smoke.o $(THEOS_OBJ_DIR)/device_swift_real_probe.o && $(DEVICE_CANONICAL_LDID) -S$(CURDIR)/tests/device/device_smoke.entitlements $(THEOS_OBJ_DIR)/device_swift_facade_real_smoke$(ECHO_END)
-
 .PHONY: device-catalog-smoke
 device-catalog-smoke:
 	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(DEVICE_CANONICAL_CLANG) -Wall -Wextra -Werror -O0 -fno-inline -target $(DEVICE_CANONICAL_ARCH)-apple-ios$(DEVICE_CANONICAL_MIN) -isysroot $(DEVICE_CANONICAL_SDK) -I$(CURDIR)/include -I$(CURDIR)/src/core -I$(CURDIR)/src/resolvers -o $(THEOS_OBJ_DIR)/device_catalog_smoke tests/device/device_image_catalog.c src/core/HKImageCatalog.c src/resolvers/HKMachO.c && $(DEVICE_CANONICAL_LDID) -S$(CURDIR)/tests/device/device_smoke.entitlements $(THEOS_OBJ_DIR)/device_catalog_smoke$(ECHO_END)
@@ -814,7 +831,7 @@ device-legacy-facade-smoke:
 
 .PHONY: device-legacy-bridge-smoke
 device-legacy-bridge-smoke:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(DEVICE_CANONICAL_CLANG) -Wall -Wextra -Werror -std=c11 -O0 -fno-inline -target $(DEVICE_CANONICAL_ARCH)-apple-ios$(DEVICE_CANONICAL_MIN) -isysroot $(DEVICE_CANONICAL_SDK) -I$(CURDIR)/include -o $(THEOS_OBJ_DIR)/device_legacy_bridge tests/device/device_legacy_bridge.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c src/engines/HKStaticPool.c src/engines/HKSwiftEngine.c src/native/hk_swift.c $(HK_PLATFORM_ENGINE_SOURCES) -lobjc -framework CoreFoundation && $(DEVICE_CANONICAL_LDID) -S$(CURDIR)/tests/device/device_smoke.entitlements $(THEOS_OBJ_DIR)/device_legacy_bridge$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(DEVICE_CANONICAL_CLANG) -Wall -Wextra -Werror -std=c11 -O0 -fno-inline -target $(DEVICE_CANONICAL_ARCH)-apple-ios$(DEVICE_CANONICAL_MIN) -isysroot $(DEVICE_CANONICAL_SDK) -I$(CURDIR)/include -o $(THEOS_OBJ_DIR)/device_legacy_bridge tests/device/device_legacy_bridge.c $(HK_CORE_SOURCES) src/engines/HKStaticPool.c src/engines/HKSwiftEngine.c src/native/hk_swift.c $(HK_PLATFORM_ENGINE_SOURCES) -lobjc -framework CoreFoundation && $(DEVICE_CANONICAL_LDID) -S$(CURDIR)/tests/device/device_smoke.entitlements $(THEOS_OBJ_DIR)/device_legacy_bridge$(ECHO_END)
 
 .PHONY: device-rebind-adapter-smoke
 device-rebind-adapter-smoke:
@@ -859,7 +876,7 @@ BENCH_LDFLAGS = -lm -lpthread
 bench: bench-plan bench-resolvers bench-reloc bench-provider
 
 bench-plan:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && clang $(BENCH_CFLAGS) -o $(THEOS_OBJ_DIR)/bench_plan tools/bench/bench_plan.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) $(BENCH_LDFLAGS) $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/bench_plan $(BENCH_ARGS)$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && clang $(BENCH_CFLAGS) -o $(THEOS_OBJ_DIR)/bench_plan tools/bench/bench_plan.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) $(BENCH_LDFLAGS) $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/bench_plan $(BENCH_ARGS)$(ECHO_END)
 
 bench-resolvers:
 	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && clang $(BENCH_CFLAGS) -o $(THEOS_OBJ_DIR)/bench_resolvers tools/bench/bench_resolvers.c src/core/HKImageCatalog.c src/resolvers/HKChainedFixups.c src/resolvers/HKDyldCachePatches.c src/resolvers/HKExportTrie.c src/resolvers/HKImportSlots.c src/resolvers/HKMachO.c src/resolvers/HKSymbolResolve.c src/resolvers/HKSymbolTable.c src/native/hk_symbols.c $(BENCH_LDFLAGS) && $(THEOS_OBJ_DIR)/bench_resolvers $(BENCH_ARGS)$(ECHO_END)
@@ -868,7 +885,7 @@ bench-reloc:
 	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && clang $(BENCH_CFLAGS) -o $(THEOS_OBJ_DIR)/bench_reloc tools/bench/bench_reloc.c src/native/hk_arm64.c $(BENCH_LDFLAGS) && $(THEOS_OBJ_DIR)/bench_reloc $(BENCH_ARGS)$(ECHO_END)
 
 bench-provider:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && clang $(BENCH_CFLAGS) -o $(THEOS_OBJ_DIR)/bench_provider tools/bench/bench_provider.c src/core/HKImageCatalog.c src/core/HKIDs.c src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c $(HK_PLATFORM_ENGINE_SOURCES) $(BENCH_LDFLAGS) $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/bench_provider $(BENCH_ARGS)$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && clang $(BENCH_CFLAGS) -o $(THEOS_OBJ_DIR)/bench_provider tools/bench/bench_provider.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) $(BENCH_LDFLAGS) $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/bench_provider $(BENCH_ARGS)$(ECHO_END)
 
 # Device bench: real dyld catalog + provider enumerate + large-scale plan. Signposts for Instruments.
 device-bench: check-device-canonical-toolchain

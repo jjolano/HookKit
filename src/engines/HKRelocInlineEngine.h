@@ -123,17 +123,17 @@ typedef hk_mutation_state_t (*hk_reloc_write_fn)(void *ctx, uintptr_t address,
                                   const uint8_t *data, size_t size);
 
 typedef struct {
-    uintptr_t address;                     // the entry being patched
-    uintptr_t replacement;                 // caller's replacement pointer
+    uintptr_t address;
+    uintptr_t replacement;
     uintptr_t trampoline;                  // the page, as handed back
     size_t trampoline_size;
     hk_artifact_mapping_t mapping;         // actual backing, distinct from buffer span
     // What a caller invokes to reach the original: the body, not the page.
     uintptr_t original_entry;
-    uint8_t original[HK_RELOC_MAX_PATCH];  // bytes the patch replaces
+    uint8_t original[HK_RELOC_MAX_PATCH];
     uint8_t patch[HK_RELOC_MAX_PATCH];
-    size_t patch_size;                     // 4 or 16
-    uint32_t displaced_count;              // instructions moved into the body
+    size_t patch_size;
+    uint32_t displaced_count;
     // True when the entry patch is a single 4-byte B (via the thunk), and so
     // an atomic aligned store. False means a 16-byte sequence, which a thread
     // can enter part-written -- surfaced rather than hidden.
@@ -169,9 +169,17 @@ hk_reloc_status_t hk_reloc_prepare_continuation(
 void hk_reloc_describe_continuation(const hk_reloc_plan_t *plan,
                                     hk_continuation_info_t *out_info);
 
+// Records the trampoline/static-continuation artifact for a built plan.
+// `mechanism_id` may be NULL for the native adapters.
+void hk_reloc_record_continuation(hk_artifact_sink_t *sink,
+                                  const hk_reloc_plan_t *plan,
+                                  const char *mechanism_id,
+                                  bool fully_inspected);
+
 // Phase 2. Revalidates the entry against what prepare read, then patches it.
-// Records HK_ARTIFACT_TARGET_TEXT_PATCH and, for the page,
-// HK_ARTIFACT_TRAMPOLINE. `sink` may be NULL.
+// Records HK_ARTIFACT_TARGET_TEXT_PATCH plus the continuation artifact
+// (trampoline or static continuation, depending on the mapping). `sink` may
+// be NULL.
 // Only when the write is proven NONE is the trampoline RECLAIMED via `free_page`
 // rather than left behind: nothing branches to it, so nothing can be executing
 // in it, and keeping it would be a leaked executable page for a hook that

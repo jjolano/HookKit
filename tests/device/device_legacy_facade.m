@@ -35,9 +35,6 @@ __attribute__((noinline)) static int hk_terminal_replacement(void) {
     return 71;
 }
 
-static volatile int hk_memory_value = 3;
-static volatile int hk_batched_memory_value = 5;
-
 static void *hk_batched_original;
 
 __attribute__((noinline)) static int hk_batched_function(void) {
@@ -79,10 +76,8 @@ int main(void) {
 
     typedef hookkit_status_t (*message_hook_fn)(id, SEL, Class, SEL, void *, void **);
     typedef hookkit_status_t (*function_hook_fn)(id, SEL, void *, void *, void **);
-    typedef hookkit_status_t (*memory_hook_fn)(id, SEL, void *, const void *, size_t);
     message_hook_fn send_message_hook = (message_hook_fn)objc_msgSend;
     function_hook_fn send_function_hook = (function_hook_fn)objc_msgSend;
-    memory_hook_fn send_memory_hook = (memory_hook_fn)objc_msgSend;
     void *old_message = NULL;
     if (send_message_hook(substitutor,
                           sel_registerName("hookMessageInClass:withSelector:withReplacement:outOldPtr:"),
@@ -113,15 +108,6 @@ int main(void) {
         return fail("3.0 terminal function bridge");
     }
 
-    int replacement = 8;
-    if (send_memory_hook(substitutor,
-                         sel_registerName("hookMemory:withData:size:"),
-                         (void *)&hk_memory_value, &replacement,
-                         sizeof(replacement)) != HK_OK ||
-        hk_memory_value != replacement) {
-        return fail("3.0 memory bridge");
-    }
-
     id batched = send_new(hk_substitutor_class, new_selector);
     void (*set_batching)(id, SEL, bool) = (void (*)(id, SEL, bool))objc_msgSend;
     hookkit_status_t (*execute_hooks)(id, SEL) =
@@ -134,14 +120,8 @@ int main(void) {
         hk_batched_original || hk_batched_function() != 23) {
         return fail("queued function is unpublished");
     }
-    int second_replacement = 13;
-    if (send_memory_hook(batched,
-                          sel_registerName("hookMemory:withData:size:"),
-                          (void *)&hk_batched_memory_value, &second_replacement,
-                          sizeof(second_replacement)) != HK_OK ||
-        hk_batched_memory_value != 5 ||
-        execute_hooks(batched, sel_registerName("executeHooks")) != HK_OK ||
-        hk_batched_memory_value != second_replacement) {
+    if (execute_hooks(batched, sel_registerName("executeHooks")) != HK_OK ||
+        !hk_batched_original || hk_batched_function() != 123) {
         return fail("3.0 legacy batching");
     }
 

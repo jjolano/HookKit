@@ -7,10 +7,8 @@ policy stated in `LEGACY_ABI.md` and the `CompatibilityV1/` decision in
 
 ## What's being audited
 
-Whether any real, current consumer links the HookKit 1.x module classes —
-`HookKitCore`, `HookKitModule`, `HookKitHook`, `HookKitClassHook`,
-`HookKitFunctionHook`, `HookKitMemoryHook` — or loads a HookKit Modulous
-provider bundle. If yes, HK3.0 must preserve the full v1 module ABI, not
+Whether any real, current consumer links the six HookKit 1.x module classes
+or loads a HookKit Modulous provider bundle. If yes, HK3.0 must preserve the full v1 module ABI, not
 just the v1 `HKSubstitutor` subset (§2.3 policy).
 
 ## Method so far
@@ -32,8 +30,7 @@ The public-source pass searched GitHub for the six v1 class names, Modulous,
 and the retained `HKSubstitutor` selectors. It found the current Shadow
 consumer using the retained facade, and an archived Enmity crash report whose
 loaded-image list includes both HookKit and Modulous, but no public source
-references to `HookKitCore`, `HookKitModule`, or the other five v1 module
-classes. The Enmity result is a binary/package dependency observation, not
+references to any of the six v1 module classes. The Enmity result is a binary/package dependency observation, not
 evidence that it uses the v1 module ABI. Sources: the current signed-off
 Shadow consumer checkout,
 [Enmity's archived dependency report](https://github.com/enmity-mod/enmity/issues/82).
@@ -93,41 +90,30 @@ Modulous out of HookKit 3.0.
 
 `CompatibilityV1/` (spec §5 repo layout) is not created. `LEGACY_ABI.md`'s
 policy — preserve `HKSubstitutor` exactly, do not implement
-`HookKitCore`/`HookKitModule`/bundle loading — stands unless the
+the v1 module classes/bundle loading — stands unless the
 public-source check surfaces a real consumer, in which case this document
 gets updated before freeze, not after.
 
-## Superseded, in part (2026-08-29)
+## Superseded (2026-11-08)
 
-The findings above are unchanged and were not contradicted: no consumer of the
-six v1 module classes was ever found. The *recommendation* is superseded by an
-explicit owner decision to restore the full v1 link and source surface anyway,
-so a v1 binary or source tree needs neither a relink nor an edit.
+This audit is historical. The findings above still stand — no consumer of the
+six v1 module classes was ever found — and the earlier decision to ship them
+as translators has now been reversed. The current compatibility contract is
+exactly Shadow 3.7.6's `HKSubstitutor` usage plus the current Shadow C 3.0
+API.
 
 What changed:
 
-* **The six classes ship**, as translators over the same plan lifecycle
-  `HKSubstitutor` drives (`src/compatibility/HKLegacyModules.m`). v1's own
-  provider seam at `Module+Internal.h` is the seam they use, so the public
-  `HookKitModule` methods are v1's code unchanged.
-* **The current seven-class surface is checked directly**: compatibility
-  headers ship in `include/`, exact current class exports are listed in
-  `packaging/exports/export-HookKit.list`, and facade/module behavior is
-  exercised by compatibility smokes in `tests/device/`. Historical ABI
-  snapshots and selector/type-encoding comparisons are intentionally not a
-  release gate.
+* **The six v1 module classes and their headers are deleted** (`HookKitCore`,
+  `HookKitModule`, `HookKitHook`, `HookKitClassHook`, `HookKitFunctionHook`,
+  `HookKitMemoryHook`; `Core.h`, `Hook.h`, `Module.h`, `Module+Internal.h`,
+  `Compat.h`). No v1 module ABI is preserved.
+* **The provider-call compatibility shim is deleted**; raw provider calls
+  port to the C 3.0 plan API.
+* **`HKSubstitutor` retains only the surface Shadow 3.7.6 calls**: discovery,
+  `setTypes:` / `initLibraries`, batching, message/function hooks, and
+  image/symbol lookup.
+* **Modulous remains absent**, as before: no bundle loading and no
+  `/Library/Modulous/HookKit`.
 
-What did not change:
-
-* **Modulous is still not restored.** No bundle loading, no
-  `/Library/Modulous/HookKit`, and `packaging/layout/DEBIAN/control` keeps every
-  `me.jjolano.hkmodule.*` package in Conflicts/Replaces/Provides. Finding 1
-  (the migration was announced twice and shipped never) and finding 2 (the
-  revival deleted Modulous) are exactly why: there is a v1 API surface worth
-  restoring, and no v1 plugin ecosystem behind it.
-* **The one behavioural difference this leaves** is `getModuleInfo` returning a
-  single built-in row rather than a per-library list. That follows from
-  provider identity being retired facade-wide (`LEGACY_ABI.md`, "Provider
-  identity"), which `HKSubstitutor` consumers already live with.
-* **The installable 2.5 package recommendation stands**, for the archived
-  Enmity-style binary consumers this audit could not reach.
+`docs/3.0/LEGACY_ABI.md` is the current authoritative contract.

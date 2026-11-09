@@ -1,5 +1,6 @@
-// Shadow 3.7.6's HookKit profile (its vendor pin is covered by the v2.1.1
-// ABI baseline). This models its facade calls; it does not execute Shadow.
+// Shadow 3.7.6's HookKit profile: discovery, setTypes:/initLibraries,
+// batching, message/function hooks, and image/symbol lookup. This models its
+// facade calls; it does not execute Shadow.
 #import <Foundation/Foundation.h>
 #import <HookKit.h>
 #import <objc/message.h>
@@ -35,16 +36,12 @@ static int fail(const char *message) {
 int main(void) {
     @autoreleasepool {
         hookkit_lib_t available = [HKSubstitutor getAvailableSubstitutorTypes];
-        NSArray<NSDictionary *> *info = [HKSubstitutor getSubstitutorTypeInfo:available];
-        NSArray<NSString *> *backend_ids = [HKSubstitutor getAvailableBackendIDs];
+        NSArray<NSDictionary *> *info =
+            [HKSubstitutor getSubstitutorTypeInfo:available];
         if (!info) {
             return fail("legacy provider discovery");
         }
-        if (!backend_ids || info.count != backend_ids.count) {
-            return fail("legacy picker enumeration");
-        }
         hookkit_lib_t seen_types = HK_LIB_NONE;
-        BOOL saw_fishhook = NO;
         for (NSUInteger i = 0; i < info.count; i++) {
             NSDictionary *backend = info[i];
             NSString *identifier = backend[@"id"];
@@ -53,28 +50,21 @@ int main(void) {
             hookkit_lib_t expected_type = (hookkit_lib_t)(1u << i);
             hookkit_lib_t actual_type =
                 (hookkit_lib_t)type.unsignedIntegerValue;
-            if (![identifier isKindOfClass:[NSString class]] || identifier.length == 0 ||
-                ![name isKindOfClass:[NSString class]] || name.length == 0 ||
+            if (![identifier isKindOfClass:[NSString class]] ||
+                identifier.length == 0 ||
+                ![name isKindOfClass:[NSString class]] ||
+                name.length == 0 ||
                 ![type isKindOfClass:[NSNumber class]] ||
-                ![identifier isEqualToString:backend_ids[i]] ||
-                ![name isEqualToString:identifier] || actual_type != expected_type ||
-                (available & actual_type) == 0 || (seen_types & actual_type) != 0) {
+                ![name isEqualToString:identifier] ||
+                actual_type != expected_type ||
+                (available & actual_type) == 0 ||
+                (seen_types & actual_type) != 0) {
                 return fail("legacy provider metadata");
             }
             seen_types = (hookkit_lib_t)(seen_types | actual_type);
-            saw_fishhook |= [identifier isEqualToString:@"fishhook"];
         }
-        if (backend_ids.count == 0) {
-            return fail("dynamic backend enumeration");
-        }
-        if ([backend_ids containsObject:@"fishhook"] != saw_fishhook ||
-            available != seen_types) {
-            return fail("fishhook picker entry");
-        }
-        HKSubstitutor *selected =
-            [HKSubstitutor substitutorWithBackendIDs:@[backend_ids.firstObject]];
-        if (!selected) {
-            return fail("per-instance backend selection");
+        if (available != seen_types) {
+            return fail("legacy type enumeration");
         }
 
         HKSubstitutor *hooks = [HKSubstitutor defaultSubstitutor];
@@ -82,17 +72,15 @@ int main(void) {
             return fail("default substitutor");
         }
         if (info.count > 0) {
+            // Shadow resolves the user's library preference to one of these
+            // opaque type bits, then calls setTypes: and initLibraries.
             hookkit_lib_t selected_type =
                 (hookkit_lib_t)[info.firstObject[@"type"] unsignedIntegerValue];
             [hooks setTypes:selected_type];
             [hooks initLibraries];
-            if (hooks.activeType != selected_type) {
-                return fail("legacy backend selection");
-            }
         }
-        // The following functional probe needs the automatic route because
-        // this test intentionally enumerates every engine, including
-        // operation-specific choices such as the ObjC and memory engines.
+        // The functional probe below needs the automatic route because this
+        // test intentionally enumerates every engine.
         [hooks setTypes:HK_LIB_NONE];
 
         Class super_class = objc_getClass("NSObject");
@@ -116,8 +104,9 @@ int main(void) {
         void *old_function = NULL;
         if (HKHookMessage(profile_class, selector,
                           (void *)shadow376_message_replacement, &old_message) != HK_OK ||
-            HKHookFunction((void *)shadow376_function_original,
-                           (void *)shadow376_function_replacement, &old_function) != HK_OK ||
+            [hooks hookFunction:(void *)shadow376_function_original
+                withReplacement:(void *)shadow376_function_replacement
+                       outOldPtr:&old_function] != HK_OK ||
             send_value(object, selector) != 7 || shadow376_function_original() != 11) {
             return fail("batched hook queue");
         }

@@ -99,10 +99,11 @@ typedef hk_mutation_state_t (*hk_inline_write_fn)(void *ctx, uintptr_t address,
                                    const uint8_t *data, size_t size);
 
 typedef struct {
-    uintptr_t address;                    // where the patch goes
+    uintptr_t address;
+    uintptr_t replacement;
     uint8_t original[HK_INLINE_MAX_PATCH];  // read at prepare, before any write
-    uint8_t patch[HK_INLINE_MAX_PATCH];     // the branch, encoded at prepare
-    size_t size;                          // 4 or 16; covers both buffers
+    uint8_t patch[HK_INLINE_MAX_PATCH];
+    size_t size;
     bool captured;
 } hk_inline_plan_t;
 

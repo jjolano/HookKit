@@ -7,6 +7,7 @@
 // search from the previous commit -- proving the two resolvers compose.
 
 #include <assert.h>
+#include "test_fixtures.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,10 +23,6 @@ _Static_assert(HK_LOAD_COMMAND_SIZE == 8, "load_command is 8 bytes (Mach-O ABI)"
 _Static_assert(HK_SYMTAB_COMMAND_SIZE == 24, "symtab_command is 24 bytes (Mach-O ABI)");
 
 // ---- synthetic image building ------------------------------------------
-
-static void put_u32(uint8_t *b, size_t off, uint32_t v) {
-    memcpy(b + off, &v, sizeof(v));
-}
 
 static void put_be32(uint8_t *b, size_t off, uint32_t v) {
     b[off] = (uint8_t)(v >> 24); b[off + 1] = (uint8_t)(v >> 16);
@@ -140,6 +137,52 @@ static void test_selects_thin_fat32_and_fat64_slices(void) {
     assert(hk_macho_select_slice(fat64, sizeof(fat64), cpu, subtype,
                                  &slice, &slice_size) == HK_MACHO_MALFORMED);
     printf("  selects-thin-fat32-and-fat64-slices: PASS\n");
+}
+
+static void test_select_slice_ignores_cpusubtype_capability_bits(void) {
+    const uint32_t cpu = 0x0100000cu;
+    const uint32_t subtype = 2;          // CPU_SUBTYPE_ARM64E
+    const uint32_t lib64 = 0x80000000u;  // CPU_SUBTYPE_LIB64 capability bit
+    const void *slice = NULL;
+    size_t slice_size = 0;
+
+    // Thin image advertises the capability bit; the caller asks for the base
+    // subtype.
+    uint8_t thin[HK_MACHO_HEADER_64_SIZE];
+    write_header(thin, HK_MH_MAGIC_64, 0, 0);
+    put_u32(thin, 8, subtype | lib64);
+    assert(hk_macho_select_slice(thin, sizeof(thin), cpu, subtype,
+                                 &slice, &slice_size) == HK_MACHO_OK);
+    assert(slice == thin && slice_size == sizeof(thin));
+
+    // Symmetric: a caller-supplied capability bit must not prevent the match.
+    assert(hk_macho_select_slice(thin, sizeof(thin), cpu, subtype | lib64,
+                                 &slice, &slice_size) == HK_MACHO_OK);
+
+    // A different base subtype still does not match.
+    assert(hk_macho_select_slice(thin, sizeof(thin), cpu, 0,
+                                 &slice, &slice_size) == HK_MACHO_NOT_FOUND);
+
+    // cputype remains an exact match even when the subtype base agrees.
+    assert(hk_macho_select_slice(thin, sizeof(thin), cpu + 1, subtype,
+                                 &slice, &slice_size) == HK_MACHO_NOT_FOUND);
+
+    // Fat64: the arch entry and the slice header may disagree on capability
+    // bits; both are masked, so the base subtype is what selects.
+    uint8_t fat64[192] = {0};
+    put_be32(fat64, 0, HK_FAT_MAGIC_64);
+    put_be32(fat64, 4, 1);
+    put_be32(fat64, 8, cpu);
+    put_be32(fat64, 12, subtype | lib64);
+    put_be64(fat64, 16, 128);
+    put_be64(fat64, 24, HK_MACHO_HEADER_64_SIZE);
+    write_header(fat64 + 128, HK_MH_MAGIC_64, 0, 0);
+    put_u32(fat64 + 128, 8, subtype);
+    assert(hk_macho_select_slice(fat64, sizeof(fat64), cpu, subtype,
+                                 &slice, &slice_size) == HK_MACHO_OK);
+    assert(slice == fat64 + 128 && slice_size == HK_MACHO_HEADER_64_SIZE);
+
+    printf("  select-slice-ignores-cpusubtype-capability-bits: PASS\n");
 }
 
 static void test_magic_dispatch(void) {
@@ -421,10 +464,6 @@ static void test_misaligned_symoff_rejected(void) {
 #define REAL_NLIST_OFF    0x180u
 #define REAL_STR_OFF      0x190u
 
-static void put_u64(uint8_t *b, size_t off, uint64_t v) {
-    memcpy(b + off, &v, sizeof(v));
-}
-
 static void write_segment(uint8_t *b, size_t off, const char *name, uint32_t cmdsize,
                           uint64_t vmaddr, uint64_t vmsize,
                           uint64_t fileoff, uint64_t filesize, uint32_t nsects) {
@@ -542,6 +581,19 @@ static void test_section_flags_and_code_check(void) {
     printf("  section-flags-and-code-check: PASS\n");
 }
 
+static void test_bounded_string_lookup(void) {
+    // A string is returned only when its terminator is inside the pool; the
+    // last byte without a NUL must be refused rather than read past.
+    const uint8_t pool[] = {'a', 'b', 'c', '\0', 'd', '\0', 'e'};
+
+    assert(strcmp(hk_macho_string_in(pool, sizeof(pool), 0), "abc") == 0);
+    assert(strcmp(hk_macho_string_in(pool, sizeof(pool), 4), "d") == 0);
+    assert(hk_macho_string_in(pool, sizeof(pool), 6) == NULL);  // no terminator
+    assert(hk_macho_string_in(pool, sizeof(pool), sizeof(pool)) == NULL);
+    assert(hk_macho_string_in(NULL, sizeof(pool), 0) == NULL);
+    printf("  bounded-string-lookup: PASS\n");
+}
+
 static void test_runtime_address_code_classification(void) {
     _Alignas(8) uint8_t img[SEG_IMG_SIZE];
     const uint64_t base = 0x100000000ull;
@@ -561,6 +613,12 @@ static void test_runtime_address_code_classification(void) {
     assert(!code);
     assert(hk_macho_runtime_address_is_code(
                img, sizeof(img), 0, base + 0x900, &code) == HK_MACHO_NOT_FOUND);
+    // A negative slide is stored modulo uintptr_t.
+    uintptr_t negative_slide = (uintptr_t)(intptr_t)-0x1000;
+    assert(hk_macho_runtime_address_is_code(
+               img, sizeof(img), negative_slide,
+               (uintptr_t)(base - 0x1000 + 0x410), &code) == HK_MACHO_OK);
+    assert(code);
     printf("  runtime-address-code-classification: PASS\n");
 }
 
@@ -889,6 +947,7 @@ static void test_image_span_tracks_both_ends(void) {
 int main(void) {
     test_valid_header();
     test_selects_thin_fat32_and_fat64_slices();
+    test_select_slice_ignores_cpusubtype_capability_bits();
     test_magic_dispatch();
     test_too_small_buffers();
     test_sizeofcmds_overrunning_buffer();
@@ -905,6 +964,7 @@ int main(void) {
     test_find_segment();
     test_segname_is_not_read_as_a_c_string();
     test_section_flags_and_code_check();
+    test_bounded_string_lookup();
     test_runtime_address_code_classification();
     test_section_array_must_fit_in_cmdsize();
     test_truncated_segment_command_rejected();

@@ -56,8 +56,7 @@ static bool checked_adjust(uintptr_t value, int64_t addend, bool add,
 
 static add_site_status_t add_site(hk_rebind_plan_t *plan, uintptr_t address,
                                   const hk_pac_schema_t *schema, int64_t addend,
-                                  bool weak_import, bool from_chained,
-                                  bool from_cache) {
+                                  bool weak_import, bool from_cache) {
     for (uint32_t i = 0; i < plan->count; i++) {
         hk_rebind_site_t *existing = &plan->sites[i];
         if (existing->address != address) {
@@ -94,7 +93,6 @@ static add_site_status_t add_site(hk_rebind_plan_t *plan, uintptr_t address,
     s->addend = addend;
     s->schema = *schema;
     s->weak_import = weak_import;
-    s->from_chained = from_chained;
     s->from_cache = from_cache;
     return ADD_SITE_OK;
 }
@@ -102,8 +100,7 @@ static add_site_status_t add_site(hk_rebind_plan_t *plan, uintptr_t address,
 // LC_DYSYMTAB path: slot_vmaddr is an UNSLID VM address, so the slide applies.
 static bool dysymtab_slot_cb(void *ctx, const hk_import_slot_t *slot) {
     collect_ctx_t *c = (collect_ctx_t *)ctx;
-    for (unsigned i = 0; i < c->candidates->count; i++) {
-        if (strcmp(slot->symbol_name, c->candidates->names[i]) == 0) {
+    if (hk_symbol_candidates_contain(c->candidates, slot->symbol_name)) {
             hk_pac_schema_t schema;
             memset(&schema, 0, sizeof(schema));
             if (strcmp(slot->sectname, "__auth_got") == 0) {
@@ -113,13 +110,11 @@ static bool dysymtab_slot_cb(void *ctx, const hk_import_slot_t *slot) {
             }
             add_site_status_t status = add_site(
                 c->plan, (uintptr_t)slot->slot_vmaddr + c->slide,
-                &schema, 0, false, false, false);
+                &schema, 0, false, false);
             if (status != ADD_SITE_OK) {
                 c->error = status;
                 return false;
             }
-            break;
-        }
     }
     return true;
 }
@@ -145,8 +140,7 @@ static bool chained_bind_cb(void *ctx, const hk_chained_bind_t *bind) {
         c->malformed = true;
         return false;
     }
-    for (unsigned i = 0; i < c->candidates->count; i++) {
-        if (strcmp(import.symbol_name, c->candidates->names[i]) == 0) {
+    if (hk_symbol_candidates_contain(c->candidates, import.symbol_name)) {
             if (bind->slot_image_offset > c->image_size ||
                 sizeof(uint64_t) > c->image_size - bind->slot_image_offset) {
                 c->malformed = true;
@@ -166,13 +160,11 @@ static bool chained_bind_cb(void *ctx, const hk_chained_bind_t *bind) {
             };
             add_site_status_t status = add_site(
                 c->plan, c->image_base + (uintptr_t)bind->slot_image_offset,
-                &schema, combined, import.weak_import, true, false);
+                &schema, combined, import.weak_import, false);
             if (status == ADD_SITE_OVERFLOW) c->overflow = true;
             if (status == ADD_SITE_MALFORMED) c->malformed = true;
             if (status == ADD_SITE_PAC_MISMATCH) c->pac_mismatch = true;
             if (status != ADD_SITE_OK) return false;
-            break;
-        }
     }
     return true;
 }
@@ -188,7 +180,7 @@ static bool cache_patch_cb(void *opaque, const hk_cache_patch_site_t *site) {
     cache_collect_ctx_t *ctx = opaque;
     add_site_status_t status = add_site(
         ctx->plan, site->address, &site->schema, site->addend,
-        site->weak_import, false, true);
+        site->weak_import, true);
     if (status == ADD_SITE_OVERFLOW) ctx->overflow = true;
     if (status == ADD_SITE_MALFORMED) ctx->malformed = true;
     if (status == ADD_SITE_PAC_MISMATCH) ctx->pac_mismatch = true;
@@ -518,7 +510,7 @@ static hk_rebind_status_t prepare_file_chains(
             // is no longer needed: release it before touching live slots.
             pthread_mutex_unlock(&g_rebind_file_cache_lock);
             for (uint32_t i = 0; i < cnt; i++) {
-                add_site_status_t st = add_site(plan, tmp[i].address, &tmp[i].schema, tmp[i].addend, tmp[i].weak, true, false);
+                add_site_status_t st = add_site(plan, tmp[i].address, &tmp[i].schema, tmp[i].addend, tmp[i].weak, false);
                 if (st == ADD_SITE_OVERFLOW) return HK_REBIND_TOO_MANY_SITES;
                 if (st == ADD_SITE_MALFORMED) return HK_REBIND_MALFORMED_IMAGE;
                 if (st == ADD_SITE_PAC_MISMATCH) return HK_REBIND_PAC_MISMATCH;
@@ -978,10 +970,8 @@ static void record_artifact(hk_artifact_sink_t *sink, const hk_rebind_site_t *si
     a.struct_size = sizeof(a);
     a.struct_version = HK_ABI_VERSION_3_0;
     a.kind = HK_ARTIFACT_IMPORT_SLOT;
-    a.state = mutation == HK_MUTATION_COMPLETE ? HK_ARTIFACT_COMMITTED : HK_ARTIFACT_PARTIALLY_APPLIED;
+    a.state = hk_artifact_state_for_mutation(mutation);
     a.effects = HK_EFFECT_IMPORT_MUTATION;
-    a.engine_id.data = "fishhook";
-    a.engine_id.length = 8;
     a.import_slot_address = site->address;
     a.address = site->address;
     a.original_pointer = (void *)(uintptr_t)site->original;

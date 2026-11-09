@@ -230,7 +230,7 @@ static void test_null_tolerance(void) {
 
     assert(hk_image_catalog_count(NULL) == 0);
     assert(hk_image_catalog_generation(NULL) == 0);
-    hk_image_catalog_destroy(NULL);  // must not crash
+    hk_image_catalog_destroy(NULL);
 
     hk_image_catalog_destroy(cat);
     printf("  null-tolerance: PASS\n");
@@ -240,7 +240,8 @@ static void test_dyld_population_host_seam(void) {
     hk_image_catalog_t *cat = hk_image_catalog_create();
     assert(cat != NULL);
 #if defined(__APPLE__)
-    (void)hk_image_catalog_populate_from_dyld(cat);
+    assert(hk_image_catalog_populate_from_dyld(cat));
+    assert(hk_image_catalog_count(cat) > 0);
 #else
     assert(!hk_image_catalog_populate_from_dyld(cat));
     assert(hk_image_catalog_count(cat) == 0);

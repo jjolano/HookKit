@@ -149,7 +149,7 @@ static void test_overrun_bound_is_the_last_instruction(void) {
         assert(hk_inline_prepare(f.addr, far_replacement(f.addr), HK_ORIGINAL_NONE,
                                  NULL, 0, &plan) == HK_INLINE_TARGET_TOO_SHORT);
         assert(!plan.captured);
-        assert(f.code[0] == A64_NOP);   // untouched
+        assert(f.code[0] == A64_NOP);
         free_fn(&f);
     }
 

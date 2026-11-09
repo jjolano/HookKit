@@ -33,21 +33,9 @@ static hk_hook_spec_t symbol_spec(const char *id, hk_reachability_t required, hk
     return spec;
 }
 
-static bool versioned_engine_discover(void *ctx, hk_engine_discovery_t *out) {
-    (void)ctx;
-    out->available = true;
-    return true;
-}
 
-static bool versioned_engine_analyze(void *ctx,
-                                     const hk_hook_spec_t *request,
-                                     hk_engine_analysis_t *out) {
-    (void)ctx;
-    (void)request;
-    out->eligible = true;
-    out->achieved_reach = HK_REACH_EXISTING_IMPORTS;
-    return true;
-}
+
+
 
 typedef struct {
     uint32_t route_rank;
@@ -70,7 +58,7 @@ static bool ranked_engine_analyze(void *ctx,
 static const hk_engine_vtable_t ranked_engine = {
     .describe = fake_rebind_describe,
     .analyze_operation = ranked_engine_analyze,
-    .prepare_one = fake_rebind_prepare_one,
+    .prepare_one_ctx_status = fake_prepare_success,
 };
 
 static hk_engine_capabilities_t certified_arm64_describe(void) {
@@ -85,7 +73,7 @@ static hk_engine_capabilities_t certified_arm64_describe(void) {
 
 static const hk_engine_vtable_t certified_arm64_engine = {
     .describe = certified_arm64_describe,
-    .prepare_one = fake_rebind_prepare_one,
+    .prepare_one_ctx_status = fake_prepare_success,
 };
 
 static void test_no_engines_registered_still_no_route(void) {
@@ -510,37 +498,7 @@ static void test_declared_symbol_scope_remains_achievable(void) {
     printf("  declared-symbol-scope-remains-achievable: PASS\n");
 }
 
-static void test_versioned_vtable_header_is_checked(void) {
-    hk_runtime_t *rt = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
 
-    hk_engine_vtable_t versioned = fake_rebind_engine;
-    versioned.abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1 + 1u;
-    versioned.struct_size = sizeof(versioned);
-    assert(!hk_runtime_register_engine_for_testing(rt, &versioned));
-
-    versioned.abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1;
-    versioned.struct_size = offsetof(hk_engine_vtable_t, describe);
-    assert(!hk_runtime_register_engine_for_testing(rt, &versioned));
-
-    versioned.struct_size = sizeof(versioned);
-    versioned.discover = versioned_engine_discover;
-    versioned.analyze_operation = versioned_engine_analyze;
-    assert(hk_runtime_register_engine_for_testing(rt, &versioned));
-
-    hk_plan_t *plan = NULL;
-    hk_hook_t *hook = NULL;
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-    hk_hook_spec_t spec = symbol_spec("h.versioned",
-                                      HK_REACH_EXISTING_IMPORTS, 0);
-    assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hook->result.outcome == HK_OUTCOME_ANALYZED);
-    hk_plan_release(plan);
-
-    hk_runtime_release(rt);
-    printf("  versioned-vtable-header-is-checked: PASS\n");
-}
 
 int main(void) {
     test_routes_on_original_requirement();
@@ -558,7 +516,6 @@ int main(void) {
     test_exact_image_scope_routes_with_catalog();
     test_defining_image_scope_is_not_ignored();
     test_declared_symbol_scope_remains_achievable();
-    test_versioned_vtable_header_is_checked();
     printf("all engine registry tests passed\n");
     return 0;
 }

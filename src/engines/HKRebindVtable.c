@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "../resolvers/HKMachO.h"
+#include "HKEngineScope.h"
 
 typedef struct {
     hk_rebind_target_t target;
@@ -35,17 +36,14 @@ static rebind_bundle_t *rebind_bundle_create(size_t capacity) {
     return bundle;
 }
 
-// prepare must not be handed a writer -- it mutates nothing, and the type
-// system is the cheapest place to say so.
-static hk_rebind_target_t target_from(const hk_rebind_engine_ctx_t *ctx,
-                                      bool with_writer) {
+static hk_rebind_target_t target_from(const hk_rebind_engine_ctx_t *ctx) {
     hk_rebind_target_t t;
     memset(&t, 0, sizeof(t));
     t.image_base = ctx->image_base;
     t.image_size = ctx->image_size;
     t.slide = ctx->slide;
     t.image_path = ctx->image_path;
-    t.write = with_writer ? ctx->write : NULL;
+    t.write = ctx->write;
     t.write_ctx = ctx->write_ctx;
     return t;
 }
@@ -100,7 +98,7 @@ static bool rebind_collect_image(void *opaque, size_t index,
     // The same target is retained through commit, so keep the writer in the
     // bundle. hk_rebind_prepare never calls it; retaining it here does not
     // weaken the prepare/commit split.
-    out->target = target_from(ctx->engine, true);
+    out->target = target_from(ctx->engine);
     out->target.image_base = entry->header;
     out->target.image_size = HK_MACHO_HEADER_64_SIZE +
                              (size_t)header.sizeofcmds;
@@ -203,6 +201,20 @@ static hk_prepare_result_t rebind_classify(hk_rebind_status_t st, hk_prepare_dia
     return HK_PREPARE_FAILED;
 }
 
+static hk_prepare_result_t rebind_bundle_finalize(
+    const hk_hook_spec_t *spec, rebind_bundle_t *bundle,
+    hk_prepare_diag_t *out_diag) {
+    if (bundle->count == 0) {
+        return rebind_classify(HK_REBIND_NOT_FOUND, out_diag);
+    }
+    if (spec->original_requirement != HK_ORIGINAL_NONE &&
+        (!bundle->originals_agree || bundle->original == 0)) {
+        out_diag->error_message = "rebind sites have no single original";
+        return HK_PREPARE_FAILED;
+    }
+    return HK_PREPARE_OK;
+}
+
 static hk_prepare_result_t rebind_prepare_one_ctx_status(void *engine_ctx,
                                                          const hk_hook_spec_t *spec,
                                                          void **out_prepared,
@@ -240,17 +252,11 @@ static hk_prepare_result_t rebind_prepare_one_ctx_status(void *engine_ctx,
             free(bundle);
             return result;
         }
-        if (bundle->count == 0) {
-            hk_prepare_result_t result = rebind_classify(HK_REBIND_NOT_FOUND,
-                                                         out_diag);
+        hk_prepare_result_t result =
+            rebind_bundle_finalize(spec, bundle, out_diag);
+        if (result != HK_PREPARE_OK) {
             free(bundle);
             return result;
-        }
-        if (spec->original_requirement != HK_ORIGINAL_NONE &&
-            (!bundle->originals_agree || bundle->original == 0)) {
-            out_diag->error_message = "rebind sites have no single original";
-            free(bundle);
-            return HK_PREPARE_FAILED;
         }
         *out_prepared = bundle;
         return HK_PREPARE_OK;
@@ -266,37 +272,38 @@ static hk_prepare_result_t rebind_prepare_one_ctx_status(void *engine_ctx,
     // form here would assume the header lies inside the image's own segment
     // span -- true of a real Mach-O, but an assumption the check cannot verify,
     // and one a synthetic image can violate.
-    hk_image_scope_status_t scope =
-        hk_image_scope_check_header(ctx->catalog, &spec->target.symbol.caller_image_scope,
-                                    false, NULL, ctx->image_base);
-    if (scope != HK_IMAGE_SCOPE_OK && scope != HK_IMAGE_SCOPE_NO_CATALOG) {
-        out_diag->error_code = HK_REBIND_DIAG_IMAGE_SCOPE_BASE + (int64_t)scope;
-        out_diag->error_message = hk_image_scope_describe(scope);
+    if (!hk_engine_check_header_scope(
+            ctx->catalog, &spec->target.symbol.caller_image_scope, false, NULL,
+            ctx->image_base, out_diag)) {
         return HK_PREPARE_FAILED;
     }
 
-    hk_rebind_plan_t *plan = malloc(sizeof(*plan));
-    if (!plan) {
+    rebind_bundle_t *bundle = rebind_bundle_create(1);
+    if (!bundle) {
         out_diag->error_message = "out of memory";
         return HK_PREPARE_FAILED;
     }
-    hk_rebind_target_t target = target_from(ctx, false);  // prepare never writes
-    target.include_shared_cache_got =
+    rebind_bundle_entry_t *entry = &bundle->entries[0];
+    entry->target = target_from(ctx);
+    entry->target.include_shared_cache_got =
         spec->target.symbol.caller_image_scope.kind == HK_IMAGE_ANY_LOADED;
-    hk_rebind_status_t st = hk_rebind_prepare(&target, spec->target.symbol.name,
-                                              spec->target.symbol.name_convention, plan);
+    hk_rebind_status_t st = hk_rebind_prepare(
+        &entry->target, spec->target.symbol.name,
+        spec->target.symbol.name_convention, &entry->plan);
     hk_prepare_result_t result = rebind_classify(st, out_diag);
     if (result != HK_PREPARE_OK) {
-        free(plan);  // nothing reserved on any non-OK status
+        free(bundle);
         return result;
     }
-    if (spec->original_requirement != HK_ORIGINAL_NONE &&
-        (!plan->originals_agree || plan->original == 0)) {
-        out_diag->error_message = "rebind sites have no single original";
-        free(plan);
-        return HK_PREPARE_FAILED;
+    bundle->count = 1;
+    bundle->originals_agree = entry->plan.originals_agree;
+    bundle->original = entry->plan.original;
+    result = rebind_bundle_finalize(spec, bundle, out_diag);
+    if (result != HK_PREPARE_OK) {
+        free(bundle);
+        return result;
     }
-    *out_prepared = plan;
+    *out_prepared = bundle;
     return HK_PREPARE_OK;
 }
 
@@ -304,87 +311,57 @@ static hk_mutation_state_t rebind_commit_one_ctx(void *engine_ctx,
                                                  const hk_hook_spec_t *spec,
                                                  void *prepared,
                                                  hk_artifact_sink_t *sink) {
-    const hk_rebind_engine_ctx_t *ctx = engine_ctx;
-    if (!ctx || !spec || !prepared) {
+    (void)engine_ctx;
+    if (!spec || !prepared) {
         // No captured plan -- prepare did not run or did not succeed for this
         // hook. Nothing was ever reserved, so nothing is touched.
         return HK_MUTATION_NONE;
     }
-    if (!ctx->image_base && ctx->catalog) {
-        rebind_bundle_t *bundle = prepared;
-        uint32_t total_written = 0;
-        for (size_t i = 0; i < bundle->count; i++) {
-            uint32_t written = 0;
-            hk_mutation_state_t state = hk_rebind_commit(
-                &bundle->entries[i].target, &bundle->entries[i].plan,
-                (uint64_t)(uintptr_t)spec->replacement, sink, &written);
-            total_written += written;
-            if (state != HK_MUTATION_COMPLETE) {
-                if (state == HK_MUTATION_UNKNOWN) {
-                    return HK_MUTATION_UNKNOWN;
-                }
-                if (state == HK_MUTATION_PARTIAL || total_written != 0) {
-                    return HK_MUTATION_PARTIAL;
-                }
-                return HK_MUTATION_NONE;
+    rebind_bundle_t *bundle = prepared;
+    uint32_t total_written = 0;
+    for (size_t i = 0; i < bundle->count; i++) {
+        uint32_t written = 0;
+        hk_mutation_state_t state = hk_rebind_commit(
+            &bundle->entries[i].target, &bundle->entries[i].plan,
+            (uint64_t)(uintptr_t)spec->replacement, sink, &written);
+        total_written += written;
+        if (state != HK_MUTATION_COMPLETE) {
+            if (state == HK_MUTATION_UNKNOWN) {
+                return HK_MUTATION_UNKNOWN;
             }
+            if (state == HK_MUTATION_PARTIAL || total_written != 0) {
+                return HK_MUTATION_PARTIAL;
+            }
+            return HK_MUTATION_NONE;
         }
-        if (sink && bundle->originals_agree) {
-            sink->published_original = (void *)(uintptr_t)bundle->original;
-        }
-        return HK_MUTATION_COMPLETE;
     }
-
-    hk_rebind_target_t target = target_from(ctx, true);
-    uint32_t written = 0;
-    const hk_rebind_plan_t *plan = (const hk_rebind_plan_t *)prepared;
-    hk_mutation_state_t state =
-        hk_rebind_commit(&target, plan, (uint64_t)(uintptr_t)spec->replacement,
-                         sink, &written);
-    if (state == HK_MUTATION_COMPLETE && sink && plan->count > 0 &&
-        plan->originals_agree) {
-        sink->published_original = (void *)(uintptr_t)plan->original;
+    if (sink && bundle->originals_agree && bundle->original != 0) {
+        sink->published_original = (void *)(uintptr_t)bundle->original;
     }
-    return state;
+    return HK_MUTATION_COMPLETE;
 }
 
 static hk_verify_result_t rebind_verify_one_ctx(void *engine_ctx,
                                                 const hk_hook_spec_t *spec,
                                                 void *prepared,
                                                 hk_verify_diag_t *out_diag) {
-    const hk_rebind_engine_ctx_t *ctx = engine_ctx;
-    if (!ctx || !spec || !prepared ||
+    (void)engine_ctx;
+    if (!spec || !prepared ||
         spec->target_kind != HK_TARGET_FUNCTION_SYMBOL) {
         out_diag->error_message = "rebind verification received an invalid prepared plan";
         return HK_VERIFY_FAILED;
     }
-
-    if (!ctx->image_base && ctx->catalog) {
-        const rebind_bundle_t *bundle = prepared;
-        for (size_t i = 0; i < bundle->count; i++) {
-            for (uint32_t j = 0; j < bundle->entries[i].plan.count; j++) {
-                uint64_t expected = 0;
-                if (!hk_rebind_replacement_for_site(
-                        &bundle->entries[i].plan.sites[j],
-                        (uint64_t)(uintptr_t)spec->replacement, &expected) ||
-                    hk_rebind_read_slot(bundle->entries[i].plan.sites[j].address) != expected) {
-                    out_diag->error_message = "rebind slot readback does not match the replacement";
-                    return HK_VERIFY_FAILED;
-                }
+    const rebind_bundle_t *bundle = prepared;
+    for (size_t i = 0; i < bundle->count; i++) {
+        for (uint32_t j = 0; j < bundle->entries[i].plan.count; j++) {
+            uint64_t expected = 0;
+            if (!hk_rebind_replacement_for_site(
+                    &bundle->entries[i].plan.sites[j],
+                    (uint64_t)(uintptr_t)spec->replacement, &expected) ||
+                hk_rebind_read_slot(bundle->entries[i].plan.sites[j].address) != expected) {
+                out_diag->error_message = "rebind slot readback does not match the replacement";
+                return HK_VERIFY_FAILED;
             }
-        }
-        return HK_VERIFY_OK;
-    }
-
-    const hk_rebind_plan_t *plan = prepared;
-    for (uint32_t i = 0; i < plan->count; i++) {
-        uint64_t expected = 0;
-        if (!hk_rebind_replacement_for_site(
-                &plan->sites[i], (uint64_t)(uintptr_t)spec->replacement,
-                &expected) ||
-            hk_rebind_read_slot(plan->sites[i].address) != expected) {
-            out_diag->error_message = "rebind slot readback does not match the replacement";
-            return HK_VERIFY_FAILED;
         }
     }
     return HK_VERIFY_OK;
@@ -396,8 +373,6 @@ static void rebind_release_prepared(void *engine_ctx, void *prepared) {
 }
 
 static const hk_engine_vtable_t g_rebind_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = rebind_describe,
     .prepare_one_ctx_status = rebind_prepare_one_ctx_status,
     .commit_one_ctx = rebind_commit_one_ctx,

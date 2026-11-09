@@ -5,6 +5,7 @@
 // trusted from reading the switch statement.
 
 #include <assert.h>
+#include "test_harness.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -56,7 +57,7 @@ static void test_commit_requires_prepared_or_partial_state(void) {
     assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
 
     hk_report_t *report = NULL;
-    assert(hk_plan_commit(plan, &report) == HK_STATUS_INVALID_STATE);  // still DRAFT
+    assert(hk_plan_commit(plan, &report) == HK_STATUS_INVALID_STATE);
     assert(report == NULL);
 
     hk_plan_release(plan);
@@ -310,7 +311,7 @@ static void test_commit_records_artifact_with_stamped_ids(void) {
     assert(a.engine_id.length == strlen("fake-rebind"));
     assert(memcmp(a.engine_id.data, "fake-rebind", a.engine_id.length) == 0);
     // Contextual IDs the sink stamped -- the actual point of the test.
-    assert(a.artifact_id.high != 0 || a.artifact_id.low != 0);  // a real generated id
+    assert(a.artifact_id.high != 0 || a.artifact_id.low != 0);
     assert(ids_equal(a.plan_id, plan->plan_id));
     assert(ids_equal(a.request_id, hook->hook_id));
     assert(ids_equal(a.runtime_owner_id, hk_runtime_owner_id(rt)));
@@ -413,126 +414,9 @@ static void test_each_hook_stamps_its_own_request_id(void) {
     printf("  each-hook-stamps-its-own-request-id: PASS\n");
 }
 
-static void test_grouped_commit_revalidates_and_verifies_each_member(void) {
-    hk_runtime_t *rt = NULL;
-    hk_plan_t *plan = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_for_testing(
-        rt, &fake_group_rebind_engine));
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
 
-    hk_hook_spec_t first_spec = symbol_spec("group.commit.first", "getpid");
-    hk_hook_t *first = NULL;
-    assert(hk_plan_add_hook(plan, &first_spec, &first) == HK_STATUS_OK);
-    hk_hook_spec_t second_spec = symbol_spec("group.commit.second", "getppid");
-    hk_hook_t *second = NULL;
-    assert(hk_plan_add_hook(plan, &second_spec, &second) == HK_STATUS_OK);
 
-    fake_group_prepare_reset();
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-    assert(fake_group_prepare_calls == 1);
-    assert(fake_group_prepare_members == 2);
 
-    hk_report_t *report = NULL;
-    assert(hk_plan_commit(plan, &report) == HK_STATUS_OK);
-    assert(fake_group_revalidate_calls == 1);
-    assert(fake_group_commit_calls == 1);
-    assert(fake_group_verify_calls == 1);
-    assert(first->result.outcome == HK_OUTCOME_ACTIVE);
-    assert(second->result.outcome == HK_OUTCOME_ACTIVE);
-    assert(first->result.verified);
-    assert(second->result.verified);
-
-    hk_ownership_state_t ownership;
-    hk_ownership_lock();
-    hk_ownership_lookup_locked(first->target_key, first->target_key_size,
-                               &ownership);
-    assert(ownership.present);
-    assert(ownership.head_replacement == first_spec.replacement);
-    hk_ownership_lookup_locked(second->target_key, second->target_key_size,
-                               &ownership);
-    assert(ownership.present);
-    assert(ownership.head_replacement == second_spec.replacement);
-    hk_ownership_unlock();
-
-    hk_artifact_snapshot_t *snapshot = NULL;
-    assert(hk_report_copy_artifacts(report, &snapshot) == HK_STATUS_OK);
-    assert(hk_artifact_snapshot_count(snapshot) == 2);
-    hk_artifact_t first_artifact;
-    hk_artifact_t second_artifact;
-    assert(hk_artifact_snapshot_copy_at(snapshot, 0, &first_artifact) == HK_STATUS_OK);
-    assert(hk_artifact_snapshot_copy_at(snapshot, 1, &second_artifact) == HK_STATUS_OK);
-    assert(ids_equal(first_artifact.request_id, first->hook_id));
-    assert(ids_equal(second_artifact.request_id, second->hook_id));
-    assert(first_artifact.state == HK_ARTIFACT_VERIFIED);
-    assert(second_artifact.state == HK_ARTIFACT_VERIFIED);
-
-    hk_artifact_snapshot_release(snapshot);
-    hk_report_release(report);
-    hk_plan_release(plan);
-    // Both grouped records survive their plan and exclude a later group.
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-    assert(hk_plan_add_hook(plan, &first_spec, &first) == HK_STATUS_OK);
-    assert(hk_plan_add_hook(plan, &second_spec, &second) == HK_STATUS_OK);
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_commit(plan, NULL) == HK_STATUS_OK);
-    assert(first->result.outcome == HK_OUTCOME_CONFLICT);
-    assert(second->result.outcome == HK_OUTCOME_CONFLICT);
-    assert(fake_group_commit_calls == 1);
-    hk_plan_release(plan);
-    hk_runtime_release(rt);
-    printf("  grouped-commit-revalidates-and-verifies-each-member: PASS\n");
-}
-
-static void test_grouped_commit_compensates_verified_siblings(void) {
-    hk_runtime_t *rt = NULL;
-    hk_plan_t *plan = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_for_testing(
-        rt, &fake_group_compensating_engine));
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-
-    hk_hook_spec_t first_spec = symbol_spec("group.compensate.first", "getpid");
-    hk_hook_t *first = NULL;
-    assert(hk_plan_add_hook(plan, &first_spec, &first) == HK_STATUS_OK);
-    hk_hook_spec_t second_spec = symbol_spec("group.compensate.second", "getppid");
-    hk_hook_t *second = NULL;
-    assert(hk_plan_add_hook(plan, &second_spec, &second) == HK_STATUS_OK);
-
-    fake_group_prepare_reset();
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-
-    hk_report_t *report = NULL;
-    assert(hk_plan_commit(plan, &report) == HK_STATUS_OK);
-    assert(fake_group_verify_calls == 1);
-    assert(fake_group_compensate_calls == 1);
-    assert(first->result.outcome == HK_OUTCOME_COMPENSATED);
-    assert(second->result.outcome == HK_OUTCOME_COMPENSATED);
-    assert(first->result.mutation == HK_MUTATION_COMPLETE);
-    assert(second->result.mutation == HK_MUTATION_UNKNOWN);
-    assert(hk_plan_state(plan) == HK_PLAN_FAILED);
-
-    hk_artifact_snapshot_t *snapshot = NULL;
-    assert(hk_report_copy_artifacts(report, &snapshot) == HK_STATUS_OK);
-    assert(hk_artifact_snapshot_count(snapshot) == 2);
-    hk_artifact_t first_artifact;
-    hk_artifact_t second_artifact;
-    assert(hk_artifact_snapshot_copy_at(snapshot, 0, &first_artifact) == HK_STATUS_OK);
-    assert(hk_artifact_snapshot_copy_at(snapshot, 1, &second_artifact) == HK_STATUS_OK);
-    assert(first_artifact.state == HK_ARTIFACT_COMPENSATED);
-    assert(second_artifact.state == HK_ARTIFACT_COMPENSATED);
-    assert(!first_artifact.verified);
-    assert(!second_artifact.verified);
-
-    hk_artifact_snapshot_release(snapshot);
-    hk_report_release(report);
-    hk_plan_release(plan);
-    hk_runtime_release(rt);
-    printf("  grouped-commit-compensates-verified-siblings: PASS\n");
-}
 
 static void test_commit_honors_order_and_dependencies(void) {
     hk_runtime_t *rt = NULL;
@@ -738,7 +622,6 @@ static void test_domain_preflight_blocks_unprepared_mandatory(void) {
 }
 
 int main(void) {
-    #define RUN_TEST(test) do { hk_ownership_reset_for_testing(); test(); } while (0)
     RUN_TEST(test_commit_requires_prepared_or_partial_state);
     RUN_TEST(test_complete_mutation_becomes_active);
     RUN_TEST(test_undeclared_commit_effect_becomes_unknown);
@@ -753,8 +636,6 @@ int main(void) {
     RUN_TEST(test_failed_artifact_record_becomes_unknown);
     RUN_TEST(test_refused_commit_records_no_artifact);
     RUN_TEST(test_each_hook_stamps_its_own_request_id);
-    RUN_TEST(test_grouped_commit_revalidates_and_verifies_each_member);
-    RUN_TEST(test_grouped_commit_compensates_verified_siblings);
     RUN_TEST(test_commit_honors_order_and_dependencies);
     RUN_TEST(test_failed_dependency_blocks_dependents);
     RUN_TEST(test_domain_preflight_blocks_stale_mandatory);

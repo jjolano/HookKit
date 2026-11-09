@@ -9,6 +9,7 @@
 // unreachable. These tests pin the behaviour that replaced it.
 
 #include <assert.h>
+#include "test_harness.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 #include "../../src/core/HKReportInternal.h"
 #include "../../src/core/HKRuntimeInternal.h"
 #include "../../src/engines/HKInlineVtable.h"
+#include "../../src/engines/HKEngineScope.h"
 #include "../../src/engines/HKRelocInlineVtable.h"
 
 #define A64_NOP 0xD503201Fu
@@ -320,7 +322,7 @@ static void test_refusals_are_distinguishable(void) {
     assert(hs->result.error_code == (int64_t)HK_RELOC_TARGET_TOO_SHORT);
     assert(ha->result.error_code == (int64_t)HK_RELOC_MISALIGNED);
     // Both below the image-scope band, which is what the offset guarantees.
-    assert(hs->result.error_code < HK_RELOC_DIAG_IMAGE_SCOPE_BASE);
+    assert(hs->result.error_code < HK_ENGINE_DIAG_IMAGE_SCOPE_BASE);
     assert(ha->result.error_domain.data &&
            strcmp(ha->result.error_domain.data, "inline-relocating") == 0);
     // Misalignment is caught before a page is requested.
@@ -386,7 +388,7 @@ static void test_image_scope_is_checked_before_allocating(void) {
     assert(hook->result.outcome == HK_OUTCOME_FAILED_SAFE);
     // Identified as an image-scope refusal, not an engine one.
     assert(hook->result.error_code ==
-           HK_RELOC_DIAG_IMAGE_SCOPE_BASE + (int64_t)HK_IMAGE_SCOPE_NO_MATCH);
+           HK_ENGINE_DIAG_IMAGE_SCOPE_BASE + (int64_t)HK_IMAGE_SCOPE_NO_MATCH);
     // And NO page was requested -- the check ran first, which is the property
     // that keeps a doomed hook from leaking one.
     assert(s.alloc_calls == 0 && s.seal_calls == 0);
@@ -512,10 +514,8 @@ static void test_continuation_policy_forbids_allocation_too(void) {
     hk_hook_t *hook = NULL;
     assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
     assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    // ...but the policy alone is enough. No engine can serve a callable
-    // continuation without allocating, so NO_ROUTE is the honest answer --
-    // that is exactly the static-continuation mechanism Milestone 9 is about,
-    // and it does not exist yet.
+    // ...but the policy alone is enough: only the allocating engine is
+    // registered here, so no eligible route remains.
     assert(hook->matched_engine == NULL);
     assert(hook->result.outcome == HK_OUTCOME_NO_ROUTE);
     assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
@@ -636,7 +636,6 @@ static void test_prepared_storage_lifetime(void) {
 }
 
 int main(void) {
-    #define RUN_TEST(test) do { hk_ownership_reset_for_testing(); test(); } while (0)
     hk_ownership_reset_for_testing();
     test_full_lifecycle_installs_and_reports(false);
     hk_ownership_reset_for_testing();

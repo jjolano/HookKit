@@ -8,10 +8,19 @@
 #include "../../src/core/HKEngineInternal.h"
 #include "../../src/core/HKRuntimeInternal.h"
 
-// Minimal engines: only describe() matters to the policy. abi_version/
-// struct_size left 0 so hk_runtime_register_engine skips its strict check.
+// Minimal engines: only describe() matters to the policy.
 #define FAKE_ENGINE(fn, id_literal)                                     \
     FAKE_ENGINE_GROUP(fn, id_literal, NULL)
+
+#define FAKE_ENGINE_ALWAYS(fn, id_literal)                              \
+    static hk_engine_capabilities_t fn##_describe(void) {              \
+        hk_engine_capabilities_t caps;                                \
+        memset(&caps, 0, sizeof(caps));                               \
+        caps.engine_id = id_literal;                                  \
+        caps.always_eligible = true;                                  \
+        return caps;                                                  \
+    }                                                                 \
+    static const hk_engine_vtable_t fn = { .describe = fn##_describe }
 
 #define FAKE_ENGINE_GROUP(fn, id_literal, group_literal)                \
     static hk_engine_capabilities_t fn##_describe(void) {              \
@@ -27,7 +36,7 @@ FAKE_ENGINE(eng_alpha, "alpha");
 FAKE_ENGINE(eng_beta, "beta");
 FAKE_ENGINE(eng_gamma, "gamma");
 FAKE_ENGINE(eng_ellekit, "provider-ellekit");
-FAKE_ENGINE(eng_objc, "objc");
+FAKE_ENGINE_ALWAYS(eng_objc, "objc");
 // Two engines behind one group token, as the built-in "HookKit" family is.
 FAKE_ENGINE_GROUP(eng_native_a, "inline-x", "HookKit");
 FAKE_ENGINE_GROUP(eng_native_b, "inline-y", "HookKit");
@@ -105,6 +114,14 @@ int main(void) {
     hk_runtime_apply_backend_override(rt, "inline-y");
     assert(rt->engine_count == 1);
     assert(strcmp(id_at(rt, 0), "inline-y") == 0);
+    hk_runtime_release(rt);
+
+    // The v1 "native" alias still selects the built-in HookKit group.
+    rt = make_runtime(mixed, 3);
+    hk_runtime_apply_backend_override(rt, "native");
+    assert(rt->engine_count == 2);
+    assert(strcmp(id_at(rt, 0), "inline-x") == 0);
+    assert(strcmp(id_at(rt, 1), "inline-y") == 0);
     hk_runtime_release(rt);
     printf("PASS group token selects the whole group\n");
 

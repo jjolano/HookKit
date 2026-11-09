@@ -9,6 +9,8 @@
 // the runtime attempt a second route over a half-modified image.
 
 #include <assert.h>
+#include "test_fixtures.h"
+#include "rebind_fixture.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,73 +22,7 @@
 //   commands   [32,360)
 //   __got      img+0x180, 2 slots            (__DATA vmaddr V+0x180)
 //   nlist      img+0x240   strings img+0x260   indirect img+0x280
-#define V_BASE      0x100000000ull
-#define IMG_SIZE    0x600u
-#define GOT_OFF     0x180u
-#define NLIST_OFF   0x240u
-#define STR_OFF     0x260u
-#define INDIR_OFF   0x280u
-#define ORIGINAL    0xAAAA0001ull
 #define REPLACEMENT 0xBBBB0002ull
-
-static void put_u32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, sizeof(v)); }
-static void put_u64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, sizeof(v)); }
-
-static void build_image(uint8_t *img) {
-    memset(img, 0, IMG_SIZE);
-    const uint32_t seg_data = 32, sect = 104, seg_le = 184, symtab = 256, dysym = 280;
-
-    put_u32(img, 0, HK_MH_MAGIC_64);
-    put_u32(img, 16, 4);
-    put_u32(img, 20, 152 + 72 + 24 + 80);
-
-    put_u32(img, seg_data, HK_LC_SEGMENT_64);
-    put_u32(img, seg_data + 4, 152);
-    memcpy(img + seg_data + 8, "__DATA", 6);
-    put_u64(img, seg_data + 24, V_BASE + GOT_OFF);
-    put_u32(img, seg_data + 64, 1);                     // nsects
-
-    memcpy(img + sect, "__got", 5);
-    memcpy(img + sect + 16, "__DATA", 6);
-    put_u64(img, sect + 32, V_BASE + GOT_OFF);          // addr
-    put_u64(img, sect + 40, 16);                        // 2 slots
-    put_u32(img, sect + 64, HK_S_NON_LAZY_SYMBOL_POINTERS);
-    put_u32(img, sect + 68, 0);                         // reserved1
-
-    // __LINKEDIT vmaddr - fileoff = V+0x240-0x40, so linkedit_base = img+0x200
-    // and the table offsets below land where they are written.
-    put_u32(img, seg_le, HK_LC_SEGMENT_64);
-    put_u32(img, seg_le + 4, 72);
-    memcpy(img + seg_le + 8, "__LINKEDIT", 10);
-    put_u64(img, seg_le + 24, V_BASE + 0x240);
-    put_u64(img, seg_le + 32, 0x400);
-    put_u64(img, seg_le + 40, 0x40);
-    put_u64(img, seg_le + 48, 0x400);
-
-    put_u32(img, symtab, HK_LC_SYMTAB);
-    put_u32(img, symtab + 4, HK_SYMTAB_COMMAND_SIZE);
-    put_u32(img, symtab + 8, 0x40);                     // -> img+0x240
-    put_u32(img, symtab + 12, 2);
-    put_u32(img, symtab + 16, 0x60);                    // -> img+0x260
-    put_u32(img, symtab + 20, 32);
-
-    put_u32(img, dysym, HK_LC_DYSYMTAB);
-    put_u32(img, dysym + 4, HK_DYSYMTAB_COMMAND_SIZE);
-    put_u32(img, dysym + 56, 0x80);                     // -> img+0x280
-    put_u32(img, dysym + 60, 2);
-
-    put_u32(img, NLIST_OFF, 1);      img[NLIST_OFF + 4] = 0x01;   // "_malloc", N_UNDF|N_EXT
-    put_u32(img, NLIST_OFF + 16, 9); img[NLIST_OFF + 20] = 0x01;  // "_free"
-    memcpy(img + STR_OFF, "\0_malloc\0_free", 15);
-
-    // BOTH slots bind the same symbol, so one rebind rewrites two sites --
-    // which is what makes the partial-write cases below meaningful.
-    put_u32(img, INDIR_OFF, 0);
-    put_u32(img, INDIR_OFF + 4, 0);
-
-    put_u64(img, GOT_OFF, ORIGINAL);
-    put_u64(img, GOT_OFF + 8, ORIGINAL);
-}
 
 // ---- the write seam -----------------------------------------------------
 
@@ -126,7 +62,7 @@ static void test_prepare_finds_sites_and_mutates_nothing(void) {
     uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
     uint8_t *before = (uint8_t *)malloc(IMG_SIZE);
     assert(img && before);
-    build_image(img);
+    hk_test_build_rebind_image(img);
     memcpy(before, img, IMG_SIZE);
 
     writer_t w = {0, 0};
@@ -153,7 +89,7 @@ static void test_prepare_finds_sites_and_mutates_nothing(void) {
 static void test_commit_writes_every_site(void) {
     uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
     writer_t w = {0, 0};
     hk_rebind_target_t t = make_target(img, &w);
 
@@ -195,7 +131,7 @@ static void test_failure_before_any_write_is_none(void) {
     // another route.
     uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
     writer_t w = {0, 1};   // fail on the first write
     hk_rebind_target_t t = make_target(img, &w);
 
@@ -204,7 +140,7 @@ static void test_failure_before_any_write_is_none(void) {
     uint32_t written = 99;
     assert(hk_rebind_commit(&t, &plan, REPLACEMENT, NULL, &written) == HK_MUTATION_NONE);
     assert(written == 0);
-    assert(slot(img, GOT_OFF) == ORIGINAL);       // untouched
+    assert(slot(img, GOT_OFF) == ORIGINAL);
     assert(slot(img, GOT_OFF + 8) == ORIGINAL);
     free(img);
     printf("  failure-before-any-write-is-none: PASS\n");
@@ -216,7 +152,7 @@ static void test_failure_after_a_write_is_partial(void) {
     // runtime try another route over a half-modified image.
     uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
     writer_t w = {0, 2};   // fail on the second write
     hk_rebind_target_t t = make_target(img, &w);
 
@@ -239,7 +175,7 @@ static void test_revalidation_refuses_a_changed_slot(void) {
     assert(img);
 
     // Changed before ANY write: nothing touched, so NONE.
-    build_image(img);
+    hk_test_build_rebind_image(img);
     writer_t w = {0, 0};
     hk_rebind_target_t t = make_target(img, &w);
     hk_rebind_plan_t plan;
@@ -252,7 +188,7 @@ static void test_revalidation_refuses_a_changed_slot(void) {
 
     // Changed on the SECOND slot only: the first is written before the
     // mismatch is seen, so the image is mixed and this is PARTIAL.
-    build_image(img);
+    hk_test_build_rebind_image(img);
     writer_t w2 = {0, 0};
     hk_rebind_target_t t2 = make_target(img, &w2);
     assert(hk_rebind_prepare(&t2, "malloc", HK_SYMBOL_NAME_C, &plan) == HK_REBIND_OK);
@@ -268,7 +204,7 @@ static void test_revalidation_refuses_a_changed_slot(void) {
 static void test_absent_symbol_and_arguments(void) {
     uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
     writer_t w = {0, 0};
     hk_rebind_target_t t = make_target(img, &w);
     hk_rebind_plan_t plan;
@@ -300,7 +236,7 @@ static void test_absent_symbol_and_arguments(void) {
 static void test_nonweak_null_slot_is_malformed(void) {
     uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
     put_u64(img, GOT_OFF, 0);
     writer_t w = {0, 0};
     hk_rebind_target_t t = make_target(img, &w);

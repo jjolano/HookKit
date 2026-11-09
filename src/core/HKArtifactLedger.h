@@ -32,6 +32,33 @@ extern "C" {
 
 typedef struct hk_artifact_ledger hk_artifact_ledger_t;
 
+static inline hk_mutation_state_t hk_mutation_normalize(
+    hk_mutation_state_t mutation) {
+    return mutation == HK_MUTATION_COMPLETE || mutation == HK_MUTATION_PARTIAL
+        ? mutation : HK_MUTATION_UNKNOWN;
+}
+
+static inline hk_artifact_state_t hk_artifact_state_for_mutation(
+    hk_mutation_state_t mutation) {
+    return mutation == HK_MUTATION_COMPLETE
+        ? HK_ARTIFACT_COMMITTED : HK_ARTIFACT_PARTIALLY_APPLIED;
+}
+
+static inline bool hk_mapping_is_static(hk_mapping_kind_t kind) {
+    return kind == HK_MAPPING_STATIC_HOOKKIT_SECTION;
+}
+
+static inline hk_artifact_kind_t hk_artifact_kind_for_mapping(
+    hk_mapping_kind_t kind) {
+    return hk_mapping_is_static(kind)
+        ? HK_ARTIFACT_STATIC_CONTINUATION : HK_ARTIFACT_TRAMPOLINE;
+}
+
+static inline hk_effects_t hk_effect_for_mapping_kind(hk_mapping_kind_t kind) {
+    return hk_mapping_is_static(kind)
+        ? HK_EFFECT_STATIC_CONTINUATION_USE : HK_EFFECT_EXECUTABLE_ALLOCATION;
+}
+
 // The recorder an engine's commit_one writes artifacts into. The engine
 // fills only the MECHANISM facts it actually knows -- kind, effects,
 // engine_id/mechanism_id, address/size/bytes, the mechanism-specific
@@ -48,6 +75,9 @@ typedef struct {
     hk_id_t plan_id;
     hk_id_t runtime_owner_id;
     hk_id_t request_id;
+    // Engine identity comes from the matched descriptor, so an engine that
+    // shares a mechanism across two vtables cannot record the wrong one.
+    const char *engine_id;
 
     // Engine OUTPUT for the current hook: the original/continuation pointer
     // it preserved, or NULL if it produced none. The commit loop resets
@@ -82,8 +112,8 @@ typedef struct {
     hk_effects_t observed_effects;
 } hk_artifact_sink_t;
 
-// Stamps the contextual IDs onto a copy of *artifact (overwriting any the
-// engine left set -- the sink is authoritative for those four fields) and
+// Stamps the contextual identity onto a copy of *artifact (overwriting any
+// the engine left set -- the sink is authoritative for it) and
 // appends it to the sink's ledger. Returns false on a NULL argument or when
 // the ledger cannot own the record. A false return means "not recorded", never "the
 // mutation did not happen". The commit path observes sink->record_failed

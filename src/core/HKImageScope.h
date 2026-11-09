@@ -1,29 +1,15 @@
 // Image-scope check: does a given address actually lie in the image a request
 // says it should, and is that image the build the request expected?
 //
-// This closes a recorded correctness gap. Every address-bearing target carries
-// an image selector and optionally a UUID (`hk_address_target_t.expected_image`
-// / `expected_uuid`, `hk_memory_target_t.base_image`, the defining-image
-// selector on symbol targets), and until now nothing consulted them -- an
-// engine patched whatever address it was handed. A caller who pinned the image
-// got no protection from a slide change, a re-linked build, or a stale address
-// computed against a different load of the same dylib.
+// Every address-bearing target carries an image selector and optionally a
+// UUID. This checks that the address lies in the selected image and that the
+// image is the expected build.
 //
-// It is assembled from pieces that already existed rather than new machinery:
-//   - hk_image_catalog_match          selector -> entries   (host-tested)
-//   - hk_macho_peek_header            the safe read bound   (host-tested)
-//   - hk_macho_image_span_for_loaded_image  containment     (host-tested)
-// The only genuinely new thing here is the policy that combines them.
-//
-// THE ONE POLICY DECISION, stated up front because it is what a reader will
-// want to challenge: **a NULL or empty catalog means the check is SKIPPED, not
-// failed** (HK_IMAGE_SCOPE_NO_CATALOG, which callers treat as "not checked").
-// The catalog is filled by hk_image_catalog_populate_from_dyld, which is
-// device-only and NOT BUILT. Failing closed would therefore make every
-// image-scoped hook fail on device -- a fabricated safety that protects
-// nothing and breaks everything. Skipping leaves the gap open on device, but
-// open and *visible*: the status says so, and the check goes live the moment
-// the populator lands, with no other code changing.
+// **A NULL or empty catalog means the check is SKIPPED, not failed**
+// (HK_IMAGE_SCOPE_NO_CATALOG). The catalog is populated from dyld on device;
+// a caller-provided context may not have one. Failing closed would reject
+// every image-scoped hook where no catalog is available, while skipping is
+// reported visibly in the status.
 
 #ifndef HK_CORE_IMAGE_SCOPE_H
 #define HK_CORE_IMAGE_SCOPE_H
@@ -32,12 +18,34 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../include/HookKit/HookKitPlan.h"
 #include "../../include/HookKit/HookKitTargets.h"
 #include "HKImageCatalog.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// True when this target kind carries a meaningful image selector. An absolute
+// memory patch does not: there is no image for it to be checked against.
+static inline bool hk_engine_target_has_image_scope(
+    const hk_hook_spec_t *spec) {
+    if (!spec) {
+        return false;
+    }
+    switch (spec->target_kind) {
+    case HK_TARGET_FUNCTION_ADDRESS:
+    case HK_TARGET_FUNCTION_SYMBOL:
+    case HK_TARGET_OBJC_METHOD:
+    case HK_TARGET_SWIFT_VTABLE:
+        return true;
+    case HK_TARGET_MEMORY_PATCH:
+        return spec->target.memory.address_is_image_relative;
+    default:
+        return false;
+    }
+}
+
 
 typedef enum {
     // The address lies inside an image satisfying the selector and, when

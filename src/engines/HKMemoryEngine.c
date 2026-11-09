@@ -48,7 +48,7 @@ hk_mempatch_status_t hk_mempatch_prepare(uintptr_t address, size_t size,
     if (expected.data &&
         !masked_equal(out_plan->original, expected.data,
                       mask.data ? mask.data : NULL, size)) {
-        out_plan->captured = false;  // nothing reserved on a precondition failure
+        out_plan->captured = false;
         return HK_MEMPATCH_PRECONDITION_FAILED;
     }
     return HK_MEMPATCH_OK;
@@ -79,8 +79,7 @@ hk_mutation_state_t hk_mempatch_commit(uintptr_t address,
     if (mutation == HK_MUTATION_NONE) {
         return HK_MUTATION_NONE;
     }
-    if (mutation != HK_MUTATION_COMPLETE && mutation != HK_MUTATION_PARTIAL)
-        mutation = HK_MUTATION_UNKNOWN;
+    mutation = hk_mutation_normalize(mutation);
 
     if (sink) {
         hk_artifact_t a;
@@ -88,10 +87,8 @@ hk_mutation_state_t hk_mempatch_commit(uintptr_t address,
         a.struct_size = sizeof(a);
         a.struct_version = HK_ABI_VERSION_3_0;
         a.kind = HK_ARTIFACT_MEMORY_PATCH;
-        a.state = mutation == HK_MUTATION_COMPLETE ? HK_ARTIFACT_COMMITTED : HK_ARTIFACT_PARTIALLY_APPLIED;
+        a.state = hk_artifact_state_for_mutation(mutation);
         a.effects = HK_EFFECT_MEMORY_MUTATION;
-        a.engine_id.data = "memory";
-        a.engine_id.length = 6;
         a.address = address;
         a.size = plan->size;
         // The original bytes are carried inline so a reversal has them; the

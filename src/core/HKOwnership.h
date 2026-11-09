@@ -22,7 +22,6 @@ extern "C" {
 typedef struct {
     bool present;
     void *head_replacement;
-    void *predecessor;
     const char *engine_id;  // borrowed from the process-lifetime record
 } hk_ownership_state_t;
 
@@ -42,8 +41,7 @@ void hk_ownership_lookup_locked(
 bool hk_ownership_record_locked(
     const uint8_t *key, size_t key_size,
     const char *engine_id,
-    void *replacement,
-    void *predecessor);
+    void *replacement);
 
 // Allocates the canonical target identity used by the ownership ledger. The
 // caller owns *out_key and frees it with free(). False means allocation or

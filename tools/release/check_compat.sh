@@ -186,6 +186,9 @@ framework=$(dirname "$HOOKKIT")
 [ -f "$framework/Headers/HookKit/HookKit.h" ] || {
     echo "FAIL package is missing new <HookKit/HookKit.h>" >&2; exit 1;
 }
+[ -f "$framework/Headers/HookKit/HookKitLegacyTypes.h" ] || {
+    echo "FAIL package is missing <HookKit/HookKitLegacyTypes.h>" >&2; exit 1;
+}
 [ -z "$(find "$tmp/root" -path '*/HookKit3.framework/*' -print)" ] || {
     echo "FAIL package contains retired HookKit3.framework files" >&2; exit 1;
 }

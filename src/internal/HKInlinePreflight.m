@@ -15,15 +15,9 @@
 #import "../native/hk_native.h"
 #import "HKPointerAuth.h"
 
-// Executable-range probe: not declared in hk_native.h, whose public contract
-// is readable-only (the Swift metadata reader depends on that). The inline
-// preflight inspects CODE, so it needs the stronger check.
-HK_INTERNAL bool hk_native_range_executable(const void *addr, size_t len);
-
 // Backend-INDEPENDENT inline preflight: the checks every inline-capable
-// dispatch must pass before any engine is reached (see
-// hk_shared_inline_preflight_ok), and the front of hk_inline_preflight for
-// the fixed-window backends. The checks below read only the first instruction
+// dispatch must pass before any engine is reached, and the front of
+// hk_inline_preflight for the fixed-window backends. The checks below read only the first instruction
 // of each address and never write, so a reject leaves the target untouched.
 hk_status_t hk_inline_preflight_basic(void *function, void *replacement, int *outErrno) {
     if(outErrno) {
@@ -31,7 +25,7 @@ hk_status_t hk_inline_preflight_basic(void *function, void *replacement, int *ou
     }
 
 #if defined(__arm64__) || defined(__aarch64__)
-    // Strip PAC so the raw address is what the relocator will inspect
+
     // (arm64e). Replacement is stripped too so the self-hook check below
     // compares raw addresses.
     function = (void *)hk_pac_strip_code((uintptr_t)function);
@@ -119,8 +113,7 @@ hk_status_t hk_inline_preflight(void *function, void *replacement, size_t window
     // behind this validator (Dobby) patches a fixed prologue window
     // with no atomicity and no peer-thread quiescing, so a hook installed
     // once other threads are running can catch one mid-prologue. The main
-    // thread is the practical proxy for "still at load time" — the same
-    // contract the native engine enforces (HKNativeBackends.m).
+    // thread is the practical proxy for "still at load time".
     //
     // Deliberately NOT in hk_inline_preflight_basic: that gates ElleKit,
     // Substrate, Substitute and Frida too, and those ship production

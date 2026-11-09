@@ -7,6 +7,7 @@
 // preference order from two sources that happen to agree.
 
 #include <assert.h>
+#include "test_fixtures.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,6 +266,20 @@ static void test_reexport_reported_without_an_address(void) {
     printf("  reexport-reported-without-an-address: PASS\n");
 }
 
+static void test_absolute_export_is_not_image_relative(void) {
+    uint8_t trie[64];
+    size_t trie_size = build_trie(trie, "_abs", 0x1234,
+                                  HK_EXPORT_FLAGS_KIND_ABSOLUTE);
+    hk_symbol_sources_t sources = make_sources(trie, trie_size, false);
+
+    hk_symbol_resolution_t r;
+    assert(hk_resolve_symbol(&sources, "_abs", HK_SYMBOL_NAME_C,
+                             HK_SYMBOL_VISIBILITY_ANY, &r) == HK_RESOLVE_OK);
+    assert(r.source == HK_RESOLVE_SOURCE_EXPORT_TRIE);
+    assert(r.address == 0x1234);
+    printf("  absolute-export-is-not-image-relative: PASS\n");
+}
+
 static void test_name_too_long_and_empty(void) {
     hk_symbol_sources_t sources = make_sources(NULL, 0, true);
     hk_symbol_resolution_t r;
@@ -318,9 +333,6 @@ static void test_empty_sources_and_null_arguments(void) {
 }
 
 // ---- source collection from real images ---------------------------------
-
-static void put_u32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, sizeof(v)); }
-static void put_u64(uint8_t *b, size_t off, uint64_t v) { memcpy(b + off, &v, sizeof(v)); }
 
 static void test_sources_from_file_image(void) {
     // header + LC_SYMTAB + LC_DYLD_EXPORTS_TRIE, laid out as on disk.
@@ -474,6 +486,7 @@ int main(void) {
     test_underscored_name_still_gets_a_prefixed_candidate();
     test_macho_exact_disables_normalization();
     test_reexport_reported_without_an_address();
+    test_absolute_export_is_not_image_relative();
     test_name_too_long_and_empty();
     test_empty_sources_and_null_arguments();
     test_sources_from_file_image();

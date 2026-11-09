@@ -1,4 +1,4 @@
-// Provider inline adapter seam. The two concrete adapters share the same
+// Provider inline adapter seam. The provider adapters share the same
 // lifecycle; only discovery, activation, validation, and the vendor call vary.
 
 #ifndef HK_ENGINES_PROVIDER_VTABLE_H
@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "../core/HKEngineInternal.h"
+#include "../core/HKImageCatalog.h"
 #include "HKRelocInlineEngine.h"
 
 #ifdef __cplusplus
@@ -21,6 +22,17 @@ typedef enum {
     // Cydia Substrate / libsubstitute's audited function-hook ABI.
     HK_PROVIDER_SUBSTITUTE = 4,
 } hk_provider_kind_t;
+
+// Activation effects reported by the platform binding and declared by the
+// profiles that load a provider image.
+#define HK_PROVIDER_ACTIVATION_EFFECTS \
+    (HK_EFFECT_PROVIDER_IMAGE_LOAD | \
+     HK_EFFECT_PROVIDER_ACTIVATION | \
+     HK_EFFECT_UNKNOWN_PROCESS_MUTATION)
+
+// Dobby's audited overwrite window; the adapter and the platform preflight
+// must inspect the same span.
+#define HK_PROVIDER_DOBBY_INSPECTION_BYTES 16u
 
 // All callbacks are supplied by the platform binding or a host test seam.
 // discover/validate are read-only. prepare may activate a provider but must
@@ -59,6 +71,10 @@ typedef struct {
     hk_provider_hook_fn hook;
     hk_provider_verify_fn verify;
     hk_provider_read_fn read;
+
+    // Optional loaded-image catalog. When present, address-target image
+    // selectors are enforced before the provider is called. Not owned.
+    const hk_image_catalog_t *catalog;
 
     // Optional hybrid continuation seam. `max_overwrite_size` is an audited
     // provider-ABI bound, not a guess: HookKit relocates that whole span

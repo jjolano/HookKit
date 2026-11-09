@@ -28,7 +28,7 @@ hk_resolve_status_t hk_symbol_build_candidates(const char *name,
     }
 
     out->count = 0;
-    out->names[out->count++] = name;  // exactly what the caller asked for
+    out->names[out->count++] = name;
 
     // MACHO_EXACT means "the table/trie string, verbatim" -- no second form.
     // Every other convention (C, C++ mangled, Swift mangled) acquires Mach-O's
@@ -42,6 +42,19 @@ hk_resolve_status_t hk_symbol_build_candidates(const char *name,
         out->names[out->count++] = out->storage;
     }
     return HK_RESOLVE_OK;
+}
+
+bool hk_symbol_candidates_contain(const hk_symbol_candidates_t *candidates,
+                                  const char *name) {
+    if (!candidates || !name) {
+        return false;
+    }
+    for (unsigned i = 0; i < candidates->count; i++) {
+        if (strcmp(candidates->names[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Tries every candidate against the export trie. Returns true if one was
@@ -62,7 +75,9 @@ static bool try_export_trie(const hk_symbol_sources_t *sources,
             memset(out, 0, sizeof(*out));
             out->source = HK_RESOLVE_SOURCE_EXPORT_TRIE;
             out->raw_value = symbol.address;
-            out->address = sources->header_address + (uintptr_t)symbol.address;
+            out->address = symbol.is_absolute
+                ? (uintptr_t)symbol.address
+                : sources->header_address + (uintptr_t)symbol.address;
             out->export_flags = symbol.flags;
             out->is_weak = symbol.is_weak;
             *out_status = HK_RESOLVE_OK;

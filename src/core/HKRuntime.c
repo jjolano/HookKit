@@ -38,49 +38,11 @@
 
 #include "../../vendor/substitute/substitute.h"
 
-// Jailbreak-root seam. Provider dylibs live under the active jailbreak's root,
-// which is NOT a fixed prefix: rootful is /, rootless is /var/jb, and roothide
-// is a per-install randomized jbroot. Resolving each rootfs-absolute path
-// through libroot/libroothide keeps discovery agnostic instead of hardcoding a
-// /var/jb + / candidate pair (which never matches roothide). The macros come
-// from the Makefile scheme gate; rootful defines neither and stays identity.
-// Only the canonical build discovers providers, so this is gated with its
-// callers -- host tests link HKRuntime.c without HOOKKIT_CANONICAL_3 and would
-// otherwise trip -Wunused-function.
+#include "HKPlatformPath.h"
+
 #if defined(HOOKKIT_CANONICAL_3)
 #include <limits.h>
-#if defined(HK_ROOTHIDE)
-#include <roothide.h>
-#elif defined(HK_ROOTLESS)
-#include <libroot.h>
-#endif
-
-// Resolve a rootfs-absolute provider path to the active jailbreak root. Writes
-// into the caller's buffer (>= PATH_MAX) to stay reentrant; returns that buffer,
-// or the input path unchanged when no translation applies or it fails.
-static const char *hk_jb_path(const char *path, char *buf, size_t buflen) {
-#if defined(HK_ROOTHIDE)
-    (void)buf;
-    (void)buflen;
-    const char *resolved = jbroot(path); // process-lifetime cache, do not free
-    return resolved ? resolved : path;
-#elif defined(HK_ROOTLESS)
-    char tmp[PATH_MAX];
-    const char *resolved = libroot_dyn_jbrootpath(path, tmp);
-    if (resolved) {
-        size_t len = strlen(resolved);
-        if (len < buflen) {
-            memcpy(buf, resolved, len + 1);
-            return buf;
-        }
-    }
-    return path;
-#else
-    (void)buf;
-    (void)buflen;
-    return path;
-#endif
-}
+#define HK_GUM_PATH "/usr/lib/HKGum.dylib"
 #endif
 
 // Image-level export check without dlopen side-effects. Uses the same
@@ -122,8 +84,10 @@ static bool hk_platform_file_exports(const char *path, const char *symbol) {
     } else {
         const void *slice = NULL;
         size_t slice_size = 0;
-        if (hk_macho_select_slice(mapped, size, 0x0100000C, 0, &slice, &slice_size) == HK_MACHO_OK ||
-            hk_macho_select_slice(mapped, size, 0x0100000C | 0x01000000, 0, &slice, &slice_size) == HK_MACHO_OK) {
+        if (hk_macho_select_slice(mapped, size, 0x0100000C, 0,
+                                  &slice, &slice_size) == HK_MACHO_OK ||
+            hk_macho_select_slice(mapped, size, 0x0100000C, 2,
+                                  &slice, &slice_size) == HK_MACHO_OK) {
             if (hk_symbol_sources_from_file_image(slice, slice_size, &sources) == HK_RESOLVE_OK) {
                 hk_symbol_resolution_t res;
                 if (hk_resolve_symbol(&sources, symbol, HK_SYMBOL_NAME_C,
@@ -143,8 +107,6 @@ static bool hk_platform_file_exports(const char *path, const char *symbol) {
 #include "../internal/HKInlinePreflight.h"
 #include "../../vendor/dobby/dobby.h"
 #include "../../vendor/libhooker/libhooker.h"
-
-enum { HK_PLATFORM_DOBBY_INSPECTION_BYTES = 16 };
 
 typedef struct {
     pthread_mutex_t lock;
@@ -174,7 +136,7 @@ static bool hk_platform_dobby_validate(void *ctx, const hk_hook_spec_t *spec,
     int provider_error = 0;
     if (hk_inline_preflight((void *)spec->target.address.address,
                             spec->replacement,
-                            HK_PLATFORM_DOBBY_INSPECTION_BYTES,
+                            HK_PROVIDER_DOBBY_INSPECTION_BYTES,
                             &provider_error) == 0) {
         return true;
     }
@@ -205,7 +167,7 @@ static bool hk_platform_gum_discover(void *ctx) {
         if (cached < 0) {
             bool available = false;
             char buf[PATH_MAX];
-            const char *path = hk_jb_path("/usr/lib/HKGum.dylib", buf, sizeof(buf));
+            const char *path = hk_platform_jb_path(HK_GUM_PATH, buf, sizeof(buf));
             if (dlopen_preflight(path) &&
                 hk_platform_file_exports(path, "hkgum_hook_function")) {
                 available = true;
@@ -236,7 +198,7 @@ static bool hk_platform_gum_prepare(void *ctx, hk_prepare_diag_t *out_diag) {
     pthread_mutex_lock(&state->lock);
     if (!state->hook) {
         char buf[PATH_MAX];
-        const char *path = hk_jb_path("/usr/lib/HKGum.dylib", buf, sizeof(buf));
+        const char *path = hk_platform_jb_path(HK_GUM_PATH, buf, sizeof(buf));
         void *handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
         if (handle) {
             int (*hook)(void *, void *, void **) =
@@ -256,9 +218,7 @@ static bool hk_platform_gum_prepare(void *ctx, hk_prepare_diag_t *out_diag) {
                 // A constructor may already have run, so report the attempted
                 // image load/activation even though the ABI was unusable.
                 dlclose(handle);
-                out_diag->observed_effects = HK_EFFECT_PROVIDER_IMAGE_LOAD |
-                                            HK_EFFECT_PROVIDER_ACTIVATION |
-                                            HK_EFFECT_UNKNOWN_PROCESS_MUTATION;
+                out_diag->observed_effects = HK_PROVIDER_ACTIVATION_EFFECTS;
             }
         }
     }
@@ -269,9 +229,7 @@ static bool hk_platform_gum_prepare(void *ctx, hk_prepare_diag_t *out_diag) {
         return false;
     }
     if (activated_now) {
-        out_diag->observed_effects = HK_EFFECT_PROVIDER_IMAGE_LOAD |
-                                    HK_EFFECT_PROVIDER_ACTIVATION |
-                                    HK_EFFECT_UNKNOWN_PROCESS_MUTATION;
+        out_diag->observed_effects = HK_PROVIDER_ACTIVATION_EFFECTS;
     }
     return true;
 }
@@ -302,14 +260,12 @@ static bool hk_platform_ellekit_discover(void *ctx) {
     if (cached < 0) {
         pthread_mutex_lock(&cache_lock);
         if (cached < 0) {
-            static const char *const paths[] = {
-                "/usr/lib/libellekit.dylib",
-                "/usr/lib/libhooker.dylib",
-            };
+            size_t path_count = 0;
+            const char *const *paths = hk_platform_ellekit_paths(&path_count);
             cached = 0;
-            for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+            for (size_t i = 0; i < path_count; i++) {
                 char buf[PATH_MAX];
-                const char *path = hk_jb_path(paths[i], buf, sizeof(buf));
+                const char *path = hk_platform_jb_path(paths[i], buf, sizeof(buf));
                 if (dlopen_preflight(path) &&
                     hk_platform_file_exports(path, "LHHookFunctions")) {
                     cached = 1;
@@ -342,13 +298,11 @@ static bool hk_platform_ellekit_prepare(void *ctx,
     bool activated_now = false;
     pthread_mutex_lock(&state->lock);
     if (!state->hook_functions) {
-        static const char *const paths[] = {
-            "/usr/lib/libellekit.dylib",
-            "/usr/lib/libhooker.dylib",
-        };
-        for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        size_t path_count = 0;
+        const char *const *paths = hk_platform_ellekit_paths(&path_count);
+        for (size_t i = 0; i < path_count; i++) {
             char buf[PATH_MAX];
-            const char *path = hk_jb_path(paths[i], buf, sizeof(buf));
+            const char *path = hk_platform_jb_path(paths[i], buf, sizeof(buf));
             void *handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
             if (!handle) {
                 continue;
@@ -363,9 +317,7 @@ static bool hk_platform_ellekit_prepare(void *ctx,
                 break;
             }
             dlclose(handle);
-            out_diag->observed_effects = HK_EFFECT_PROVIDER_IMAGE_LOAD |
-                                         HK_EFFECT_PROVIDER_ACTIVATION |
-                                         HK_EFFECT_UNKNOWN_PROCESS_MUTATION;
+            out_diag->observed_effects = HK_PROVIDER_ACTIVATION_EFFECTS;
         }
     }
     bool ready = state->hook_functions != NULL;
@@ -376,9 +328,7 @@ static bool hk_platform_ellekit_prepare(void *ctx,
         return false;
     }
     if (activated_now) {
-        out_diag->observed_effects = HK_EFFECT_PROVIDER_IMAGE_LOAD |
-                                     HK_EFFECT_PROVIDER_ACTIVATION |
-                                     HK_EFFECT_UNKNOWN_PROCESS_MUTATION;
+        out_diag->observed_effects = HK_PROVIDER_ACTIVATION_EFFECTS;
     }
     return true;
 }
@@ -434,13 +384,11 @@ static bool hk_platform_substitute_load_locked(
     if (state->native_hook || state->ms_hook) {
         return true;
     }
-    static const char *const paths[] = {
-        "/usr/lib/libsubstitute.0.dylib",
-        "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
-    };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+    size_t path_count = 0;
+    const char *const *paths = hk_platform_substitute_paths(&path_count);
+    for (size_t i = 0; i < path_count; i++) {
         char buf[PATH_MAX];
-        const char *path = hk_jb_path(paths[i], buf, sizeof(buf));
+        const char *path = hk_platform_jb_path(paths[i], buf, sizeof(buf));
         void *handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
         if (!handle) {
             continue;
@@ -467,6 +415,30 @@ static bool hk_platform_substitute_load_locked(
     return false;
 }
 
+static bool hk_platform_path_exports(const char *path, const char *symbol) {
+    char buf[PATH_MAX];
+    const char *resolved = hk_platform_jb_path(path, buf, sizeof(buf));
+    return dlopen_preflight(resolved) &&
+           hk_platform_file_exports(resolved, symbol);
+}
+
+static bool hk_platform_paths_export(const char *const *paths, size_t count,
+                                     const char *symbol) {
+    for (size_t i = 0; i < count; i++) {
+        if (hk_platform_path_exports(paths[i], symbol)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool hk_platform_symbol_from_substitute(void *symbol) {
+    Dl_info info;
+    return symbol && dladdr(symbol, &info) && info.dli_fname &&
+        hk_platform_image_is_substrate(info.dli_fname) &&
+        !hk_platform_image_is_ellekit(info.dli_fname);
+}
+
 static bool hk_platform_substitute_discover(void *ctx) {
     hk_platform_substitute_state_t *state = ctx;
     if (!state) {
@@ -486,32 +458,9 @@ static bool hk_platform_substitute_discover(void *ctx) {
     // Substitute when they originate from a substitute/CydiaSubstrate image,
     // otherwise a device with only ElleKit would incorrectly advertise
     // Substitute as available.
-    void *ms = dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (ms) {
-        Dl_info info;
-        if (dladdr(ms, &info) && info.dli_fname) {
-            bool is_substrate = strstr(info.dli_fname, "substitute") != NULL ||
-                                strstr(info.dli_fname, "CydiaSubstrate") != NULL;
-            bool is_ellekit = strstr(info.dli_fname, "ellekit") != NULL ||
-                              strstr(info.dli_fname, "hooker") != NULL ||
-                              strstr(info.dli_fname, "libhooker") != NULL;
-            if (is_substrate && !is_ellekit) {
-                return true;
-            }
-        }
-    }
-    void *sub = dlsym(RTLD_DEFAULT, "SubHookFunction");
-    if (sub) {
-        Dl_info info;
-        if (dladdr(sub, &info) && info.dli_fname) {
-            bool is_substrate = strstr(info.dli_fname, "substitute") != NULL ||
-                                strstr(info.dli_fname, "CydiaSubstrate") != NULL;
-            bool is_ellekit = strstr(info.dli_fname, "ellekit") != NULL ||
-                              strstr(info.dli_fname, "hooker") != NULL;
-            if (is_substrate && !is_ellekit) {
-                return true;
-            }
-        }
+    if (hk_platform_symbol_from_substitute(dlsym(RTLD_DEFAULT, "MSHookFunction")) ||
+        hk_platform_symbol_from_substitute(dlsym(RTLD_DEFAULT, "SubHookFunction"))) {
+        return true;
     }
     // The preflight files are memoized (see hk_platform_gum_discover): the
     // files are static, so their verdict cannot change mid-process. The
@@ -522,30 +471,24 @@ static bool hk_platform_substitute_discover(void *ctx) {
     if (cached < 0) {
         pthread_mutex_lock(&cache_lock);
         if (cached < 0) {
-            char subp[PATH_MAX];
-            const char *sub = hk_jb_path("/usr/lib/libsubstitute.0.dylib", subp, sizeof(subp));
-            bool hasSubstitute = dlopen_preflight(sub) &&
-                                 (hk_platform_file_exports(sub, "substitute_hook_functions") ||
-                                  hk_platform_file_exports(sub, "SubHookFunction"));
-            char cydiap[PATH_MAX];
-            const char *cydia = hk_jb_path(
-                "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
-                cydiap, sizeof(cydiap));
-            bool hasCydia = dlopen_preflight(cydia) &&
-                            hk_platform_file_exports(cydia, "MSHookFunction") &&
-                            !hk_platform_file_exports(cydia, "LHHookFunctions");
-            char ekp[PATH_MAX];
-            const char *ek = hk_jb_path("/usr/lib/libellekit.dylib", ekp, sizeof(ekp));
-            char lhp[PATH_MAX];
-            const char *lh = hk_jb_path("/usr/lib/libhooker.dylib", lhp, sizeof(lhp));
-            bool hasElleKit = (dlopen_preflight(ek) &&
-                               hk_platform_file_exports(ek, "LHHookFunctions")) ||
-                              (dlopen_preflight(lh) &&
-                               hk_platform_file_exports(lh, "LHHookFunctions"));
+            size_t sub_count = 0;
+            const char *const *sub_paths =
+                hk_platform_substitute_paths(&sub_count);
+            bool hasSubstitute = sub_count > 0 &&
+                (hk_platform_path_exports(sub_paths[0],
+                                          "substitute_hook_functions") ||
+                 hk_platform_path_exports(sub_paths[0], "SubHookFunction"));
+            bool hasCydia = sub_count > 1 &&
+                hk_platform_path_exports(sub_paths[1], "MSHookFunction") &&
+                !hk_platform_path_exports(sub_paths[1], "LHHookFunctions");
+            size_t ek_count = 0;
+            const char *const *ek_paths = hk_platform_ellekit_paths(&ek_count);
+            bool hasElleKit = hk_platform_paths_export(ek_paths, ek_count,
+                                                       "LHHookFunctions");
             if (hasSubstitute) {
                 cached = 1;
             } else if (hasCydia && !hasElleKit) {
-                // Legacy Cydia Substrate without ElleKit -- treat as Substitute.
+
                 cached = 1;
             } else {
                 cached = 0;
@@ -573,9 +516,7 @@ static bool hk_platform_substitute_prepare(void *ctx,
         return false;
     }
     if (!was_loaded) {
-        out_diag->observed_effects = HK_EFFECT_PROVIDER_IMAGE_LOAD |
-                                    HK_EFFECT_PROVIDER_ACTIVATION |
-                                    HK_EFFECT_UNKNOWN_PROCESS_MUTATION;
+        out_diag->observed_effects = HK_PROVIDER_ACTIVATION_EFFECTS;
     }
     return true;
 }
@@ -770,7 +711,7 @@ static uintptr_t hk_static_pool_take(size_t size, uintptr_t near,
     uintptr_t slot = hk_static_pool_claim(&g_hk_static_pool, size, near);
     pthread_mutex_unlock(&g_hk_static_pool_lock);
     if (slot == 0) {
-        return 0;  // exhausted -- an honest fixed-budget outcome
+        return 0;
     }
     // hk_arm64_branch_size is the engine's own reach test, so the gate can
     // never disagree with what the engine will accept at prepare.
@@ -807,7 +748,7 @@ static uintptr_t hk_platform_reloc_alloc(void *ctx, size_t size, uintptr_t near,
 
 static bool hk_platform_reloc_seal(void *ctx, uintptr_t page, size_t size) {
     (void)ctx;
-    return hk_native_reloc_seal(page, size);  // R-X + icache flush, pool or page
+    return hk_native_reloc_seal(page, size);
 }
 
 // One free seam for both origins: a pool slot is permanent section memory
@@ -954,13 +895,7 @@ static hk_status_t hk_runtime_create_impl(
     runtime->platform_ios_version = hk_runtime_platform_ios_version();
 
     if (config) {
-        // struct_size may exceed sizeof(hk_runtime_config_t) (a newer
-        // caller with fields this build predates) -- copy only what this
-        // implementation knows about, never past its own struct size.
-        size_t copy_size = config->struct_size < sizeof(hk_runtime_config_t)
-                          ? config->struct_size
-                          : sizeof(hk_runtime_config_t);
-        memcpy(&runtime->config, config, copy_size);
+        memcpy(&runtime->config, config, sizeof(runtime->config));
     }
     runtime->config.struct_size = sizeof(hk_runtime_config_t);
     runtime->config.struct_version = HK_ABI_VERSION_3_0;
@@ -1086,15 +1021,8 @@ hk_status_t hk_runtime_enumerate_backends(
                                          runtime->engine_testing[i])) {
             continue;
         }
-        if (hk_engine_vtable_has_field(
-                engine, offsetof(hk_engine_vtable_t, discover),
-                sizeof(engine->discover)) && engine->discover) {
-            hk_engine_discovery_t discovery;
-            memset(&discovery, 0, sizeof(discovery));
-            if (!engine->discover(runtime->engine_ctxs[i], &discovery) ||
-                !discovery.available) {
-                continue;
-            }
+        if (!hk_engine_discoverable(engine, runtime->engine_ctxs[i])) {
+            continue;
         }
         const char *group = hk_engine_group_token(&capabilities);
         bool already = false;
@@ -1142,6 +1070,26 @@ hk_status_t hk_runtime_copy_artifacts(const hk_runtime_t *runtime,
     return hk_artifact_snapshot_from_ledger(runtime->artifacts, out_snapshot);
 }
 
+static bool hk_runtime_image_matches(void *opaque, size_t index,
+                                     const hk_image_entry_t *entry) {
+    (void)index;
+    if (entry && entry->header) {
+        *(bool *)opaque = true;
+    }
+    return false;
+}
+
+bool hk_runtime_image_loaded(const hk_runtime_t *runtime,
+                             const hk_image_selector_t *selector) {
+    if (!runtime || !runtime->catalog || !selector) {
+        return false;
+    }
+    bool found = false;
+    (void)hk_image_catalog_match(runtime->catalog, selector,
+                                 hk_runtime_image_matches, &found);
+    return found;
+}
+
 // Not public API -- see HKEngineInternal.h/HKRuntimeInternal.h. `vtable`
 // is not owned or copied: the built-in static vtables and test seams both
 // outlive the runtime, like a caller-owned hk_hook_spec_t.replacement.
@@ -1151,16 +1099,8 @@ static bool hk_runtime_register_engine(
     void *engine_ctx,
     bool testing_registration)
 {
-    if (!runtime || !vtable) {
+    if (!runtime || !vtable || !vtable->describe) {
         return false;
-    }
-    if (vtable->abi_version != 0 || vtable->struct_size != 0) {
-        if (vtable->abi_version != HK_ENGINE_VTABLE_ABI_VERSION_1 ||
-            vtable->struct_size <
-                offsetof(hk_engine_vtable_t, describe) +
-                sizeof(vtable->describe)) {
-            return false;
-        }
     }
     if (runtime->engine_count >= HK_RUNTIME_MAX_ENGINES) {
         return false;
@@ -1254,6 +1194,7 @@ static void hk_runtime_register_platform_engines(hk_runtime_t *runtime) {
         // uses the same PAC-aware preflight/pointer paths as native engines.
         memset(&runtime->dobby_provider, 0, sizeof(runtime->dobby_provider));
         runtime->dobby_provider.kind = HK_PROVIDER_DOBBY;
+    runtime->dobby_provider.catalog = runtime->catalog;
         runtime->dobby_provider.validate = hk_platform_dobby_validate;
         runtime->dobby_provider.hook = hk_platform_dobby_hook;
         (void)hk_runtime_register_engine_with_context(runtime,
@@ -1262,6 +1203,7 @@ static void hk_runtime_register_platform_engines(hk_runtime_t *runtime) {
 
         memset(&runtime->gum_provider, 0, sizeof(runtime->gum_provider));
         runtime->gum_provider.kind = HK_PROVIDER_GUM;
+    runtime->gum_provider.catalog = runtime->catalog;
         runtime->gum_provider.provider_ctx = &g_platform_gum;
         runtime->gum_provider.discover = hk_platform_gum_discover;
         runtime->gum_provider.prepare = hk_platform_gum_prepare;
@@ -1273,6 +1215,7 @@ static void hk_runtime_register_platform_engines(hk_runtime_t *runtime) {
 
         memset(&runtime->ellekit_provider, 0, sizeof(runtime->ellekit_provider));
         runtime->ellekit_provider.kind = HK_PROVIDER_ELLEKIT;
+    runtime->ellekit_provider.catalog = runtime->catalog;
         runtime->ellekit_provider.provider_ctx = &g_platform_ellekit;
         runtime->ellekit_provider.discover = hk_platform_ellekit_discover;
         runtime->ellekit_provider.prepare = hk_platform_ellekit_prepare;
@@ -1320,6 +1263,7 @@ static void hk_runtime_register_platform_engines(hk_runtime_t *runtime) {
     memset(&runtime->substitute_provider, 0,
            sizeof(runtime->substitute_provider));
     runtime->substitute_provider.kind = HK_PROVIDER_SUBSTITUTE;
+    runtime->substitute_provider.catalog = runtime->catalog;
     runtime->substitute_provider.provider_ctx = &g_platform_substitute;
     runtime->substitute_provider.discover = hk_platform_substitute_discover;
     runtime->substitute_provider.prepare = hk_platform_substitute_prepare;
@@ -1341,7 +1285,7 @@ static void hk_runtime_register_platform_engines(hk_runtime_t *runtime) {
 
 #define HK_BACKEND_UNRANKED (1L << 30)  // sorts after any real token index
 
-// Case-insensitive equality of the span text[0..len) against C-string id.
+
 static bool hk_ci_span_eq(const char *text, size_t len, const char *id) {
     size_t i = 0;
     for (; i < len && id[i]; i++) {
@@ -1435,7 +1379,7 @@ static void hk_runtime_retain_ordered_engines(hk_runtime_t *runtime,
         keys[kept] = rank >= 0 ? (long)rank : HK_BACKEND_UNRANKED + (long)i;
         kept++;
     }
-    for (size_t a = 1; a < kept; a++) {  // stable insertion sort, n <= 16
+    for (size_t a = 1; a < kept; a++) {
         size_t vi = idx_order[a];
         long vk = keys[a];
         size_t b = a;
@@ -1473,21 +1417,10 @@ void hk_runtime_apply_backend_override(hk_runtime_t *runtime,
     bool drop[HK_RUNTIME_MAX_ENGINES];
     for (size_t i = 0; i < runtime->engine_count; i++) {
         const hk_engine_vtable_t *engine = runtime->engines[i];
-        const char *id = engine && engine->describe
-            ? engine->describe().engine_id : NULL;
-        // ObjC messages are a facade-native operation, never a selected
-        // provider route, so an explicit function backend must not disable it.
-        drop[i] = !id || (strcmp(id, "objc") != 0 &&
-                          hk_engine_token_rank(engine, backend_ids) < 0);
+        hk_engine_capabilities_t caps = engine->describe();
+        drop[i] = !caps.engine_id ||
+            (!caps.always_eligible &&
+             hk_engine_token_rank(engine, backend_ids) < 0);
     }
     hk_runtime_retain_ordered_engines(runtime, drop, backend_ids);
 }
-
-// hk_runtime_drain_pending now lives in HKPlan.c, next to the per-hook
-// engine dispatch it shares with hk_plan_prepare/commit -- a retry must
-// take the same path a first attempt takes.
-
-// hk_report_release now lives in src/core/HKReport.c, where
-// hk_report_t's concrete definition does. It used to be a permanent-
-// looking no-op here (every report was NULL because nothing produced one
-// yet); hk_plan_analyze is the first real producer.

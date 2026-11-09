@@ -129,7 +129,7 @@ static void run_seed(unsigned seed, int steps) {
         bool expect_accepted = model_apply(&model, op);
         hk_status_t status = impl_apply(plan, op, &counter);
 
-        // Accept/reject must agree.
+
         assert((status == HK_STATUS_OK) == expect_accepted);
         // And a rejection must be specifically INVALID_STATE (state was the
         // only possible reason, given unique ids and valid specs) -- not a
@@ -137,7 +137,7 @@ static void run_seed(unsigned seed, int steps) {
         if (!expect_accepted) {
             assert(status == HK_STATUS_INVALID_STATE);
         }
-        // Resulting plan state must match the model's.
+
         assert(hk_plan_state(plan) == model_to_impl_state(model));
 
         g_covered[pre][op] = true;

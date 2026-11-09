@@ -12,8 +12,8 @@
 #include <objc/runtime.h>
 #endif
 
-// Exact mangled names work before this is resolved; substring lookup fails
-// closed until a caller resolves the demangler.
+// Exact mangled names work without this; substring lookup resolves it from
+// the process on first use.
 hk_swift_demangle_fn hk_swift_demangle = NULL;
 
 struct hk_swift_plan {

@@ -17,6 +17,10 @@
 
 #include "../../include/HookKit/HookKitTargets.h"  // hk_image_selector_t
 
+// Recursive image selectors deeper than this are rejected rather than
+// followed, so a self-referential tree cannot exhaust the stack.
+#define HK_MAX_IMAGE_SELECTOR_DEPTH 32u
+
 #ifdef __cplusplus
 extern "C" {
 #endif

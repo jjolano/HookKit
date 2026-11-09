@@ -29,7 +29,7 @@ hk_installed_hook_t *hk_installed_record_create(hk_id_t installed_id,
     record->installed_id = installed_id;
     record->has_original = (original_or_null != NULL);
     atomic_init(&record->slot.original, original_or_null);
-    record->result = *result;  // value snapshot
+    record->result = *result;
 
     pthread_mutex_lock(&g_registry_lock);
     record->next = g_registry_head;

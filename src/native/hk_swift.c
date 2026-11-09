@@ -92,7 +92,7 @@ static bool hk_swift_resolve(Class cls, void ***out_vtable, const uint32_t **out
         return false;
     }
 
-    // 5. Class descriptor?
+
     uint32_t flags = *(const uint32_t *)descriptor;
 
     if((flags & HK_SWIFT_DESC_KIND_MASK) != HK_SWIFT_DESC_KIND_CLASS) {
@@ -100,7 +100,7 @@ static bool hk_swift_resolve(Class cls, void ***out_vtable, const uint32_t **out
         return false;
     }
 
-    // 6. No vtable means no own methods to hook.
+
     if(!(flags & HK_SWIFT_DESC_CLASS_HAS_VTABLE)) {
         hk_swift_errno = HK_SWIFT_ERR_NO_VTABLE;
         return false;
@@ -158,6 +158,16 @@ static void *hk_swift_method_impl(const uint32_t *method) {
     return (void *)(impl_field + *(const int32_t *)impl_field);
 }
 
+static hk_swift_demangle_fn hk_swift_demangler(void) {
+#if defined(__APPLE__)
+    if (!hk_swift_demangle) {
+        hk_swift_demangle =
+            (hk_swift_demangle_fn)dlsym(RTLD_DEFAULT, "swift_demangle");
+    }
+#endif
+    return hk_swift_demangle;
+}
+
 bool hk_swift_find_slot(Class cls, const char *name, uint32_t *out_index) {
     hk_swift_errno = 0;
 
@@ -182,6 +192,11 @@ bool hk_swift_find_slot(Class cls, const char *name, uint32_t *out_index) {
     if(strncmp(name, "_$s", 3) == 0) {
         mangled_exact = true;
         probe = name + 1;
+    }
+
+    if (!mangled_exact && !hk_swift_demangler()) {
+        hk_swift_errno = HK_SWIFT_ERR_UNSUPPORTED;
+        return false;
     }
 
     uint32_t *matched = malloc((size_t)size * sizeof(uint32_t));
@@ -288,7 +303,7 @@ bool hk_swift_prepare_slot(Class cls, uint32_t index,
         return false;
     }
 
-    // 9. Bounds: slot i <-> method descriptor i, declaration order.
+
     if(index >= size) {
         hk_swift_errno = HK_SWIFT_ERR_INVALID_INDEX;
         return false;
@@ -296,7 +311,7 @@ bool hk_swift_prepare_slot(Class cls, uint32_t index,
 
     const uint32_t *method = methods + (size_t)index * (HK_SWIFT_METHOD_DESC_SIZE / sizeof(uint32_t));
 
-    // 10. Async methods are signed with the slot address alone; reject.
+
     if(*method & HK_SWIFT_METHOD_IS_ASYNC) {
         hk_swift_errno = HK_SWIFT_ERR_UNSUPPORTED_LAYOUT;
         return false;

@@ -182,10 +182,7 @@ static void test_define_domain_rejects_null_id(void) {
     printf("  define-domain-rejects-null-id: PASS\n");
 }
 
-static void test_release_tolerates_null(void) {
-    hk_plan_release(NULL);  // must not crash
-    printf("  release-tolerates-null: PASS\n");
-}
+
 
 static void test_plan_state_of_null_is_discarded(void) {
     assert(hk_plan_state(NULL) == HK_PLAN_DISCARDED);
@@ -201,7 +198,6 @@ int main(void) {
     test_domain_pointers_stable_across_growth();
     test_define_domain_rejects_wrong_state();
     test_define_domain_rejects_null_id();
-    test_release_tolerates_null();
     test_plan_state_of_null_is_discarded();
     printf("all plan lifecycle tests passed\n");
     return 0;

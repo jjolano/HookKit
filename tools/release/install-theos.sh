@@ -47,6 +47,10 @@ verify_framework() {
         echo "error: missing framework header: $framework/Headers/HookKit/HookKit.h" >&2
         return 1
     }
+    [ -f "$framework/Headers/HookKit/HookKitLegacyTypes.h" ] || {
+        echo "error: missing framework header: $framework/Headers/HookKit/HookKitLegacyTypes.h" >&2
+        return 1
+    }
 }
 
 install_framework() {

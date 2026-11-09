@@ -167,7 +167,7 @@ static hk_reloc_status_t reloc_prepare(uintptr_t target, uintptr_t replacement,
             (uint32_t *)out_plan->patch, (uint64_t)target,
             (uint64_t)branch_dest);
         if (written != patch_size) {
-            // Sizer and emitter disagreed.
+
             return reloc_release_and_fail(free_page, seam_ctx, page,
                                           HK_RELOC_INVALID_ARGUMENT);
         }
@@ -211,6 +211,37 @@ hk_reloc_status_t hk_reloc_prepare_continuation(
     return reloc_prepare(target, 0, overwrite_size, expected_initial_bytes,
                          expected_size, alloc, seal, free_page, seam_ctx,
                          out_plan);
+}
+
+void hk_reloc_record_continuation(hk_artifact_sink_t *sink,
+                                  const hk_reloc_plan_t *plan,
+                                  const char *mechanism_id,
+                                  bool fully_inspected) {
+    if (!sink || !plan || !plan->trampoline) {
+        return;
+    }
+    hk_artifact_t artifact;
+    memset(&artifact, 0, sizeof(artifact));
+    artifact.struct_size = sizeof(artifact);
+    artifact.struct_version = HK_ABI_VERSION_3_0;
+    artifact.kind = hk_artifact_kind_for_mapping(plan->mapping.kind);
+    artifact.state = HK_ARTIFACT_COMMITTED;
+    artifact.effects = hk_effect_for_mapping_kind(plan->mapping.kind);
+    if (mechanism_id) {
+        artifact.mechanism_id.data = mechanism_id;
+        artifact.mechanism_id.length = strlen(mechanism_id);
+    }
+    artifact.address = plan->trampoline;
+    artifact.size = plan->trampoline_size;
+    artifact.continuation_address =
+        hk_pac_make_callable(plan->original_entry);
+    artifact.jump_back_destination = plan->address + plan->patch_size;
+    artifact.mapping = plan->mapping;
+    artifact.current_protection.read = true;
+    artifact.current_protection.execute = true;
+    artifact.mechanically_reversible = false;
+    artifact.fully_inspected = fully_inspected;
+    (void)hk_artifact_sink_record(sink, &artifact);
 }
 
 void hk_reloc_describe_continuation(const hk_reloc_plan_t *plan,
@@ -276,29 +307,8 @@ hk_mutation_state_t hk_reloc_commit(hk_reloc_plan_t *plan,
             plan->original_entry = 0;
             memset(&plan->mapping, 0, sizeof(plan->mapping));
         } else if (sink && plan->trampoline) {
-            // No way to reclaim it: it stays, so it must stay ACCOUNTED FOR.
-            hk_artifact_t t;
-            memset(&t, 0, sizeof(t));
-            t.struct_size = sizeof(t);
-            t.struct_version = HK_ABI_VERSION_3_0;
-            t.kind = plan->mapping.kind == HK_MAPPING_STATIC_HOOKKIT_SECTION
-                ? HK_ARTIFACT_STATIC_CONTINUATION
-                : HK_ARTIFACT_TRAMPOLINE;
-            t.state = HK_ARTIFACT_COMMITTED;
-            t.effects = plan->mapping.kind == HK_MAPPING_STATIC_HOOKKIT_SECTION
-                ? HK_EFFECT_STATIC_CONTINUATION_USE
-                : HK_EFFECT_EXECUTABLE_ALLOCATION;
-            t.engine_id.data = "inline-relocating";
-            t.engine_id.length = 17;
-            t.address = plan->trampoline;
-            t.size = plan->trampoline_size;
-            t.continuation_address = hk_pac_make_callable(plan->original_entry);
-            t.jump_back_destination = plan->address + plan->patch_size;
-            t.mapping = plan->mapping;
-            t.current_protection.read = true;
-            t.current_protection.execute = true;
-            t.mechanically_reversible = false;
-            (void)hk_artifact_sink_record(sink, &t);
+            // No way to reclaim it: it stays, so it must stay accounted for.
+            hk_reloc_record_continuation(sink, plan, NULL, true);
         }
         return HK_MUTATION_NONE;
     }
@@ -306,47 +316,19 @@ hk_mutation_state_t hk_reloc_commit(hk_reloc_plan_t *plan,
     // Any possible publication is permanent, even if protection restoration or
     // later verification fails. Only explicit NONE permits reclaim/retry.
     plan->activated = true;
-    if (mutation != HK_MUTATION_COMPLETE && mutation != HK_MUTATION_PARTIAL)
-        mutation = HK_MUTATION_UNKNOWN;
+    mutation = hk_mutation_normalize(mutation);
     if (sink) {
-        // The trampoline, recorded first: it existed before the entry patch,
-        // and an artifact ledger that implied otherwise would misdescribe the
-        // order the invariants depend on.
-        hk_artifact_t t;
-        memset(&t, 0, sizeof(t));
-        t.struct_size = sizeof(t);
-        t.struct_version = HK_ABI_VERSION_3_0;
-        t.kind = plan->mapping.kind == HK_MAPPING_STATIC_HOOKKIT_SECTION
-            ? HK_ARTIFACT_STATIC_CONTINUATION
-            : HK_ARTIFACT_TRAMPOLINE;
-        t.state = HK_ARTIFACT_COMMITTED;
-        t.effects = plan->mapping.kind == HK_MAPPING_STATIC_HOOKKIT_SECTION
-            ? HK_EFFECT_STATIC_CONTINUATION_USE
-            : HK_EFFECT_EXECUTABLE_ALLOCATION;
-        t.engine_id.data = "inline-relocating";
-        t.engine_id.length = 17;
-        t.address = plan->trampoline;
-        t.size = plan->trampoline_size;
-        t.continuation_address = hk_pac_make_callable(plan->original_entry);
-        t.jump_back_destination = plan->address + plan->patch_size;
-        t.mapping = plan->mapping;
-        t.current_protection.read = true;
-        t.current_protection.execute = true;
-        // An executable page cannot be un-allocated safely while a thread may
-        // still be inside it, so this is not reversible the way a byte patch
-        // is -- and saying so is the point of the flag being per artifact.
-        t.mechanically_reversible = false;
-        (void)hk_artifact_sink_record(sink, &t);
+        // The trampoline is recorded first: it existed before the entry
+        // patch, and the ledger order reflects that.
+        hk_reloc_record_continuation(sink, plan, NULL, true);
 
         hk_artifact_t a;
         memset(&a, 0, sizeof(a));
         a.struct_size = sizeof(a);
         a.struct_version = HK_ABI_VERSION_3_0;
         a.kind = HK_ARTIFACT_TARGET_TEXT_PATCH;
-        a.state = mutation == HK_MUTATION_COMPLETE ? HK_ARTIFACT_COMMITTED : HK_ARTIFACT_PARTIALLY_APPLIED;
+        a.state = hk_artifact_state_for_mutation(mutation);
         a.effects = HK_EFFECT_TARGET_TEXT_MUTATION;
-        a.engine_id.data = "inline-relocating";
-        a.engine_id.length = 17;
         a.address = plan->address;
         a.size = plan->patch_size;
         a.original_bytes.representation = HK_BYTE_STORAGE_INLINE;

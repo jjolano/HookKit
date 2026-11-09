@@ -2,29 +2,9 @@
 // bounds-validation rationale.
 
 #include "HKImportSlots.h"
+#include "HKByteOrder.h"
 
 #include <string.h>
-
-static uint32_t read_u32_at(const uint8_t *p) {
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-// Returns the NUL-terminated string at `offset`, or NULL if the offset is out
-// of range or the string is not terminated before the table ends. Never reads
-// past `strings_size`.
-static const char *bounded_string(const char *strings, size_t strings_size, uint32_t offset) {
-    if (offset >= strings_size) {
-        return NULL;
-    }
-    for (size_t i = offset; i < strings_size; i++) {
-        if (strings[i] == '\0') {
-            return strings + offset;
-        }
-    }
-    return NULL;  // runs to the end of the table without a terminator
-}
 
 // ---- table collection ---------------------------------------------------
 
@@ -52,7 +32,7 @@ hk_import_status_t hk_import_tables_from_file_image(const void *image, size_t si
         return HK_IMPORT_MALFORMED;
     }
 
-    // The whole table must lie inside the image.
+
     uint64_t bytes = (uint64_t)count * sizeof(uint32_t);
     if (offset > size || bytes > (uint64_t)(size - offset)) {
         return HK_IMPORT_MALFORMED;
@@ -92,21 +72,19 @@ hk_import_status_t hk_import_tables_from_loaded_image(const void *header,
     // The indirect table lives in __LINKEDIT like the symbol table, so its
     // file offset needs the same translation and the same range validation.
     hk_macho_segment_t linkedit;
-    status = hk_macho_find_segment(header, header_region_size, "__LINKEDIT", &linkedit);
+    uintptr_t linkedit_base = 0;
+    uint64_t le_start = 0, le_end = 0;
+    status = hk_macho_linkedit_mapping(header, header_region_size, slide, &linkedit,
+                                       &linkedit_base, &le_start, &le_end);
     if (status != HK_MACHO_OK) {
-        return (status == HK_MACHO_NOT_FOUND) ? HK_IMPORT_OK : HK_IMPORT_MALFORMED;
-    }
-    if (linkedit.filesize > UINT64_MAX - linkedit.fileoff ||
-        linkedit.fileoff > linkedit.vmaddr) {
+        // A loaded image that declares indirect symbols but no __LINKEDIT is
+        // malformed, not an image with nothing to report.
         return HK_IMPORT_MALFORMED;
     }
-    uint64_t le_start = linkedit.fileoff;
-    uint64_t le_end = linkedit.fileoff + linkedit.filesize;
     uint64_t bytes = (uint64_t)count * sizeof(uint32_t);
-    if (offset < le_start || offset > le_end || bytes > le_end - offset) {
+    if (!hk_macho_within_linkedit(offset, bytes, le_start, le_end)) {
         return HK_IMPORT_MALFORMED;
     }
-    uintptr_t linkedit_base = slide + (uintptr_t)(linkedit.vmaddr - linkedit.fileoff);
 
     out_tables->indirect_symbols = (const uint8_t *)(linkedit_base + (uintptr_t)offset);
     out_tables->indirect_count = count;
@@ -120,7 +98,6 @@ typedef struct {
     hk_import_slot_visit_fn visit;
     void *ctx;
     bool malformed;
-    bool stopped;
 } slots_ctx_t;
 
 static bool slots_visit_section(void *ctx, uint8_t n_sect, const hk_macho_section_t *section) {
@@ -129,10 +106,10 @@ static bool slots_visit_section(void *ctx, uint8_t n_sect, const hk_macho_sectio
     uint32_t type = section->flags & HK_SECTION_TYPE;
     bool lazy = (type == HK_S_LAZY_SYMBOL_POINTERS);
     if (type != HK_S_NON_LAZY_SYMBOL_POINTERS && !lazy) {
-        return true;  // not a symbol-pointer section
+        return true;
     }
     if (section->size % HK_IMPORT_POINTER_SIZE != 0) {
-        s->malformed = true;  // a pointer section must hold whole pointers
+        s->malformed = true;
         return false;
     }
     uint64_t slot_count = section->size / HK_IMPORT_POINTER_SIZE;
@@ -146,11 +123,12 @@ static bool slots_visit_section(void *ctx, uint8_t n_sect, const hk_macho_sectio
     }
 
     for (uint64_t i = 0; i < slot_count; i++) {
-        uint32_t entry = read_u32_at(s->tables->indirect_symbols +
+        uint32_t entry = hk_read_u32(s->tables->indirect_symbols +
                                      ((size_t)section->reserved1 + (size_t)i) * sizeof(uint32_t));
         if ((entry & (HK_INDIRECT_SYMBOL_LOCAL | HK_INDIRECT_SYMBOL_ABS)) != 0) {
             continue;  // names no symbol: not an import
         }
+
 
         // CHECK 2: the symbol table index must be in range.
         if (entry >= s->tables->symbols.nlist_count) {
@@ -161,8 +139,9 @@ static bool slots_visit_section(void *ctx, uint8_t n_sect, const hk_macho_sectio
 
         // CHECK 3: the name must be inside the string table
         // AND terminated within it.
-        const char *name = bounded_string(s->tables->symbols.strings,
-                                          s->tables->symbols.strings_size, sym->n_strx);
+        const char *name = hk_macho_string_in(
+            (const uint8_t *)s->tables->symbols.strings,
+            s->tables->symbols.strings_size, sym->n_strx);
         if (!name) {
             s->malformed = true;
             return false;
@@ -179,7 +158,6 @@ static bool slots_visit_section(void *ctx, uint8_t n_sect, const hk_macho_sectio
         slot.is_lazy = lazy;
 
         if (!s->visit(s->ctx, &slot)) {
-            s->stopped = true;
             return false;
         }
     }
@@ -201,7 +179,6 @@ hk_import_status_t hk_import_slots_iterate(const void *image, size_t image_size,
     s.visit = visit;
     s.ctx = ctx;
     s.malformed = false;
-    s.stopped = false;
 
     hk_macho_status_t status =
         hk_macho_iterate_sections(image, image_size, slots_visit_section, &s);
@@ -219,12 +196,10 @@ typedef struct {
 
 static bool find_visit(void *ctx, const hk_import_slot_t *slot) {
     find_ctx_t *f = (find_ctx_t *)ctx;
-    for (unsigned i = 0; i < f->candidates->count; i++) {
-        if (strcmp(slot->symbol_name, f->candidates->names[i]) == 0) {
-            f->match = *slot;
-            f->found = true;
-            return false;
-        }
+    if (hk_symbol_candidates_contain(f->candidates, slot->symbol_name)) {
+        f->match = *slot;
+        f->found = true;
+        return false;
     }
     return true;
 }

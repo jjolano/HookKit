@@ -64,40 +64,37 @@ per-hook mutation state rather than inferring it from a generic error.
 
 ## Headers
 
-Use `<HookKit/HookKit.h>` for the C umbrella. `<HookKit/HookKitObjC.h>` is an
-opt-in typed `Class`/`SEL` convenience header; it is intentionally not pulled
-into the C umbrella. `<HookKit.h>` is the Objective-C compatibility umbrella:
-it declares `HKSubstitutor` and imports the v1 module headers
-(`<HookKit/Core.h>`, `<HookKit/Hook.h>`, `<HookKit/Module.h>`, with
-`<HookKit/Compat.h>` kept as the v1 spelling). New C code wants
-`<HookKit/HookKit.h>`, not this one.
+Use `<HookKit/HookKit.h>` for the C 3.0 umbrella. `<HookKit/HookKitObjC.h>`
+is an opt-in typed `Class`/`SEL` convenience header; it is intentionally not
+pulled into the C umbrella. `<HookKit.h>` is the Objective-C compatibility
+umbrella and exposes exactly the `HKSubstitutor` surface Shadow 3.7.6 uses.
+It no longer imports v1 module headers or a compatibility shim. New C code
+wants `<HookKit/HookKit.h>`, not this one.
 
-## HookKit v1 / 2.x compatibility
+## Legacy compatibility
 
-Binaries linked against HookKit v1.0.1 or any v2.x release load and run
-unrecompiled, and v1/2.x sources still compile. All seven historical
-Objective-C classes are exported — `HKSubstitutor`, `HookKitCore`,
-`HookKitModule`, `HookKitHook`, `HookKitClassHook`, `HookKitFunctionHook`,
-`HookKitMemoryHook` — and every one of them is a translator over the 3.0
-plan/engine lifecycle, never a second runtime.
+The retained Objective-C contract is exactly Shadow 3.7.6's `HKSubstitutor`
+usage: type discovery and selection, `initLibraries`, batching, message and
+function hooks, and image/symbol lookup. Current Shadow uses the C 3.0 API
+instead. The six v1 module classes, Modulous bundle loading, category and
+strategy routing, memory/Swift facade selectors, and the old provider-call
+shim are removed; binaries or sources that used them must port to the retained
+surface or the C 3.0 API.
 
 ```objc
 #import <HookKit.h>
 
-HookKitModule *module = [[HookKitCore sharedInstance] defaultModule];
-[module executeHook:[HookKitFunctionHook hook:sym replacement:rep orig:&orig]];
-// or the HKSubstitutor spelling
-HKHookFunction(sym, rep, &orig);
+HKSubstitutor *hooks = [HKSubstitutor defaultSubstitutor];
+void *original = NULL;
+[hooks hookFunction:(void *)target withReplacement:(void *)replacement
+          outOldPtr:&original];
+HKHookMessage(cls, sel, (void *)imp, &original);
 ```
 
-Two things v1 had that 3.0 does not: **Modulous plugin bundles** (nothing is
-read from `/Library/Modulous/HookKit`; `getModuleInfo` returns one built-in
-row) and **per-library provider identity** (`activeType` is `HK_LIB_NONE`,
-`getAvailableCategories` is `HK_CAT_NONE`). Routing is the 3.0 runtime's.
 `docs/3.0/LEGACY_ABI.md` is the authoritative contract. Current compatibility
-is covered by the shipped facade and headers, linker compatibility, exact
-current export checks, public-header compile tests, and device compatibility
-smokes. Historical selector/type-encoding snapshots are not release-gated.
+is covered by the shipped facade and headers, exact current export checks,
+public-header compile tests, and device compatibility smokes. Historical
+selector/type-encoding snapshots are not release-gated.
 
 ## Building
 
@@ -152,11 +149,11 @@ make install-theos                    # installs framework + hookkit Logos gener
 ```
 
 * Pure Logos (`%hook`/`%orig`): add 2 lines to `Tweak.mk` — `Tweak_EXTRA_FRAMEWORKS += HookKit` + `Tweak_LOGOSFLAGS += -c generator=hookkit` — no source change.
-* Raw `MSHookFunction`/`LHHookFunctions`/`substitute_hook_functions`/`LBHookMessage`/`MSHookMemory`/`LHPatchMemory`: also `#import <HookKit/HookKitCompat.h>` before the provider header (`substrate.h` etc).
+* Raw `MSHookFunction`/`LHHookFunctions`/`substitute_hook_functions`/`LBHookMessage`/`MSHookMemory`/`LHPatchMemory`: port to the C 3.0 plan API (`<HookKit/HookKit.h>`); there is no compatibility shim.
 
-* HookKit v1 / 2.x consumer: nothing to do — see "HookKit v1 / 2.x compatibility" above.
+* Legacy `HKSubstitutor` consumer: use the retained surface above, or port to the C 3.0 API.
 
-See `docs/MIGRATION.md` (quick-start, shim gates, `migrate.py`, revert).
+See `docs/MIGRATION.md` (quick-start, C 3.0 port, `migrate.py`, revert).
 
 ## Verification
 

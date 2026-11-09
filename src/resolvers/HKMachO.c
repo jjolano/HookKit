@@ -3,33 +3,9 @@
 // reads) this implementation exists to guarantee.
 
 #include "HKMachO.h"
+#include "HKByteOrder.h"
 
 #include <string.h>
-
-// All multi-byte reads go through memcpy rather than a struct-pointer cast:
-// the caller's buffer may be at any alignment, and a misaligned load through
-// a `uint32_t *` is undefined behaviour (UBSan traps it). The compiler folds
-// these back into single loads where the alignment is known.
-static uint32_t read_u32(const uint8_t *p) {
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static uint64_t read_u64(const uint8_t *p) {
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static uint32_t read_be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-static uint64_t read_be64(const uint8_t *p) {
-    return ((uint64_t)read_be32(p) << 32) | read_be32(p + 4);
-}
 
 hk_macho_status_t hk_macho_peek_header(const void *image, size_t size,
                                        hk_macho_header_t *out_header) {
@@ -41,10 +17,10 @@ hk_macho_status_t hk_macho_peek_header(const void *image, size_t size,
     }
     const uint8_t *base = (const uint8_t *)image;
 
-    uint32_t magic = read_u32(base);
+    uint32_t magic = hk_read_u32(base);
     switch (magic) {
     case HK_MH_MAGIC_64:
-        break;  // the only supported form
+        break;
     case HK_MH_CIGAM_64:
         return HK_MACHO_BYTE_ORDER_UNSUPPORTED;
     case HK_MH_MAGIC:
@@ -62,12 +38,12 @@ hk_macho_status_t hk_macho_peek_header(const void *image, size_t size,
     }
 
     out_header->magic      = magic;
-    out_header->cputype    = read_u32(base + 4);
-    out_header->cpusubtype = read_u32(base + 8);
-    out_header->filetype   = read_u32(base + 12);
-    out_header->ncmds      = read_u32(base + 16);
-    out_header->sizeofcmds = read_u32(base + 20);
-    out_header->flags      = read_u32(base + 24);
+    out_header->cputype    = hk_read_u32(base + 4);
+    out_header->cpusubtype = hk_read_u32(base + 8);
+    out_header->filetype   = hk_read_u32(base + 12);
+    out_header->ncmds      = hk_read_u32(base + 16);
+    out_header->sizeofcmds = hk_read_u32(base + 20);
+    out_header->flags      = hk_read_u32(base + 24);
     // base + 28 is `reserved`, deliberately not surfaced.
     return HK_MACHO_OK;
 }
@@ -100,7 +76,8 @@ hk_macho_status_t hk_macho_select_slice(const void *file, size_t file_size,
     hk_macho_header_t thin;
     hk_macho_status_t thin_status = hk_macho_read_header(file, file_size, &thin);
     if (thin_status == HK_MACHO_OK) {
-        if (thin.cputype != cputype || thin.cpusubtype != cpusubtype) {
+        if (thin.cputype != cputype ||
+            !hk_macho_cpusubtype_matches(thin.cpusubtype, cpusubtype)) {
             return HK_MACHO_NOT_FOUND;
         }
         *out_slice = file;
@@ -108,7 +85,7 @@ hk_macho_status_t hk_macho_select_slice(const void *file, size_t file_size,
         return HK_MACHO_OK;
     }
 
-    uint32_t magic = read_be32(base);
+    uint32_t magic = hk_read_be32(base);
     bool fat64 = magic == HK_FAT_MAGIC_64;
     if (magic != HK_FAT_MAGIC && !fat64) {
         return thin_status;
@@ -116,25 +93,27 @@ hk_macho_status_t hk_macho_select_slice(const void *file, size_t file_size,
     if (file_size < 8) {
         return HK_MACHO_MALFORMED;
     }
-    uint32_t count = read_be32(base + 4);
+    uint32_t count = hk_read_be32(base + 4);
     size_t stride = fat64 ? 32u : 20u;
     if ((uint64_t)count * stride > file_size - 8u) {
         return HK_MACHO_MALFORMED;
     }
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *arch = base + 8u + (size_t)i * stride;
-        if (read_be32(arch) != cputype || read_be32(arch + 4) != cpusubtype) {
+        if (hk_read_be32(arch) != cputype ||
+            !hk_macho_cpusubtype_matches(hk_read_be32(arch + 4), cpusubtype)) {
             continue;
         }
-        uint64_t offset = fat64 ? read_be64(arch + 8) : read_be32(arch + 8);
-        uint64_t size = fat64 ? read_be64(arch + 16) : read_be32(arch + 12);
+        uint64_t offset = fat64 ? hk_read_be64(arch + 8) : hk_read_be32(arch + 8);
+        uint64_t size = fat64 ? hk_read_be64(arch + 16) : hk_read_be32(arch + 12);
         if (offset > file_size || size > file_size - offset || size > SIZE_MAX) {
             return HK_MACHO_MALFORMED;
         }
         hk_macho_header_t selected;
         if (hk_macho_read_header(base + (size_t)offset, (size_t)size,
                                  &selected) != HK_MACHO_OK ||
-            selected.cputype != cputype || selected.cpusubtype != cpusubtype) {
+            selected.cputype != cputype ||
+            !hk_macho_cpusubtype_matches(selected.cpusubtype, cpusubtype)) {
             return HK_MACHO_MALFORMED;
         }
         *out_slice = base + (size_t)offset;
@@ -182,10 +161,10 @@ hk_macho_status_t hk_macho_iterate_load_commands(const void *image, size_t size,
     for (uint32_t i = 0; i < header.ncmds; i++) {
         // Invariant: offset <= end, so `end - offset` never underflows.
         if (end - offset < HK_LOAD_COMMAND_SIZE) {
-            return HK_MACHO_MALFORMED;  // ncmds claims more than sizeofcmds holds
+            return HK_MACHO_MALFORMED;
         }
-        uint32_t cmd = read_u32(base + offset);
-        uint32_t cmdsize = read_u32(base + offset + 4);
+        uint32_t cmd = hk_read_u32(base + offset);
+        uint32_t cmdsize = hk_read_u32(base + offset + 4);
 
         // cmdsize < 8 would mean the cursor never advances -- reject before
         // any chance of an infinite loop. 64-bit Mach-O also requires
@@ -194,7 +173,7 @@ hk_macho_status_t hk_macho_iterate_load_commands(const void *image, size_t size,
             return HK_MACHO_MALFORMED;
         }
         if (cmdsize > end - offset) {
-            return HK_MACHO_MALFORMED;  // command overruns the region
+            return HK_MACHO_MALFORMED;
         }
 
         if (!visit(ctx, cmd, offset, cmdsize)) {
@@ -260,14 +239,14 @@ hk_macho_status_t hk_macho_find_symtab_view(const void *image, size_t size,
         return status;
     }
     if (cmdsize < HK_SYMTAB_COMMAND_SIZE) {
-        return HK_MACHO_MALFORMED;  // truncated LC_SYMTAB
+        return HK_MACHO_MALFORMED;
     }
 
     const uint8_t *base = (const uint8_t *)image;
-    uint32_t symoff  = read_u32(base + offset + 8);
-    uint32_t nsyms   = read_u32(base + offset + 12);
-    uint32_t stroff  = read_u32(base + offset + 16);
-    uint32_t strsize = read_u32(base + offset + 20);
+    uint32_t symoff  = hk_read_u32(base + offset + 8);
+    uint32_t nsyms   = hk_read_u32(base + offset + 12);
+    uint32_t stroff  = hk_read_u32(base + offset + 16);
+    uint32_t strsize = hk_read_u32(base + offset + 20);
 
     // Both referenced ranges must lie inside the image. The nlist span is
     // computed in 64 bits so a large nsyms cannot wrap.
@@ -311,14 +290,13 @@ static bool read_segment(const uint8_t *base, size_t offset, uint32_t cmdsize,
     memcpy(out->segname, base + offset + 8, 16);
     out->segname[16] = '\0';
 
-    out->vmaddr   = read_u64(base + offset + 24);
-    out->vmsize   = read_u64(base + offset + 32);
-    out->fileoff  = read_u64(base + offset + 40);
-    out->filesize = read_u64(base + offset + 48);
-    out->maxprot  = read_u32(base + offset + 56);
-    out->initprot = read_u32(base + offset + 60);
-    out->nsects   = read_u32(base + offset + 64);
-    out->flags    = read_u32(base + offset + 68);
+    out->vmaddr   = hk_read_u64(base + offset + 24);
+    out->vmsize   = hk_read_u64(base + offset + 32);
+    out->fileoff  = hk_read_u64(base + offset + 40);
+    out->filesize = hk_read_u64(base + offset + 48);
+    out->initprot = hk_read_u32(base + offset + 60);
+    out->nsects   = hk_read_u32(base + offset + 64);
+    out->flags    = hk_read_u32(base + offset + 68);
     out->command_offset = offset;
     out->cmdsize = cmdsize;
     return true;
@@ -433,12 +411,11 @@ static void read_section(const uint8_t *base, size_t offset, hk_macho_section_t 
     out->sectname[16] = '\0';
     memcpy(out->segname, base + offset + 16, 16);
     out->segname[16] = '\0';
-    out->addr      = read_u64(base + offset + 32);
-    out->size      = read_u64(base + offset + 40);
-    out->offset    = read_u32(base + offset + 48);
-    out->flags     = read_u32(base + offset + 64);
-    out->reserved1 = read_u32(base + offset + 68);
-    out->reserved2 = read_u32(base + offset + 72);
+    out->addr      = hk_read_u64(base + offset + 32);
+    out->size      = hk_read_u64(base + offset + 40);
+    out->offset    = hk_read_u32(base + offset + 48);
+    out->flags     = hk_read_u32(base + offset + 64);
+    out->reserved1 = hk_read_u32(base + offset + 68);
 }
 
 typedef struct {
@@ -447,7 +424,6 @@ typedef struct {
     void *ctx;
     uint32_t running;    // sections counted in preceding segments
     bool malformed;
-    bool stopped;
 } sections_ctx_t;
 
 static bool sections_visit(void *ctx, uint32_t cmd, size_t offset, uint32_t cmdsize) {
@@ -469,12 +445,12 @@ static bool sections_visit(void *ctx, uint32_t cmd, size_t offset, uint32_t cmds
         uint32_t n_sect = s->running + i + 1;  // 1-based, across all segments
         if (n_sect > 0xffu) {
             // n_sect is a uint8_t in an nlist, so sections past 255 cannot be
-            // named by one. Stop rather than report an index that would alias.
-            s->stopped = true;
+            // named by one. Report the image as malformed rather than silently
+            // returning a truncated scan.
+            s->malformed = true;
             return false;
         }
         if (!s->visit(s->ctx, (uint8_t)n_sect, &section)) {
-            s->stopped = true;
             return false;
         }
     }
@@ -493,7 +469,6 @@ hk_macho_status_t hk_macho_iterate_sections(const void *image, size_t size,
     s.ctx = ctx;
     s.running = 0;
     s.malformed = false;
-    s.stopped = false;
 
     hk_macho_status_t status =
         hk_macho_iterate_load_commands(image, size, sections_visit, &s);
@@ -519,7 +494,7 @@ static bool section_lookup_visit(void *ctx, uint8_t n_sect, const hk_macho_secti
     return true;
 }
 
-hk_macho_status_t hk_macho_section_info(const void *image, size_t size,
+static hk_macho_status_t hk_macho_section_info(const void *image, size_t size,
                                         uint8_t n_sect, hk_macho_section_t *out_section) {
     if (!image || !out_section) {
         return HK_MACHO_NOT_MACHO;
@@ -538,7 +513,7 @@ hk_macho_status_t hk_macho_section_info(const void *image, size_t size,
         return status;
     }
     if (!l.found) {
-        return HK_MACHO_NOT_FOUND;  // fewer sections than n_sect claims
+        return HK_MACHO_NOT_FOUND;
     }
     *out_section = l.section;
     return HK_MACHO_OK;
@@ -565,20 +540,42 @@ typedef struct {
     bool code;
 } address_section_ctx_t;
 
+// Applies a dyld slide, which is stored as a two's-complement uintptr_t and
+// may be negative. Returns false when the result would leave the address
+// space.
+static bool address_add_slide(uint64_t value, uintptr_t slide,
+                              uintptr_t *out) {
+    intptr_t delta = (intptr_t)slide;
+    if (delta >= 0) {
+        uint64_t magnitude = (uint64_t)delta;
+        if (value > (uint64_t)UINTPTR_MAX - magnitude) {
+            return false;
+        }
+        *out = (uintptr_t)(value + magnitude);
+        return true;
+    }
+    uint64_t magnitude = (uint64_t)(-(delta + 1)) + 1;
+    if (value < magnitude) {
+        return false;
+    }
+    *out = (uintptr_t)(value - magnitude);
+    return true;
+}
+
 static bool address_section_visit(void *opaque, uint8_t n_sect,
                                   const hk_macho_section_t *section) {
     (void)n_sect;
     address_section_ctx_t *ctx = opaque;
-    if (section->size > UINT64_MAX - section->addr ||
-        section->addr > UINTPTR_MAX - ctx->slide) {
+    if (section->size > UINT64_MAX - section->addr) {
         return true;
     }
-    uintptr_t start = (uintptr_t)section->addr + ctx->slide;
-    uint64_t end64 = section->addr + section->size;
-    if (end64 > UINTPTR_MAX - ctx->slide) {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    if (!address_add_slide(section->addr, ctx->slide, &start) ||
+        !address_add_slide(section->addr + section->size, ctx->slide, &end) ||
+        end <= start) {
         return true;
     }
-    uintptr_t end = (uintptr_t)end64 + ctx->slide;
     if (ctx->address >= start && ctx->address < end) {
         ctx->found = true;
         ctx->code = hk_macho_section_is_code(section->flags);
@@ -631,8 +628,8 @@ static bool dysymtab_visit(void *ctx, uint32_t cmd, size_t offset, uint32_t cmds
         return false;
     }
     // dysymtab_command: indirectsymoff at 56, nindirectsyms at 60.
-    d->offset = read_u32(d->base + offset + 56);
-    d->count = read_u32(d->base + offset + 60);
+    d->offset = hk_read_u32(d->base + offset + 56);
+    d->count = hk_read_u32(d->base + offset + 60);
     d->found = true;
     return false;
 }
@@ -668,17 +665,6 @@ hk_macho_status_t hk_macho_find_indirect_symbols(const void *image, size_t size,
 
 // ---- loaded-image symbol table -----------------------------------------
 
-// Defined with the other loaded-image helpers below; declared here because
-// the symbol table path is the first user.
-static hk_macho_status_t linkedit_mapping(const void *header, size_t region_size,
-                                          uintptr_t slide,
-                                          hk_macho_segment_t *out_segment,
-                                          uintptr_t *out_base,
-                                          uint64_t *out_file_start,
-                                          uint64_t *out_file_end);
-static bool within_linkedit(uint64_t offset, uint64_t length,
-                            uint64_t file_start, uint64_t file_end);
-
 // Accumulates the widest [min vmaddr, max vmaddr+vmsize) across mappable
 // segments. See the header for why __PAGEZERO and empty segments are skipped.
 typedef struct {
@@ -691,7 +677,7 @@ static bool span_visit(void *ctx, uint32_t index, const hk_macho_segment_t *seg)
     (void)index;
     span_acc_t *acc = ctx;
     if (seg->vmsize == 0) {
-        return true;  // contributes no mapped bytes
+        return true;
     }
     // segname is the parser's own NUL-terminated copy (the on-disk field is
     // fixed-width and need not be terminated), so this is a safe C compare.
@@ -731,7 +717,7 @@ hk_macho_status_t hk_macho_image_span_for_loaded_image(const void *header,
         return status;
     }
     if (!acc.any) {
-        return HK_MACHO_NOT_FOUND;  // nothing mappable to bound
+        return HK_MACHO_NOT_FOUND;
     }
     *out_start = (uintptr_t)(acc.min_vmaddr + slide);
     *out_end = (uintptr_t)(acc.max_end + slide);
@@ -749,9 +735,9 @@ hk_macho_status_t hk_macho_symtab_view_for_loaded_image(const void *header,
     hk_macho_segment_t linkedit;
     uintptr_t linkedit_base = 0;
     uint64_t le_start = 0, le_end = 0;
-    hk_macho_status_t status = linkedit_mapping(header, header_region_size, slide,
-                                                &linkedit, &linkedit_base,
-                                                &le_start, &le_end);
+    hk_macho_status_t status = hk_macho_linkedit_mapping(
+        header, header_region_size, slide, &linkedit, &linkedit_base,
+        &le_start, &le_end);
     if (status != HK_MACHO_OK) {
         return status;
     }
@@ -768,18 +754,18 @@ hk_macho_status_t hk_macho_symtab_view_for_loaded_image(const void *header,
     }
 
     const uint8_t *base = (const uint8_t *)header;
-    uint64_t symoff  = read_u32(base + cmd_offset + 8);
-    uint64_t nsyms   = read_u32(base + cmd_offset + 12);
-    uint64_t stroff  = read_u32(base + cmd_offset + 16);
-    uint64_t strsize = read_u32(base + cmd_offset + 20);
+    uint64_t symoff  = hk_read_u32(base + cmd_offset + 8);
+    uint64_t nsyms   = hk_read_u32(base + cmd_offset + 12);
+    uint64_t stroff  = hk_read_u32(base + cmd_offset + 16);
+    uint64_t strsize = hk_read_u32(base + cmd_offset + 20);
 
     // Both tables must lie inside __LINKEDIT's declared file range, so a
     // corrupt LC_SYMTAB cannot point at unrelated memory.
     uint64_t nlist_bytes = nsyms * (uint64_t)sizeof(hk_macho_nlist64_t);  // nsyms is 32-bit; no overflow in 64
-    if (!within_linkedit(symoff, nlist_bytes, le_start, le_end)) {
+    if (!hk_macho_within_linkedit(symoff, nlist_bytes, le_start, le_end)) {
         return HK_MACHO_MALFORMED;
     }
-    if (!within_linkedit(stroff, strsize, le_start, le_end)) {
+    if (!hk_macho_within_linkedit(stroff, strsize, le_start, le_end)) {
         return HK_MACHO_MALFORMED;
     }
 
@@ -816,8 +802,8 @@ static bool export_trie_visit(void *ctx, uint32_t cmd, size_t offset, uint32_t c
             e->malformed = true;
             return false;
         }
-        e->data_off = read_u32(e->base + offset + 8);
-        e->data_size = read_u32(e->base + offset + 12);
+        e->data_off = hk_read_u32(e->base + offset + 8);
+        e->data_size = hk_read_u32(e->base + offset + 12);
         e->found = true;
         return false;  // the modern form wins outright
     }
@@ -828,8 +814,8 @@ static bool export_trie_visit(void *ctx, uint32_t cmd, size_t offset, uint32_t c
             e->malformed = true;
             return false;
         }
-        e->data_off = read_u32(e->base + offset + 40);
-        e->data_size = read_u32(e->base + offset + 44);
+        e->data_off = hk_read_u32(e->base + offset + 40);
+        e->data_size = hk_read_u32(e->base + offset + 44);
         e->found = true;
         // Keep scanning: a later LC_DYLD_EXPORTS_TRIE takes precedence.
     }
@@ -886,14 +872,14 @@ hk_macho_status_t hk_macho_find_export_trie(const void *image, size_t size,
 
 // Locates __LINKEDIT and computes its mapped base:
 //     linkedit_base = slide + vmaddr - fileoff
-// Used by both loaded-image lookups so the arithmetic and its guards live in
-// one place rather than being repeated per table.
-static hk_macho_status_t linkedit_mapping(const void *header, size_t region_size,
-                                          uintptr_t slide,
-                                          hk_macho_segment_t *out_segment,
-                                          uintptr_t *out_base,
-                                          uint64_t *out_file_start,
-                                          uint64_t *out_file_end) {
+// Shared by every loaded-image table lookup so the arithmetic and its guards
+// live in one place rather than being repeated per table.
+hk_macho_status_t hk_macho_linkedit_mapping(const void *header, size_t region_size,
+                                            uintptr_t slide,
+                                            hk_macho_segment_t *out_segment,
+                                            uintptr_t *out_base,
+                                            uint64_t *out_file_start,
+                                            uint64_t *out_file_end) {
     hk_macho_status_t status =
         hk_macho_find_segment(header, region_size, "__LINKEDIT", out_segment);
     if (status != HK_MACHO_OK) {
@@ -913,8 +899,8 @@ static hk_macho_status_t linkedit_mapping(const void *header, size_t region_size
 }
 
 // True if [offset, offset+length) lies within __LINKEDIT's declared file range.
-static bool within_linkedit(uint64_t offset, uint64_t length,
-                            uint64_t file_start, uint64_t file_end) {
+bool hk_macho_within_linkedit(uint64_t offset, uint64_t length,
+                              uint64_t file_start, uint64_t file_end) {
     if (offset < file_start || offset > file_end) {
         return false;
     }
@@ -939,12 +925,12 @@ hk_macho_status_t hk_macho_export_trie_for_loaded_image(const void *header,
     hk_macho_segment_t linkedit;
     uintptr_t linkedit_base = 0;
     uint64_t file_start = 0, file_end = 0;
-    status = linkedit_mapping(header, header_region_size, slide, &linkedit,
+    status = hk_macho_linkedit_mapping(header, header_region_size, slide, &linkedit,
                               &linkedit_base, &file_start, &file_end);
     if (status != HK_MACHO_OK) {
         return status;
     }
-    if (!within_linkedit(off, len, file_start, file_end)) {
+    if (!hk_macho_within_linkedit(off, len, file_start, file_end)) {
         return HK_MACHO_MALFORMED;
     }
 
@@ -972,8 +958,8 @@ static bool linkedit_data_visit(void *ctx, uint32_t cmd, size_t offset, uint32_t
         d->malformed = true;
         return false;
     }
-    d->data_off = read_u32(d->base + offset + 8);   // dataoff
-    d->data_size = read_u32(d->base + offset + 12); // datasize
+    d->data_off = hk_read_u32(d->base + offset + 8);
+    d->data_size = hk_read_u32(d->base + offset + 12);
     d->found = true;
     return false;
 }
@@ -1041,12 +1027,12 @@ hk_macho_status_t hk_macho_chained_fixups_for_loaded_image(const void *header,
     hk_macho_segment_t linkedit;
     uintptr_t linkedit_base = 0;
     uint64_t file_start = 0, file_end = 0;
-    status = linkedit_mapping(header, header_region_size, slide, &linkedit,
+    status = hk_macho_linkedit_mapping(header, header_region_size, slide, &linkedit,
                               &linkedit_base, &file_start, &file_end);
     if (status != HK_MACHO_OK) {
         return status;
     }
-    if (!within_linkedit(off, len, file_start, file_end)) {
+    if (!hk_macho_within_linkedit(off, len, file_start, file_end)) {
         return HK_MACHO_MALFORMED;
     }
     *out_blob = (const void *)(linkedit_base + (uintptr_t)off);

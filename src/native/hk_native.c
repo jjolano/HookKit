@@ -1,4 +1,5 @@
 #include "hk_native.h"
+#include "hk_arm64.h"
 #include "../internal/HKPointerAuth.h"
 
 #if defined(__arm64__) || defined(__aarch64__)
@@ -67,7 +68,7 @@ static bool hk_range_bounds(const void *addr, size_t len, vm_address_t *start, v
 // paths. A probe fully inside the memoized region with the needed bits
 // granted skips the trap entirely; a walk refreshes the memo.
 //
-// Thread-local, and load-bearing that it is: the five fields are written
+// Thread-local, and load-bearing that it is: the fields are written
 // without barriers, and the fast path reads `valid` FIRST, so a shared memo
 // lets a reader pair one region's base/end with another's protection. That
 // torn read would report an unmapped range as protected — inside the very
@@ -79,12 +80,101 @@ static bool hk_range_bounds(const void *addr, size_t len, vm_address_t *start, v
 // happens microseconds later on live code; a concurrent unmap of the target
 // in that window is already a race the walk itself does not close. An
 // address→region map is the upgrade if probe traffic ever outgrows one entry.
+static _Atomic uint64_t g_protection_generation = 1;
+
+static void hk_memo_invalidate(void) {
+    atomic_fetch_add_explicit(&g_protection_generation, 1,
+                              memory_order_relaxed);
+}
+
 static _Thread_local struct {
     vm_address_t base;
     vm_address_t end;        // base + size
     vm_prot_t protection;
+    uint64_t generation;
     bool valid;
 } hk_memo_region;
+
+typedef struct {
+    vm_address_t start;
+    vm_size_t size;
+    vm_prot_t protection;
+} hk_vm_region_t;
+
+// Queries the one VM region containing `address`. False when the address is
+// unmapped or the query fails.
+static bool hk_vm_region_query(vm_address_t address, hk_vm_region_t *out) {
+    vm_address_t region = address;
+    vm_size_t region_size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+
+    kern_return_t kr = vm_region_64(mach_task_self(), &region, &region_size,
+                                    VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                                    &count, &object);
+
+    if(object != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), object);
+    }
+
+    if(kr != KERN_SUCCESS || region_size == 0) {
+        return false;
+    }
+
+    out->start = region;
+    out->size = region_size;
+    out->protection = info.protection;
+    return true;
+}
+
+typedef bool (*hk_vm_region_visit_fn)(void *ctx, const hk_vm_region_t *region);
+
+// Walks every VM region covering [start, end), handing each to `visit`.
+// Returns false when the range is unmapped, a query fails, or `visit` stops.
+static bool hk_walk_regions(vm_address_t start, vm_address_t end,
+                            hk_vm_region_visit_fn visit, void *ctx) {
+    while(start < end) {
+        hk_vm_region_t region;
+
+        if(!hk_vm_region_query(start, &region) || region.start > start) {
+            return false;   // unmapped: a region starting past `start`
+        }
+
+        if(!visit(ctx, &region)) {
+            return false;
+        }
+
+        start = region.start + region.size;
+    }
+
+    return true;
+}
+
+typedef struct {
+    vm_address_t end;
+    vm_prot_t required;
+} protected_walk_t;
+
+static bool protected_walk_visit(void *opaque, const hk_vm_region_t *region) {
+    protected_walk_t *ctx = opaque;
+
+    if((region->protection & ctx->required) != ctx->required) {
+        return false;
+    }
+
+
+    if(region->start + region->size >= ctx->end) {
+        hk_memo_region.base = region->start;
+        hk_memo_region.end = region->start + region->size;
+        hk_memo_region.protection = region->protection;
+        hk_memo_region.generation = atomic_load_explicit(
+            &g_protection_generation, memory_order_relaxed);
+        hk_memo_region.valid = true;
+    }
+
+    return true;
+}
 
 // True when every VM region covering [start, end) grants ALL of `required`
 // protections. Per-region, not uniform: mixed regions pass as long as each
@@ -92,46 +182,40 @@ static _Thread_local struct {
 // page-aligned, caller-validated bounds.
 static bool hk_range_all_protected(vm_address_t start, vm_address_t end, vm_prot_t required) {
     if(hk_memo_region.valid
+       && hk_memo_region.generation == atomic_load_explicit(
+              &g_protection_generation, memory_order_relaxed)
        && start >= hk_memo_region.base && end <= hk_memo_region.end
        && (hk_memo_region.protection & required) == required) {
         return true;
     }
 
-    while(start < end) {
-        vm_address_t region = start;
-        vm_size_t region_size = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t object = MACH_PORT_NULL;
+    protected_walk_t ctx = { .end = end, .required = required };
 
-        kern_return_t kr = vm_region_64(mach_task_self(), &region, &region_size,
-                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
-                                        &count, &object);
-
-        if(object != MACH_PORT_NULL) {
-            mach_port_deallocate(mach_task_self(), object);
-        }
-
-        if(kr != KERN_SUCCESS || region > start || region_size == 0
-           || (info.protection & required) != required) {
-            // Observed a mapping change (unmapped region, or a region that
-            // lacks the bits): drop any memoized region so it is never served.
-            hk_memo_region.valid = false;
-            return false;
-        }
-
-        // Single region covers the whole range: memoize it for the next probe.
-        if(region + region_size >= end) {
-            hk_memo_region.base = region;
-            hk_memo_region.end = region + region_size;
-            hk_memo_region.protection = info.protection;
-            hk_memo_region.valid = true;
-        }
-
-        start = region + region_size;
+    if(!hk_walk_regions(start, end, protected_walk_visit, &ctx)) {
+        // Observed a mapping change (unmapped region, or a region that lacks
+        // the bits): drop any memoized region so it is never served.
+        hk_memo_region.valid = false;
+        return false;
     }
 
     return true;
+}
+
+typedef struct {
+    vm_prot_t first;
+    bool have;
+} protection_walk_t;
+
+static bool protection_walk_visit(void *opaque, const hk_vm_region_t *region) {
+    protection_walk_t *ctx = opaque;
+
+    if(!ctx->have) {
+        ctx->first = region->protection;
+        ctx->have = true;
+        return true;
+    }
+
+    return region->protection == ctx->first;   // mixed protections: fail closed
 }
 
 // Current protection of the [start, end) byte range, provided it is uniform
@@ -139,41 +223,14 @@ static bool hk_range_all_protected(vm_address_t start, vm_address_t end, vm_prot
 // protections cannot restore them all to one value, so a mixed range fails
 // closed before anything is written.
 static bool hk_range_protection(vm_address_t start, vm_address_t end, vm_prot_t *out) {
-    vm_prot_t first = VM_PROT_NONE;
-    bool have = false;
+    protection_walk_t ctx = { .first = VM_PROT_NONE, .have = false };
 
-    while(start < end) {
-        vm_address_t region = start;
-        vm_size_t region_size = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t object = MACH_PORT_NULL;
-
-        kern_return_t kr = vm_region_64(mach_task_self(), &region, &region_size,
-                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
-                                        &count, &object);
-
-        if(object != MACH_PORT_NULL) {
-            mach_port_deallocate(mach_task_self(), object);
-        }
-
-        // A region starting past `start` means the range is unmapped there.
-        if(kr != KERN_SUCCESS || region > start || region_size == 0) {
-            return false;
-        }
-
-        if(!have) {
-            first = info.protection;
-            have = true;
-        } else if(info.protection != first) {
-            return false;   // mixed protections: fail closed
-        }
-
-        start = region + region_size;
+    if(!hk_walk_regions(start, end, protection_walk_visit, &ctx)) {
+        return false;
     }
 
-    *out = first;
-    return have;
+    *out = ctx.first;
+    return ctx.have;
 }
 
 // Byte and pointer writers share this lock across protection queries, writes
@@ -298,7 +355,7 @@ static hk_mutation_state_t hk_write_locked(void *dst, const void *src, size_t si
 static hk_mutation_state_t hk_write(void *dst, const void *src, size_t size) {
     hk_write_lock();
     hk_mutation_state_t mutation = hk_write_locked(dst, src, size);
-    hk_memo_region.valid = false;
+    hk_memo_invalidate();
     hk_write_unlock();
     return mutation;
 }
@@ -321,9 +378,7 @@ bool hk_native_range_readable(const void *addr, size_t len) {
 
 // Executable variant, for the code-patching paths: a function hook overwrites
 // CODE, so a readable-only mapping (a data blob) is not a patchable prologue
-// and must be refused instead of silently patched. Undeclared in hk_native.h
-// (whose public probe is deliberately readable-only — the Swift metadata
-// reader depends on that); the inline preflight declares it locally.
+// and must be refused instead of silently patched.
 HK_INTERNAL bool hk_native_range_executable(const void *addr, size_t len) {
     vm_address_t start = 0;
     vm_address_t end = 0;
@@ -371,39 +426,27 @@ static vm_address_t tramp_map_near(uint64_t anchor, size_t size) {
     mach_port_t task = mach_task_self();
     vm_address_t addr = 0;
     vm_address_t probe = (vm_address_t)((anchor + size - 1) & ~((uint64_t)size - 1));
-    vm_address_t limit = (vm_address_t)(anchor + (1ULL << 27));   // B reaches +/-128MB
+    vm_address_t limit = (vm_address_t)(anchor + HK_A64_BRANCH_REACH_BYTES);
 
     while(probe && probe + size > probe && probe + size <= limit) {
-        vm_address_t region = probe;
-        vm_size_t region_size = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t object = MACH_PORT_NULL;
+        hk_vm_region_t region;
 
-        kern_return_t kr = vm_region_64(task, &region, &region_size,
-                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
-                                        &count, &object);
-
-        if(object != MACH_PORT_NULL) {
-            mach_port_deallocate(task, object);
-        }
-
-        // Nothing mapped from here on, or the next mapping starts far enough
-        // past `probe` to leave the hole we need: claim it.
-        if(kr != KERN_SUCCESS || region >= probe + size) {
-            addr = probe;
-
-            if(vm_allocate(task, &addr, size,
-                           VM_FLAGS_FIXED | VM_MAKE_TAG(HK_TRAMP_VM_TAG)) == KERN_SUCCESS) {
-                return addr;
-            }
-
-            // Lost the hole to another mapper; step over it and keep looking.
-            probe += size;
+        // A mapping at `probe` that reaches past it leaves no hole here: step
+        // to its end. A failed query means nothing is mapped from here on.
+        if(hk_vm_region_query(probe, &region) && region.start < probe + size) {
+            probe = region.start + region.size;
             continue;
         }
 
-        probe = region + region_size;
+        addr = probe;
+
+        if(vm_allocate(task, &addr, size,
+                       VM_FLAGS_FIXED | VM_MAKE_TAG(HK_TRAMP_VM_TAG)) == KERN_SUCCESS) {
+            return addr;
+        }
+
+
+        probe += size;
     }
 
     addr = 0;
@@ -433,6 +476,7 @@ bool hk_native_reloc_seal(uintptr_t page, size_t size) {
                                   (vm_size_t)getpagesize(), FALSE,
                                   VM_PROT_READ | VM_PROT_EXECUTE);
     if (kr == KERN_SUCCESS) {
+        hk_memo_invalidate();
         sys_icache_invalidate((void *)page, (size_t)getpagesize());
     }
     return kr == KERN_SUCCESS;
@@ -443,6 +487,7 @@ void hk_native_reloc_free(uintptr_t page, size_t size) {
     if (page) {
         (void)vm_deallocate(mach_task_self(), (vm_address_t)page,
                             (vm_size_t)getpagesize());
+        hk_memo_invalidate();
     }
 }
 
@@ -458,6 +503,9 @@ bool hk_native_reloc_unprotect(uintptr_t page, size_t size) {
     kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page,
                                   (vm_size_t)getpagesize(), FALSE,
                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr == KERN_SUCCESS) {
+        hk_memo_invalidate();
+    }
     return kr == KERN_SUCCESS;
 }
 
@@ -510,7 +558,7 @@ hk_mutation_state_t hk_native_patch_pointer(void *slot, void *value) {
         mutation = kr == KERN_SUCCESS ? HK_MUTATION_COMPLETE : HK_MUTATION_UNKNOWN;
     }
 
-    hk_memo_region.valid = false;
+    hk_memo_invalidate();
     hk_write_unlock();
 
     return mutation;
@@ -533,6 +581,11 @@ hk_mutation_state_t hk_native_patch_pointer(void *slot, void *value) {
 }
 
 bool hk_native_range_readable(const void *addr, size_t len) {
+    (void)addr; (void)len;
+    return false;
+}
+
+bool hk_native_range_executable(const void *addr, size_t len) {
     (void)addr; (void)len;
     return false;
 }

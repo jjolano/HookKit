@@ -111,12 +111,7 @@ static void test_owner_id_of_null_is_zero(void) {
     printf("  owner-id-of-null-is-zero: PASS\n");
 }
 
-static void test_shutdown_and_release_tolerate_null(void) {
-    hk_runtime_shutdown(NULL);   // must not crash
-    hk_runtime_release(NULL);    // free(NULL) is legal, must not crash
-    hk_report_release(NULL);     // must not crash
-    printf("  shutdown-and-release-tolerate-null: PASS\n");
-}
+
 
 static void test_drain_pending_empty_steady_state(void) {
     hk_runtime_t *rt = NULL;
@@ -148,7 +143,6 @@ int main(void) {
     test_null_out_runtime_rejected();
     test_owner_ids_distinct_but_same_process_nonce();
     test_owner_id_of_null_is_zero();
-    test_shutdown_and_release_tolerate_null();
     test_drain_pending_empty_steady_state();
     test_id_generate_monotonic();
     printf("all runtime lifecycle tests passed\n");

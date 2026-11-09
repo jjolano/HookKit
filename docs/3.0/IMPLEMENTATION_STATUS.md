@@ -1,10 +1,13 @@
 # HookKit 3.0 — Implementation Status
 
-HookKit 3 ships the native `hk_*` runtime API and the v1/2 compatibility
-facade. `HKSubstitutor` and all six v1 module classes remain exported as
-translators over the 3.0 plan lifecycle, and the compatibility headers remain
-part of the framework. Historical ABI snapshot fixtures and comparison tooling
-are intentionally absent.
+HookKit 3 ships the native `hk_*` runtime API and a reduced Objective-C
+compatibility facade. `HKSubstitutor` remains exported with exactly the
+surface Shadow 3.7.6 uses: type discovery/selection, `initLibraries`,
+batching, message/function hooks, and image/symbol lookup. Current Shadow
+uses the C 3.0 API directly. The v1 module classes, Modulous loading,
+category/strategy routing, memory and Swift facade selectors, and the old
+provider-call compatibility shim are removed. Historical ABI snapshot
+fixtures and comparison tooling are intentionally absent.
 
 Supported release lanes remain independent of that API cleanup:
 

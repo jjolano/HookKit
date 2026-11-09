@@ -10,11 +10,6 @@
 // caller-owned struct registered alongside the engine, and prepared state is
 // handed back by the core.
 //
-// This adapter originally used a file-scoped environment and a side stash
-// keyed by stable_hook_id, because the vtable was context-free. That ceiling
-// is gone: several runtimes can now drive this engine against different
-// images concurrently, and there is no fixed stash to overflow.
-//
 // On device the context is not a test fixture: image metadata comes from the
 // live catalog, and the writer stores the engine's already per-site-signed
 // value while preserving the slot page's protection.
@@ -32,7 +27,6 @@ extern "C" {
 
 // Image-scope refusals are reported with codes offset past hk_rebind_status_t
 // so a caller reading error_code can tell them apart without a second field.
-#define HK_REBIND_DIAG_IMAGE_SCOPE_BASE 100
 
 // What the adapter needs to act: which image (or a catalog of images), and
 // how to write a slot. Registered as the engine context; caller-owned and not

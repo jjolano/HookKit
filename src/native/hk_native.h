@@ -53,6 +53,11 @@ HK_INTERNAL bool hk_native_supported(void);
 // (class pointers, prologue windows).
 HK_INTERNAL bool hk_native_range_readable(const void *addr, size_t len);
 
+// True when every page of [addr, addr+len) lies inside a VM region with
+// execute permission. The code-patching paths use this to refuse a readable
+// data blob before overwriting it as a prologue.
+HK_INTERNAL bool hk_native_range_executable(const void *addr, size_t len);
+
 // Raw memory patch, no relocation. Attempts to restore the original protection
 // afterward; restoration failure is UNKNOWN even though the bytes were stored.
 //
@@ -84,14 +89,6 @@ HK_INTERNAL void hk_native_reloc_free(uintptr_t page, size_t size);
 // whose slots arrive executable (mapped at load) rather than R-W like a fresh
 // vm_allocate page. Pairs with hk_native_reloc_seal to restore R-X.
 HK_INTERNAL bool hk_native_reloc_unprotect(uintptr_t page, size_t size);
-
-// Symbol lookup. Images must already be loaded -- an unloaded image has no
-// runtime addresses to report.
-typedef struct hk_image hk_image;
-
-HK_INTERNAL hk_image *hk_native_open_image(const char *path);
-HK_INTERNAL void hk_native_close_image(hk_image *image);
-HK_INTERNAL void *hk_native_find_symbol(hk_image *image, const char *name);
 
 // Exact-image private lookup for a loaded dyld shared-cache image. Returns
 // the signed runtime address and, when requested, the unslid n_value from the

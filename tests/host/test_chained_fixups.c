@@ -9,6 +9,7 @@
 // decoded with the parser's shifts and masks, which must agree.
 
 #include <assert.h>
+#include "test_fixtures.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,8 +56,6 @@ _Static_assert(sizeof(struct dyld_chained_import_addend) == HK_CHAINED_IMPORT_AD
 _Static_assert(sizeof(struct dyld_chained_import_addend64) == HK_CHAINED_IMPORT_ADDEND64_SIZE, "");
 
 // ---- payload building ---------------------------------------------------
-
-static void put_u32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, sizeof(v)); }
 
 // Encodes a DYLD_CHAINED_IMPORT word the way the linker does, via Apple's own
 // bitfield struct -- so the parser is decoding a value it did not itself lay
@@ -371,8 +370,6 @@ static void test_locates_payload_in_an_image(void) {
 
 // ---- traversal fixtures -------------------------------------------------
 
-static void put_u16(uint8_t *b, size_t off, uint16_t v) { memcpy(b + off, &v, sizeof(v)); }
-static void put_u64f(uint8_t *b, size_t off, uint64_t v) { memcpy(b + off, &v, sizeof(v)); }
 
 // Encoded through Apple's own bitfield struct, so the parser decodes bits it
 // did not lay out -- the same cross-check the imports table gets.
@@ -441,7 +438,7 @@ static void build_traversal_blob(uint8_t *b, uint16_t pointer_format,
     put_u32(b, T_SEG_OFF + 0, HK_CHAINED_STARTS_IN_SEGMENT_HEADER + 2u * page_count);
     put_u16(b, T_SEG_OFF + 4, T_PAGE_SIZE);
     put_u16(b, T_SEG_OFF + 6, pointer_format);
-    put_u64f(b, T_SEG_OFF + 8, T_SEGMENT);
+    put_u64(b, T_SEG_OFF + 8, T_SEGMENT);
     put_u16(b, T_SEG_OFF + 20, page_count);
     put_u16(b, T_PAGESTART_OFF, page_start_value);
 
@@ -454,9 +451,9 @@ static void build_traversal_blob(uint8_t *b, uint16_t pointer_format,
 // 0x118, 0x120 with stride 8, so `next` is 1 between each.
 static void build_traversal_image(uint8_t *img) {
     memset(img, 0, T_IMG_SIZE);
-    put_u64f(img, 0x110, arm64e_bind24(0, 1, false));
-    put_u64f(img, 0x118, arm64e_rebase24(1));
-    put_u64f(img, 0x120, arm64e_bind24(1, 0, true));
+    put_u64(img, 0x110, arm64e_bind24(0, 1, false));
+    put_u64(img, 0x118, arm64e_rebase24(1));
+    put_u64(img, 0x120, arm64e_bind24(1, 0, true));
 }
 
 typedef struct {
@@ -530,8 +527,8 @@ static void test_ptr64_format_has_its_own_bit_layout(void) {
     _Alignas(8) uint8_t img[T_IMG_SIZE];
     build_traversal_blob(blob, HK_CHAINED_PTR_64, 0x10, 1);
     memset(img, 0, sizeof(img));
-    put_u64f(img, 0x110, ptr64_bind(1, 4, 255)); // stride 4 -> next 4 == +16 bytes
-    put_u64f(img, 0x120, ptr64_bind(0, 0, 0));
+    put_u64(img, 0x110, ptr64_bind(1, 4, 255)); // stride 4 -> next 4 == +16 bytes
+    put_u64(img, 0x120, ptr64_bind(0, 0, 0));
 
     hk_chained_fixups_t fixups;
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
@@ -588,8 +585,8 @@ static void test_start_multi_overflow_list(void) {
     put_u16(blob, T_PAGESTART_OFF + 2, 0x10);                                 // chain at 0x110
     put_u16(blob, T_PAGESTART_OFF + 4, (uint16_t)(0x20 | HK_CHAINED_PTR_START_LAST));
     memset(img, 0, sizeof(img));
-    put_u64f(img, 0x110, arm64e_bind24(0, 0, false));  // first start
-    put_u64f(img, 0x120, arm64e_bind24(1, 0, false));  // second start
+    put_u64(img, 0x110, arm64e_bind24(0, 0, false));  // first start
+    put_u64(img, 0x120, arm64e_bind24(1, 0, false));  // second start
 
     hk_chained_fixups_t fixups;
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
@@ -633,7 +630,7 @@ static void test_chain_bounds_are_enforced(void) {
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
     memset(img, 0, sizeof(img));
     // Segment is [0x100,0x200); next=0x7FF*8 lands far beyond it.
-    put_u64f(img, 0x110, arm64e_bind24(0, 0x7FF, false));
+    put_u64(img, 0x110, arm64e_bind24(0, 0x7FF, false));
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     c = (bind_collect_t){{{0}}, 0, 0};
     assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
@@ -643,7 +640,7 @@ static void test_chain_bounds_are_enforced(void) {
     // A start offset already outside the segment.
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0xF0, 1);
     put_u16(blob, T_SEG_OFF + 4, 0x40);  // page_size 0x40 -> segment [0x100,0x140)
-    put_u64f(img, 0x1F0, arm64e_bind24(0, 0, false));
+    put_u64(img, 0x1F0, arm64e_bind24(0, 0, false));
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     c = (bind_collect_t){{{0}}, 0, 0};
     assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)

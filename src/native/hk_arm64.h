@@ -27,6 +27,10 @@
 // Longest branch sequence hk_arm64_emit_branch can produce.
 #define HK_A64_MAX_BRANCH_BYTES 16
 
+// Reach of a plain B instruction's signed imm26, in bytes (both directions).
+// One definition for the encoder and the trampoline allocator.
+#define HK_A64_BRANCH_REACH_BYTES (1ULL << 27)
+
 // True if `insn` ends the instruction stream (RET, unconditional B, BR).
 // Used to detect a target function too short to patch safely.
 HK_INTERNAL bool hk_arm64_is_terminator(uint32_t insn);

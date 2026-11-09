@@ -1,8 +1,7 @@
 // Mach-O symbol table (LC_SYMTAB / nlist) search -- Milestone 5's resolver
 // work. Underpins the private-symbol resolver: the symbol table is how
-// non-exported symbols are found. (Exported symbols also appear here, but
-// the export trie is the proper path for those -- a separate resolver, not
-// yet built.)
+// non-exported symbols are found. (Exported symbols also appear here; the
+// export trie is the proper path for those -- see HKExportTrie.h.)
 //
 // This is a PURE function over a caller-supplied table view. It deliberately
 // knows nothing about dyld, mmap, files, the shared cache, PAC, or the slide:
@@ -108,11 +107,9 @@ typedef struct {
 //   - "First in table order" is the rule when several entries match; it is
 //     deterministic and tested, not incidental.
 //
-// NOT implemented, and deliberately not guessed at: hk_symbol_alias_policy_t
-// (HK_SYMBOL_ALIAS_FOLLOW would mean resolving through to other names at the
-// same address, which needs a second pass and a defined preference order) and
-// hk_symbol_target_t.interior_address_permitted. Both are absent rather than
-// approximated; a caller's alias policy is simply not consulted yet.
+// This resolver does not consult hk_symbol_alias_policy_t or
+// hk_symbol_target_t.interior_address_permitted; those are enforced by the
+// layer above it.
 bool hk_symbol_table_find(const hk_symbol_table_view_t *view,
                           const hk_symbol_query_t *query,
                           hk_symbol_match_t *out_match);

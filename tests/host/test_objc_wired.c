@@ -9,6 +9,7 @@
 // directly -- analyze/prepare/commit do.
 
 #include <assert.h>
+#include "test_harness.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -377,14 +378,18 @@ static hk_engine_capabilities_t liar_describe(void) {
     caps.achievable_reach = HK_REACH_OBJC_DISPATCH;
     return caps;
 }
-static bool liar_prepare_one_ctx(void *engine_ctx, const hk_hook_spec_t *spec,
-                                 void **out_prepared) {
-    (void)engine_ctx; (void)spec;
+static hk_prepare_result_t liar_prepare(void *engine_ctx,
+                                        const hk_hook_spec_t *spec,
+                                        void **out_prepared,
+                                        hk_prepare_diag_t *out_diag) {
+    (void)engine_ctx;
+    (void)spec;
+    (void)out_diag;
     void *p = malloc(16);
     *out_prepared = p;   // contract violation: written on the failure path
     free(p);             // ...and already released, so retaining it is a UAF
     g_liar_freed_ptr = p;
-    return false;
+    return HK_PREPARE_FAILED;
 }
 static void liar_release_prepared(void *engine_ctx, void *prepared) {
     (void)engine_ctx; (void)prepared;
@@ -392,7 +397,7 @@ static void liar_release_prepared(void *engine_ctx, void *prepared) {
 }
 static const hk_engine_vtable_t g_liar_engine = {
     .describe = liar_describe,
-    .prepare_one_ctx = liar_prepare_one_ctx,
+    .prepare_one_ctx_status = liar_prepare,
     .release_prepared = liar_release_prepared,
 };
 
@@ -567,6 +572,10 @@ static void test_deferred_target_survives_plan_and_retries(void) {
     assert(active_report->result_count == 1);
     assert(active_report->results[0].outcome == HK_OUTCOME_ACTIVE);
     assert(active_report->results[0].mutation == HK_MUTATION_COMPLETE);
+    assert(!active_report->results[0].retryable);
+    assert(active_report->results[0].currently_valid);
+    assert(active_report->results[0].image_generation ==
+           hk_image_catalog_generation(rt->catalog));
     assert(rt->pending_count == 0);
     assert(imp_on(&w.child, "late") == (void *)imp_replacement);
     assert(w.rt.replace_calls == 1);
@@ -631,7 +640,6 @@ static void test_refusals_carry_distinct_diagnostics(void) {
 }
 
 int main(void) {
-    #define RUN_TEST(test) do { hk_ownership_reset_for_testing(); test(); } while (0)
     RUN_TEST(test_local_method_full_lifecycle);
     RUN_TEST(test_class_method_through_the_lifecycle);
     RUN_TEST(test_inherited_override_reports_irreversible);

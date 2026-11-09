@@ -6,6 +6,9 @@
 // Nothing here is a fake engine.
 
 #include <assert.h>
+#include "test_harness.h"
+#include "test_fixtures.h"
+#include "rebind_fixture.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,68 +18,11 @@
 #include "../../src/core/HKReportInternal.h"
 #include "../../src/core/HKRuntimeInternal.h"
 #include "../../src/engines/HKRebindVtable.h"
+#include "../../src/engines/HKEngineScope.h"
 
 // Same loaded-layout image as test_rebind_engine.c: __got with two slots both
 // binding "_malloc", tables in __LINKEDIT at translated offsets.
-#define V_BASE      0x100000000ull
-#define IMG_SIZE    0x600u
-#define GOT_OFF     0x180u
-#define ORIGINAL    0xAAAA0001ull
 #define REPLACEMENT 0xBBBB2222ull
-
-static void put_u32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, sizeof(v)); }
-static void put_u64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, sizeof(v)); }
-
-static void build_image(uint8_t *img) {
-    memset(img, 0, IMG_SIZE);
-    const uint32_t seg_data = 32, sect = 104, seg_le = 184, symtab = 256, dysym = 280;
-    put_u32(img, 0, HK_MH_MAGIC_64);
-    put_u32(img, 16, 4);
-    put_u32(img, 20, 152 + 72 + 24 + 80);
-
-    put_u32(img, seg_data, HK_LC_SEGMENT_64);
-    put_u32(img, seg_data + 4, 152);
-    memcpy(img + seg_data + 8, "__DATA", 6);
-    put_u64(img, seg_data + 24, V_BASE + GOT_OFF);
-    put_u32(img, seg_data + 64, 1);
-
-    memcpy(img + sect, "__got", 5);
-    memcpy(img + sect + 16, "__DATA", 6);
-    put_u64(img, sect + 32, V_BASE + GOT_OFF);
-    put_u64(img, sect + 40, 16);
-    put_u32(img, sect + 64, HK_S_NON_LAZY_SYMBOL_POINTERS);
-    put_u32(img, sect + 68, 0);
-
-    put_u32(img, seg_le, HK_LC_SEGMENT_64);
-    put_u32(img, seg_le + 4, 72);
-    memcpy(img + seg_le + 8, "__LINKEDIT", 10);
-    put_u64(img, seg_le + 24, V_BASE + 0x240);
-    put_u64(img, seg_le + 32, 0x400);
-    put_u64(img, seg_le + 40, 0x40);
-    put_u64(img, seg_le + 48, 0x400);
-
-    put_u32(img, symtab, HK_LC_SYMTAB);
-    put_u32(img, symtab + 4, HK_SYMTAB_COMMAND_SIZE);
-    put_u32(img, symtab + 8, 0x40);
-    put_u32(img, symtab + 12, 2);
-    put_u32(img, symtab + 16, 0x60);
-    put_u32(img, symtab + 20, 32);
-
-    put_u32(img, dysym, HK_LC_DYSYMTAB);
-    put_u32(img, dysym + 4, HK_DYSYMTAB_COMMAND_SIZE);
-    put_u32(img, dysym + 56, 0x80);
-    put_u32(img, dysym + 60, 2);
-
-    put_u32(img, 0x240, 1);      img[0x244] = 0x01;   // "_malloc"
-    put_u32(img, 0x250, 9);      img[0x254] = 0x01;   // "_free"
-    memcpy(img + 0x260, "\0_malloc\0_free", 15);
-
-    put_u32(img, 0x280, 0);      // both slots -> symbol 0 ("_malloc")
-    put_u32(img, 0x284, 0);
-
-    put_u64(img, GOT_OFF, ORIGINAL);
-    put_u64(img, GOT_OFF + 8, ORIGINAL);
-}
 
 static hk_mutation_state_t buffer_write(void *ctx, uintptr_t address, uint64_t value) {
     (void)ctx;
@@ -132,7 +78,7 @@ static hk_rebind_engine_ctx_t engine_ctx_for_catalog(const hk_image_catalog_t *c
 static void test_full_lifecycle_rebinds_and_reports(void) {
     uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
 
     hk_rebind_engine_ctx_t ectx = engine_ctx_for(img);
     hk_runtime_t *rt = NULL;
@@ -190,7 +136,7 @@ static void test_absent_symbol_fails_at_prepare(void) {
     // it does not know the symbol), so the honest failure surfaces at prepare.
     uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
 
     hk_rebind_engine_ctx_t ectx = engine_ctx_for(img);
     hk_runtime_t *rt = NULL;
@@ -247,7 +193,7 @@ static void test_no_environment_fails_cleanly(void) {
 static void test_caller_image_scope_is_enforced(void) {
     uint8_t *img = aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
 
     // The catalog describes the very image the context points at.
     hk_image_catalog_t *cat = hk_image_catalog_create();
@@ -288,7 +234,7 @@ static void test_caller_image_scope_is_enforced(void) {
     // The refusal identifies itself as an image-scope one, not a rebind-engine
     // one -- that is what the diag-base offset buys.
     assert(hw->result.error_code ==
-           HK_REBIND_DIAG_IMAGE_SCOPE_BASE + (int64_t)HK_IMAGE_SCOPE_NO_MATCH);
+           HK_ENGINE_DIAG_IMAGE_SCOPE_BASE + (int64_t)HK_IMAGE_SCOPE_NO_MATCH);
     assert(hw->result.error_message.data &&
            strcmp(hw->result.error_message.data,
                   hk_image_scope_describe(HK_IMAGE_SCOPE_NO_MATCH)) == 0);
@@ -322,7 +268,7 @@ static void test_caller_image_scope_is_enforced(void) {
 static void test_rebind_refusals_are_distinguishable(void) {
     uint8_t *img = aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
 
     hk_rebind_engine_ctx_t ectx = engine_ctx_for(img);  // no catalog: scope skipped
     hk_runtime_t *rt = NULL;
@@ -343,7 +289,7 @@ static void test_rebind_refusals_are_distinguishable(void) {
     assert(ha->result.error_domain.data &&
            strcmp(ha->result.error_domain.data, "fishhook") == 0);
     // Distinct from the image-scope band, which is what the offset guarantees.
-    assert(ha->result.error_code < HK_REBIND_DIAG_IMAGE_SCOPE_BASE);
+    assert(ha->result.error_code < HK_ENGINE_DIAG_IMAGE_SCOPE_BASE);
 
     hk_plan_release(plan);
     hk_runtime_release(rt);
@@ -355,8 +301,8 @@ static void test_catalog_context_rebinds_every_matching_image(void) {
     uint8_t *first = aligned_alloc(64, IMG_SIZE);
     uint8_t *second = aligned_alloc(64, IMG_SIZE);
     assert(first && second);
-    build_image(first);
-    build_image(second);
+    hk_test_build_rebind_image(first);
+    hk_test_build_rebind_image(second);
 
     hk_image_catalog_t *catalog = hk_image_catalog_create();
     assert(catalog);
@@ -400,7 +346,7 @@ static void test_catalog_context_rebinds_every_matching_image(void) {
 static void test_catalog_fresh_plan_recaptures_changed_slots(void) {
     uint8_t *img = aligned_alloc(64, IMG_SIZE);
     assert(img);
-    build_image(img);
+    hk_test_build_rebind_image(img);
 
     hk_image_catalog_t *catalog = hk_image_catalog_create();
     assert(catalog);
@@ -470,8 +416,8 @@ static void test_required_original_rejects_ambiguous_catalog(void) {
     uint8_t *first = aligned_alloc(64, IMG_SIZE);
     uint8_t *second = aligned_alloc(64, IMG_SIZE);
     assert(first && second);
-    build_image(first);
-    build_image(second);
+    hk_test_build_rebind_image(first);
+    hk_test_build_rebind_image(second);
     put_u64(second, GOT_OFF, ORIGINAL + 1);
     put_u64(second, GOT_OFF + 8, ORIGINAL + 1);
 
@@ -513,7 +459,6 @@ static void test_required_original_rejects_ambiguous_catalog(void) {
 }
 
 int main(void) {
-    #define RUN_TEST(test) do { hk_ownership_reset_for_testing(); test(); } while (0)
     RUN_TEST(test_full_lifecycle_rebinds_and_reports);
     RUN_TEST(test_absent_symbol_fails_at_prepare);
     RUN_TEST(test_no_environment_fails_cleanly);

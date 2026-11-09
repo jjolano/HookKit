@@ -58,7 +58,7 @@ static bool scope_visit(void *vctx, size_t index, const hk_image_entry_t *entry)
 
     if (ctx->address >= start && ctx->address < end) {
         ctx->contained = true;
-        return false;  // satisfied; no reason to keep walking
+        return false;
     }
     return true;
 }
@@ -69,10 +69,10 @@ hk_image_scope_status_t hk_image_scope_check(const hk_image_catalog_t *catalog,
                                              const uint8_t expected_uuid[16],
                                              uintptr_t address) {
     if (!selector) {
-        return HK_IMAGE_SCOPE_OK;  // nothing was asked
+        return HK_IMAGE_SCOPE_OK;
     }
     if (expect_uuid && !expected_uuid) {
-        return HK_IMAGE_SCOPE_OK;  // a UUID requirement with no UUID asks nothing
+        return HK_IMAGE_SCOPE_OK;
     }
     // The policy, and the only place it lives: no catalog means not checked.
     // See the header for why this is a skip and not a failure.
@@ -140,7 +140,7 @@ hk_image_scope_status_t hk_image_scope_check_header(const hk_image_catalog_t *ca
                                                     const uint8_t expected_uuid[16],
                                                     const void *header) {
     if (!selector) {
-        return HK_IMAGE_SCOPE_OK;  // nothing was asked
+        return HK_IMAGE_SCOPE_OK;
     }
     if (expect_uuid && !expected_uuid) {
         return HK_IMAGE_SCOPE_OK;

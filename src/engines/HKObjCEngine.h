@@ -56,12 +56,6 @@ typedef enum {
     // The target is absent and the request said HK_AVAILABILITY_OPTIONAL_IF_PRESENT.
     // Distinct from NOT_FOUND because it is a satisfied request, not a failure.
     HK_OBJC_NOT_APPLICABLE,
-    // Retained for ABI stability and no longer produced: deferral used to be
-    // refused here for want of a retry mechanism, which Milestone 12 built.
-    // An absent deferred target now reports HK_OBJC_NOT_APPLICABLE like any
-    // other conditional one, and the plan decides whether that means "skip"
-    // or "wait".
-    HK_OBJC_UNSUPPORTED_POLICY,
 } hk_objc_status_t;
 
 // The device-only surface: the Objective-C runtime, as function pointers.

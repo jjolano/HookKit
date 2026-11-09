@@ -4,36 +4,20 @@
 
 #include "HKSymbolTable.h"
 
-// Compares the NUL-terminated string starting at strings[offset] against
-// `name`, reading NOTHING at or past strings_size. Returns false (no match)
-// if the table string runs to the end without a terminator -- a truncated
-// string table must never cause a read past the buffer, which is exactly
-// what a plain strcmp() on an unterminated table would do.
-static bool bounded_string_equals(const char *strings, size_t strings_size,
-                                  size_t offset, const char *name) {
-    if (offset >= strings_size) {
-        return false;
-    }
-    for (size_t i = 0;; i++) {
-        size_t pos = offset + i;
-        if (pos >= strings_size) {
-            return false;  // unterminated within the table: refuse, don't over-read
-        }
-        char table_char = strings[pos];
-        if (table_char != name[i]) {
-            return false;
-        }
-        if (table_char == '\0') {
-            return true;  // both strings ended at the same point
-        }
-    }
-}
+#include <string.h>
+
+#include "HKMachO.h"
 
 // Does the table string at `offset` match `name` under `convention`?
 static bool name_matches(const char *strings, size_t strings_size,
                          size_t offset, const char *name,
                          hk_symbol_name_convention_t convention) {
-    if (bounded_string_equals(strings, strings_size, offset, name)) {
+    const char *entry = hk_macho_string_in((const uint8_t *)strings,
+                                           strings_size, offset);
+    if (!entry) {
+        return false;
+    }
+    if (strcmp(entry, name) == 0) {
         return true;
     }
     if (convention == HK_SYMBOL_NAME_MACHO_EXACT) {
@@ -44,10 +28,7 @@ static bool name_matches(const char *strings, size_t strings_size,
     // C / C++-mangled / Swift-mangled names all acquire Mach-O's leading
     // underscore ("_malloc", "__ZN3Foo3barEv", "_$s4test..."), so a query
     // written in source form must also match the underscored table form.
-    if (offset < strings_size && strings[offset] == '_') {
-        return bounded_string_equals(strings, strings_size, offset + 1, name);
-    }
-    return false;
+    return entry[0] == '_' && strcmp(entry + 1, name) == 0;
 }
 
 static bool visibility_permits(uint8_t n_type, hk_symbol_visibility_t visibility) {

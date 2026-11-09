@@ -15,6 +15,7 @@
 //   off 25: 03 00 80 40 00        node3: term={flags 0, addr 0x2000}, 0 kids
 
 #include <assert.h>
+#include "test_fixtures.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,7 +48,7 @@ static void test_uleb128_values(void) {
         uint64_t v = 0;
         assert(hk_export_read_uleb128(cases[i].bytes, cases[i].len, &off, &v));
         assert(v == cases[i].expect);
-        assert(off == cases[i].len);  // consumed exactly the encoding
+        assert(off == cases[i].len);
     }
     printf("  uleb128-values: PASS\n");
 }
@@ -266,10 +267,6 @@ static void test_invalid_arguments(void) {
 }
 
 // ---- locating the trie in a Mach-O image --------------------------------
-
-static void put_u32(uint8_t *b, size_t off, uint32_t v) {
-    memcpy(b + off, &v, sizeof(v));
-}
 
 static void write_header(uint8_t *b, uint32_t ncmds, uint32_t sizeofcmds) {
     memset(b, 0, HK_MACHO_HEADER_64_SIZE);

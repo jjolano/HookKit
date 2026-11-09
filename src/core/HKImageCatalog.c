@@ -62,8 +62,8 @@ bool hk_image_catalog_add_entry(hk_image_catalog_t *catalog,
     }
 
     hk_image_entry_t *slot = &catalog->entries[catalog->count];
-    *slot = *entry;             // copies uuid (by value), header/slide/flags
-    slot->path = owned_path;    // repoint at the owned copy
+    *slot = *entry;
+    slot->path = owned_path;
     catalog->count++;
     catalog->generation++;
     return true;
@@ -98,12 +98,12 @@ static bool entry_matches_selector(const hk_image_entry_t *e,
         for (size_t i = 0; i < sel->explicit_set_count; i++) {
             const hk_image_selector_t *sub = sel->explicit_set[i];
             if (sub && entry_matches_selector(e, sub)) {
-                return true;  // union: any sub-selector matching is enough
+                return true;
             }
         }
         return false;
     default:
-        return false;  // unknown selector kind matches nothing
+        return false;
     }
 }
 
@@ -118,7 +118,7 @@ size_t hk_image_catalog_match(const hk_image_catalog_t *catalog,
         if (entry_matches_selector(&catalog->entries[i], selector)) {
             visited++;
             if (!visit(ctx, i, &catalog->entries[i])) {
-                break;  // visitor asked to stop
+                break;
             }
         }
     }
@@ -157,12 +157,8 @@ bool hk_image_catalog_populate_from_dyld(hk_image_catalog_t *catalog) {
         entry.is_main_executable = (parsed.filetype == HK_MH_EXECUTE);
 
         const size_t command_size = HK_MACHO_HEADER_64_SIZE + parsed.sizeofcmds;
-        size_t uuid_offset = 0;
-        uint32_t uuid_cmd_size = 0;
-        if (hk_macho_find_load_command(header, command_size, HK_LC_UUID,
-                                       &uuid_offset, &uuid_cmd_size) == HK_MACHO_OK &&
-            uuid_cmd_size >= 24u) {
-            memcpy(entry.uuid, (const uint8_t *)header + uuid_offset + 8u, 16u);
+        if (hk_macho_copy_uuid(header, command_size, entry.uuid) ==
+            HK_MACHO_OK) {
             entry.uuid_present = true;
         }
 

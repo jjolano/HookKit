@@ -233,7 +233,7 @@ static void test_terminator_anywhere_is_fatal(void) {
                             seam_alloc, seam_seal, seam_free_page, &s, &plan)
            == HK_RELOC_TARGET_TOO_SHORT);
     assert(!plan.captured);
-    assert(fn[0] == A64_RET);          // untouched
+    assert(fn[0] == A64_RET);
     assert(s.seal_calls == 0);         // nothing was published
 
     seam_free(&s);

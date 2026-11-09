@@ -32,7 +32,7 @@
 // GNU ld only -- Apple's linker has no --wrap equivalent. On any other host
 // this degrades to running the lifecycle once, uninstrumented (see main()).
 
-static int g_fi_fired;    // set when an injection actually fired
+static int g_fi_fired;
 
 #if defined(__linux__)
 extern void *__real_malloc(size_t);
@@ -40,7 +40,7 @@ extern void *__real_calloc(size_t, size_t);
 extern void *__real_realloc(void *, size_t);
 
 static int g_fi_target;   // fail this (1-based) allocation while armed; 0 = disabled
-static int g_fi_count;    // allocations seen since arm
+static int g_fi_count;
 static size_t g_fi_bytes; // requested bytes, not allocator usable size or RSS
 
 static void fi_arm(int nth) { g_fi_target = nth; g_fi_count = 0; g_fi_fired = 0; g_fi_bytes = 0; }
@@ -181,7 +181,7 @@ static void test_ownership_key_reuse(void) {
     assert(!state.present && !g_fi_fired);
     fi_disarm();
     assert(hk_ownership_record_locked(hook->target_key, hook->target_key_size,
-                                      "key-engine", (void *)1, (void *)2));
+                                      "key-engine", (void *)1));
     // The record must own a copy, not retain the hook's storage.
     memset(hook->target_key, 0, hook->target_key_size);
     hk_plan_release(plan);
@@ -192,10 +192,10 @@ static void test_ownership_key_reuse(void) {
     assert(state.present && state.head_replacement == (void *)1);
     const char *engine_id = state.engine_id;
     assert(hk_ownership_record_locked(key, key_size, "key-engine",
-                                      (void *)3, (void *)1));
+                                      (void *)3));
     hk_ownership_lookup_locked(key, key_size, &state);
     assert(state.present && state.head_replacement == (void *)3);
-    assert(state.predecessor == (void *)1 && state.engine_id == engine_id);
+    assert(state.engine_id == engine_id);
     assert(strcmp(state.engine_id, "key-engine") == 0 && !g_fi_fired);
     fi_disarm();
     hk_ownership_unlock();
@@ -310,9 +310,8 @@ static void test_artifact_copy_failures_and_lifetimes(void) {
     assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
     assert(hk_runtime_append_artifacts(rt, source));
     assert(hk_artifact_process_append_ledger(source));
-    hk_report_t *report = hk_report_create(NULL, 0);
+    hk_report_t *report = hk_report_create(NULL, 0, source);
     assert(report);
-    hk_report_adopt_artifact_ledger(report, source);
     hk_artifact_snapshot_t *report_snap = NULL, *runtime_snap = NULL, *process_snap = NULL;
     assert(hk_report_copy_artifacts(report, &report_snap) == HK_STATUS_OK);
     hk_report_release(report);

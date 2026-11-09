@@ -53,8 +53,8 @@ struct hk_hook {
     hk_hook_spec_t spec;  // deep-copied; target's string/bytes pointers repointed at the owned_* fields below
 
     // Canonical target identity shared with the ownership ledger. Keeping one
-    // owned key per hook makes duplicate-plan admission and commit grouping
-    // linear rather than rebuilding keys for every comparison.
+    // owned key per hook makes duplicate-target admission linear rather than
+    // rebuilding keys for every comparison.
     uint8_t *target_key;
     size_t target_key_size;
 
@@ -93,17 +93,14 @@ struct hk_hook {
     // registry changed since. Not owned.
     void *matched_engine_ctx;
 
-    // What the engine's prepare_one_ctx produced, handed back to
-    // commit_one_ctx. OWNED in the sense that the core guarantees exactly
-    // one release_prepared call for it -- on re-preparation, and again at
-    // hk_hook_free whether or not commit ever ran. NULL for an engine using
-    // the context-free prepare_one/commit_one pair, which stashes its own.
+    // What the engine's prepare produced, handed back to commit. The core
+    // guarantees exactly one release_prepared call -- on re-preparation and
+    // again at hk_hook_free whether or not commit ever ran.
     void *prepared_state;
 
     // Optional continuation inspection runs after preparation and before
-    // commit. Keeping the value on the hook lets both the single-hook and
-    // grouped commit paths seed their artifact sinks without asking an engine
-    // to resolve a prepared target a second time.
+    // commit. Keeping the value on the hook seeds the artifact sink without
+    // asking an engine to resolve a prepared target twice.
     bool has_prepared_continuation;
     hk_continuation_info_t prepared_continuation;
 

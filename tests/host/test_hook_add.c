@@ -164,7 +164,7 @@ static void test_memory_target_non_relative_base_image_zeroed(void) {
     assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
 
     assert(hook->spec.target.memory.base_image.path == NULL);
-    assert(hook->spec.target.memory.base_image.kind == HK_IMAGE_ANY_LOADED);  // zeroed struct
+    assert(hook->spec.target.memory.base_image.kind == HK_IMAGE_ANY_LOADED);
 
     hk_plan_release(plan);
     hk_runtime_release(rt);
@@ -489,7 +489,7 @@ static void test_commit_after_deep_copied(void) {
 
     deps[0] = NULL;  // mutate caller's array after the call
 
-    assert(second->spec.commit_after != deps);  // own storage, not aliasing the caller's array
+    assert(second->spec.commit_after != deps);
     assert(second->spec.commit_after[0] == first);
     assert(second->spec.commit_after_count == 1);
 

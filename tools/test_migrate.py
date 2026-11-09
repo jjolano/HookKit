@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from migrate import collect_all
+from migrate import apply, collect_all
 
 
 def test_collect_all():
@@ -30,6 +30,21 @@ def test_collect_all():
             os.chdir(previous)
 
 
+def test_apply_leaves_raw_provider_calls_unchanged():
+    previous = Path.cwd()
+    with TemporaryDirectory() as directory:
+        try:
+            os.chdir(directory)
+            source = Path("Tweak.xm")
+            original = "#import <substrate.h>\nMSHookFunction(0, 0, 0);\n"
+            source.write_text(original)
+            assert apply([source]) == 0
+            assert source.read_text() == original
+        finally:
+            os.chdir(previous)
+
+
 if __name__ == "__main__":
     test_collect_all()
-    print("migration discovery: PASS")
+    test_apply_leaves_raw_provider_calls_unchanged()
+    print("migration discovery and manual-port reporting: PASS")

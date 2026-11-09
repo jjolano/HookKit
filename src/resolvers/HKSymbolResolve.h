@@ -88,6 +88,11 @@ hk_resolve_status_t hk_symbol_build_candidates(const char *name,
                                                hk_symbol_name_convention_t convention,
                                                hk_symbol_candidates_t *out_candidates);
 
+// True when `name` equals one of the candidates. The shared match rule for
+// resolver loops that already hold a built candidate list.
+bool hk_symbol_candidates_contain(const hk_symbol_candidates_t *candidates,
+                                  const char *name);
+
 // Where one image's symbols can be found. Either source may be absent
 // (`export_trie == NULL`, or `symbol_table.nlist == NULL`); a resolve simply
 // skips what is not there.

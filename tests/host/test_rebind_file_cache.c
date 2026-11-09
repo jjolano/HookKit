@@ -20,6 +20,7 @@
 #define _GNU_SOURCE
 
 #include <assert.h>
+#include "test_fixtures.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -45,10 +46,6 @@
 #define N_IMAGES 9   // thrashes the 4-entry file cache and 8-entry symbol cache
 #define N_THREADS 4
 #define ROUNDS 60
-
-static void put_u16(uint8_t *b, size_t o, uint16_t v) { memcpy(b + o, &v, 2); }
-static void put_u32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, 4); }
-static void put_u64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, 8); }
 
 static void put_segment(uint8_t *b, size_t off, const char *name,
                         uint64_t vmaddr, uint64_t vmsize,

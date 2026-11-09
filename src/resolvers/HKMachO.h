@@ -7,7 +7,7 @@
 // arithmetic over bytes; only *obtaining* the bytes (mmap, dyld) is
 // device-only. So all of this is host-tested against synthetic images.
 //
-// src/native/hk_symbols.c performs device-side symbol work through Apple headers.
+// src/native/hk_symbols.c uses this parser for device-side symbol work.
 // This is the single bounded, host-testable load-command walk, with the
 // structure layouts declared locally so it also builds off-Apple.
 //
@@ -30,6 +30,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "HKSymbolTable.h"  // hk_symbol_table_view_t
 
@@ -47,6 +48,15 @@ extern "C" {
 #define HK_FAT_MAGIC_64 0xcafebabfu
 #define HK_FAT_CIGAM_64 0xbfbafecau
 #define HK_MH_EXECUTE  0x2u
+
+// The high byte of cpusubtype carries capability flags (CPU_SUBTYPE_LIB64,
+// ptrauth variants), not subtype identity. Slice selection compares the base
+// subtype only; cputype still matches exactly.
+#define HK_CPU_SUBTYPE_MASK 0xff000000u
+
+static inline bool hk_macho_cpusubtype_matches(uint32_t stored, uint32_t wanted) {
+    return (stored & ~HK_CPU_SUBTYPE_MASK) == (wanted & ~HK_CPU_SUBTYPE_MASK);
+}
 
 // Load command types used here; more can be added as resolvers need them.
 #define HK_LC_SYMTAB             0x02u
@@ -79,6 +89,17 @@ extern "C" {
 #define HK_S_NON_LAZY_SYMBOL_POINTERS    0x00000006u
 #define HK_S_LAZY_SYMBOL_POINTERS        0x00000007u
 
+// Returns a pointer to the NUL-terminated string at `offset` in `pool`, or
+// NULL when the offset is out of range or no terminator lies before `size`.
+static inline const char *hk_macho_string_in(const uint8_t *pool, size_t size,
+                                             uint64_t offset) {
+    if (!pool || offset >= (uint64_t)size) {
+        return NULL;
+    }
+    const uint8_t *start = pool + (size_t)offset;
+    return memchr(start, 0, size - (size_t)offset) ? (const char *)start : NULL;
+}
+
 typedef enum {
     HK_MACHO_OK = 0,
     HK_MACHO_TOO_SMALL,               // buffer smaller than the structure being read
@@ -104,8 +125,10 @@ typedef struct {
 hk_macho_status_t hk_macho_read_header(const void *image, size_t size,
                                        hk_macho_header_t *out_header);
 
-// Selects an exact architecture slice from a thin, FAT32, or FAT64 file.
-// Returned bytes borrow `file` and are fully range-validated.
+// Selects an architecture slice from a thin, FAT32, or FAT64 file. cputype
+// matches exactly; cpusubtype compares its base value, with the high-byte
+// capability flags (CPU_SUBTYPE_LIB64, ptrauth variants) masked on both
+// sides. Returned bytes borrow `file` and are fully range-validated.
 hk_macho_status_t hk_macho_select_slice(const void *file, size_t file_size,
                                         uint32_t cputype, uint32_t cpusubtype,
                                         const void **out_slice,
@@ -169,7 +192,6 @@ typedef struct {
     uint64_t vmsize;
     uint64_t fileoff;
     uint64_t filesize;
-    uint32_t maxprot;
     uint32_t initprot;
     uint32_t nsects;
     uint32_t flags;
@@ -211,7 +233,6 @@ typedef struct {
     uint32_t offset;     // file offset of the section's contents
     uint32_t flags;
     uint32_t reserved1;  // for symbol-pointer sections: index into the indirect symbol table
-    uint32_t reserved2;
 } hk_macho_section_t;
 
 // Visits every section in n_sect order. Returning false stops early.
@@ -219,10 +240,6 @@ typedef bool (*hk_macho_section_visit_fn)(void *ctx, uint8_t n_sect,
                                           const hk_macho_section_t *section);
 hk_macho_status_t hk_macho_iterate_sections(const void *image, size_t size,
                                             hk_macho_section_visit_fn visit, void *ctx);
-
-// Full information for one 1-based section index.
-hk_macho_status_t hk_macho_section_info(const void *image, size_t size,
-                                        uint8_t n_sect, hk_macho_section_t *out_section);
 
 // Locates LC_DYSYMTAB's indirect symbol table -- the array mapping each
 // symbol-pointer slot to a symbol table index. Reports the declared FILE
@@ -248,6 +265,21 @@ hk_macho_status_t hk_macho_runtime_address_is_code(const void *header,
                                                    bool *out_is_code);
 
 // ---- loaded-image symbol table -----------------------------------------
+
+// Locates __LINKEDIT and computes its mapped base:
+//     linkedit_base = slide + vmaddr - fileoff
+// Shared by every loaded-image table lookup, so the arithmetic and its guards
+// live in one place. HK_MACHO_NOT_FOUND when the image has no __LINKEDIT.
+hk_macho_status_t hk_macho_linkedit_mapping(const void *header, size_t region_size,
+                                            uintptr_t slide,
+                                            hk_macho_segment_t *out_segment,
+                                            uintptr_t *out_base,
+                                            uint64_t *out_file_start,
+                                            uint64_t *out_file_end);
+
+// True if [offset, offset+length) lies within __LINKEDIT's declared file range.
+bool hk_macho_within_linkedit(uint64_t offset, uint64_t length,
+                              uint64_t file_start, uint64_t file_end);
 
 // The loaded-image counterpart to hk_macho_find_symtab_view, lifting that
 // function's file-image-only limitation.

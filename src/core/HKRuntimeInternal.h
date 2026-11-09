@@ -1,6 +1,6 @@
 // Internal layout of hk_runtime_t (public: opaque, HookKitRuntime.h).
-// Shared across src/core/*.c that need runtime internals -- nothing
-// outside src/core/ should include this.
+// Shared by src/core/*.c and the compatibility bridge's sanctioned
+// accessors; other components use the public API.
 
 #ifndef HK_CORE_RUNTIME_INTERNAL_H
 #define HK_CORE_RUNTIME_INTERNAL_H
@@ -110,5 +110,11 @@ void hk_runtime_free_pending_hooks(hk_runtime_t *runtime);
 
 bool hk_runtime_append_artifacts(hk_runtime_t *runtime,
                                  const hk_artifact_ledger_t *source);
+
+// True when the runtime's loaded-image catalog has an entry matching the
+// selector. Used by the compatibility facade instead of reaching into the
+// runtime's catalog field.
+bool hk_runtime_image_loaded(const hk_runtime_t *runtime,
+                             const hk_image_selector_t *selector);
 
 #endif // HK_CORE_RUNTIME_INTERNAL_H

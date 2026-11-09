@@ -66,8 +66,7 @@ int main(void) {
     size_t key_size = 0;
     assert(hk_ownership_target_key_copy(&recorded, &key, &key_size));
     hk_ownership_lock();
-    assert(hk_ownership_record_locked(key, key_size, "pac-test", (void *)1,
-                                      (void *)2));
+    assert(hk_ownership_record_locked(key, key_size, "pac-test", (void *)1));
     hk_ownership_unlock();
     free(key);
 

@@ -32,6 +32,7 @@ static hk_engine_capabilities_t objc_describe(void) {
     // A method implementation swapped; no code written, no memory allocated.
     caps.commit_effects = HK_EFFECT_OBJC_METADATA_MUTATION;
     caps.chainable_target_kinds = HK_TARGET_KIND_BIT(HK_TARGET_OBJC_METHOD);
+    caps.always_eligible = true;
     return caps;
 }
 
@@ -55,8 +56,6 @@ static hk_prepare_result_t objc_classify(hk_objc_status_t st, hk_prepare_diag_t 
             diag->error_message = "method is inherited and the request required a local method"; break;
         case HK_OBJC_NO_IMPLEMENTATION:
             diag->error_message = "method has no implementation to publish as the original"; break;
-        case HK_OBJC_UNSUPPORTED_POLICY:
-            diag->error_message = "unsupported Objective-C availability policy"; break;
         case HK_OBJC_INVALID_ARGUMENT:
             diag->error_message = "invalid objc target"; break;
         case HK_OBJC_OK:
@@ -84,7 +83,7 @@ static hk_prepare_result_t objc_prepare_one_ctx_status(void *engine_ctx,
     hk_objc_status_t st = hk_objc_prepare(&ctx->runtime, &spec->target.objc, plan);
     hk_prepare_result_t result = objc_classify(st, out_diag);
     if (result != HK_PREPARE_OK) {
-        free(plan);  // nothing reserved on any non-OK result
+        free(plan);
         return result;
     }
     *out_prepared = plan;
@@ -97,7 +96,7 @@ static hk_mutation_state_t objc_commit_one_ctx(void *engine_ctx,
                                                hk_artifact_sink_t *sink) {
     hk_objc_engine_ctx_t *ctx = engine_ctx;
     if (!ctx || !spec || !prepared) {
-        return HK_MUTATION_NONE;  // never prepared, or prepared by someone else
+        return HK_MUTATION_NONE;
     }
     void *original = NULL;
     hk_mutation_state_t state =
@@ -162,8 +161,6 @@ static void objc_release_prepared(void *engine_ctx, void *prepared) {
 }
 
 static const hk_engine_vtable_t g_objc_vtable = {
-    .abi_version = HK_ENGINE_VTABLE_ABI_VERSION_1,
-    .struct_size = sizeof(hk_engine_vtable_t),
     .describe = objc_describe,
     .prepare_one_ctx_status = objc_prepare_one_ctx_status,
     .commit_one_ctx = objc_commit_one_ctx,

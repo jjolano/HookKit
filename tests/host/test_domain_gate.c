@@ -144,12 +144,12 @@ static void test_gate_on_blocks_whole_domain(void) {
 
     assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
     assert(no_route_hook->result.outcome == HK_OUTCOME_NO_ROUTE);
-    assert(would_succeed_hook->result.outcome == HK_OUTCOME_ANALYZED);  // has a route at analyze time
+    assert(would_succeed_hook->result.outcome == HK_OUTCOME_ANALYZED);
 
     hk_report_t *report = NULL;
     assert(hk_plan_prepare(plan, &report) == HK_STATUS_OK);
-    assert(would_succeed_hook->result.outcome == HK_OUTCOME_FAILED_SAFE);  // blocked by the gate, not PREPARED
-    assert(hk_plan_state(plan) == HK_PLAN_FAILED);  // 1 attempted (the gated one doesn't count as attempted), 0 prepared
+    assert(would_succeed_hook->result.outcome == HK_OUTCOME_FAILED_SAFE);
+    assert(hk_plan_state(plan) == HK_PLAN_FAILED);  // 1 attempted (gate-blocked), 0 prepared
 
     hk_report_release(report);
     hk_plan_release(plan);

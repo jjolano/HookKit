@@ -176,9 +176,8 @@ static void test_pointer_views_are_owned(void) {
     hk_artifact_snapshot_t *verified = NULL;
     assert(hk_artifact_snapshot_from_ledger(ledger, &verified) == HK_STATUS_OK);
     assert(hk_artifact_ledger_mark_compensated(ledger, 0, 1));
-    hk_report_t *report = hk_report_create(NULL, 0);
+    hk_report_t *report = hk_report_create(NULL, 0, ledger);
     assert(report);
-    hk_report_adopt_artifact_ledger(report, ledger);
     hk_artifact_snapshot_t *compensated = NULL;
     assert(hk_report_copy_artifacts(report, &compensated) == HK_STATUS_OK);
     hk_report_release(report);
@@ -261,8 +260,8 @@ static void test_null_tolerance(void) {
     hk_artifact_t out;
     assert(hk_artifact_snapshot_copy_at(NULL, 0, &out) == HK_STATUS_INVALID_ARGUMENT);
 
-    hk_artifact_snapshot_release(NULL);  // must not crash
-    hk_artifact_ledger_destroy(NULL);    // must not crash
+    hk_artifact_snapshot_release(NULL);
+    hk_artifact_ledger_destroy(NULL);
     hk_artifact_ledger_destroy(ledger);
     printf("  null-tolerance: PASS\n");
 }
@@ -271,7 +270,7 @@ static void test_report_copy_artifacts_empty(void) {
     // A real report (from the internal constructor) carries an empty ledger
     // until the commit path populates it -- prove the public read path
     // reaches it and returns a valid empty snapshot, and its arg checks.
-    hk_report_t *report = hk_report_create(NULL, 0);
+    hk_report_t *report = hk_report_create(NULL, 0, NULL);
     assert(report != NULL);
 
     hk_artifact_snapshot_t *snap = NULL;

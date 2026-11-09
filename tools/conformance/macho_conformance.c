@@ -39,53 +39,31 @@
 #include "../../src/resolvers/HKMachO.h"
 #include "../../src/resolvers/HKSymbolResolve.h"
 
-// Fat handling lives HERE, in the tool, not in the library: the library
-// correctly refuses a universal binary (HK_MACHO_FAT_UNSUPPORTED) because a
-// caller must choose a slice first. Real shipped binaries are usually fat, so
-// this is the division doing its job, not a gap.
-#define FAT_MAGIC_BE 0xbebafecau  // 0xcafebabe seen little-endian
-#define CPU_TYPE_ARM64 0x0100000cu
-
-static uint32_t be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-// Returns the offset/size of the first arm64 slice, or the whole file if thin.
+// The library selects a slice from a thin, FAT32, or FAT64 file; this tool
+// only chooses the arm64 slice when the input is universal.
 static bool select_slice(const uint8_t *buf, size_t size, size_t *out_off,
                          size_t *out_size, const char **out_note) {
     *out_off = 0;
     *out_size = size;
     *out_note = "thin";
-    if (size < 8) {
+
+    hk_macho_header_t header;
+    if (hk_macho_read_header(buf, size, &header) == HK_MACHO_OK) {
         return true;
     }
-    uint32_t magic;
-    memcpy(&magic, buf, 4);
-    if (magic != FAT_MAGIC_BE) {
-        return true;
+
+    const void *slice = NULL;
+    size_t slice_size = 0;
+    if (hk_macho_select_slice(buf, size, 0x0100000Cu, 0, &slice,
+                              &slice_size) != HK_MACHO_OK &&
+        hk_macho_select_slice(buf, size, 0x0100000Cu, 2, &slice,
+                              &slice_size) != HK_MACHO_OK) {
+        return false;
     }
-    uint32_t n = be32(buf + 4);
-    for (uint32_t i = 0; i < n; i++) {
-        size_t e = 8 + (size_t)i * 20;
-        if (e + 20 > size) {
-            return false;
-        }
-        uint32_t cputype = be32(buf + e);
-        uint32_t cpusub = be32(buf + e + 4);
-        uint32_t off = be32(buf + e + 8);
-        uint32_t len = be32(buf + e + 12);
-        if (cputype == CPU_TYPE_ARM64 && (cpusub & 0xffffffu) == 0) {
-            if ((size_t)off + len > size) {
-                return false;
-            }
-            *out_off = off;
-            *out_size = len;
-            *out_note = "fat: selected arm64 slice";
-            return true;
-        }
-    }
-    return false;
+    *out_off = (size_t)((const uint8_t *)slice - buf);
+    *out_size = slice_size;
+    *out_note = "fat: selected arm64 slice";
+    return true;
 }
 
 static int count_sections(const void *img, size_t size);

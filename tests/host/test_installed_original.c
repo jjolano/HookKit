@@ -5,6 +5,7 @@
 // runtime, and hook that created it are all released.
 
 #include <assert.h>
+#include "test_harness.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -91,8 +92,8 @@ static void test_original_slot_survives_plan_and_runtime_release(void) {
     const hk_original_slot_t *slot = hk_hook_original_slot(hook);
     assert(slot != NULL);
 
-    hk_plan_release(plan);      // hook is gone now
-    hk_runtime_release(rt);     // runtime wrapper gone too
+    hk_plan_release(plan);
+    hk_runtime_release(rt);
 
     // The slot must still resolve -- the whole reason it lives in a
     // process-global registry rather than being owned by the plan/hook.
@@ -118,7 +119,7 @@ static void test_engine_without_original_gives_no_slot(void) {
 
     hk_plan_release(plan);
     hk_runtime_release(rt);
-    hk_installed_reset_for_testing();  // nothing to free, but keep the pattern
+    hk_installed_reset_for_testing();
     printf("  engine-without-original-gives-no-slot: PASS\n");
 }
 
@@ -167,7 +168,6 @@ static void test_null_tolerance(void) {
 }
 
 int main(void) {
-    #define RUN_TEST(test) do { hk_ownership_reset_for_testing(); test(); } while (0)
     RUN_TEST(test_active_hook_gets_handle_and_slot);
     RUN_TEST(test_original_slot_survives_plan_and_runtime_release);
     RUN_TEST(test_engine_without_original_gives_no_slot);

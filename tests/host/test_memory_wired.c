@@ -4,6 +4,7 @@
 // (HK_TARGET_MEMORY_PATCH), and exercises the plan's memory-target path.
 
 #include <assert.h>
+#include "test_harness.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -12,6 +13,7 @@
 #include "../../src/core/HKReportInternal.h"
 #include "../../src/core/HKRuntimeInternal.h"
 #include "../../src/engines/HKMemoryVtable.h"
+#include "../../src/engines/HKEngineScope.h"
 
 #define REGION 4u
 static const uint8_t ORIGINAL[REGION]    = {0x11, 0x22, 0x33, 0x44};
@@ -161,7 +163,7 @@ static void test_precondition_failure_surfaces_at_prepare(void) {
     assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
     assert(hook->result.outcome == HK_OUTCOME_FAILED_SAFE);  // ...refused at prepare
     assert(hk_plan_state(plan) == HK_PLAN_FAILED);
-    assert(memcmp(region, ORIGINAL, REGION) == 0);  // untouched
+    assert(memcmp(region, ORIGINAL, REGION) == 0);
 
     hk_plan_release(plan);
     hk_runtime_release(rt);
@@ -270,7 +272,7 @@ static void test_base_image_is_enforced_for_relative_targets(void) {
     assert(hr->result.outcome == HK_OUTCOME_PREPARED);
     assert(hw->result.outcome == HK_OUTCOME_FAILED_SAFE);
     assert(hw->result.error_code ==
-           HK_MEMORY_DIAG_IMAGE_SCOPE_BASE + (int64_t)HK_IMAGE_SCOPE_NO_MATCH);
+           HK_ENGINE_DIAG_IMAGE_SCOPE_BASE + (int64_t)HK_IMAGE_SCOPE_NO_MATCH);
     assert(memcmp(region, ORIGINAL, REGION) == 0);  // neither wrote anything yet
 
     hk_plan_release(plan);
@@ -299,7 +301,6 @@ static void test_base_image_is_enforced_for_relative_targets(void) {
 }
 
 int main(void) {
-    #define RUN_TEST(test) do { hk_ownership_reset_for_testing(); test(); } while (0)
     RUN_TEST(test_absolute_patch_full_lifecycle);
     RUN_TEST(test_image_relative_patch);
     RUN_TEST(test_precondition_failure_surfaces_at_prepare);

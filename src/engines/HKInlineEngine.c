@@ -84,6 +84,7 @@ hk_inline_status_t hk_inline_prepare(uintptr_t target, uintptr_t replacement,
     }
 
     out_plan->address = target;
+    out_plan->replacement = replacement;
     out_plan->size = size;
     out_plan->captured = true;
     return HK_INLINE_OK;
@@ -108,8 +109,7 @@ hk_mutation_state_t hk_inline_commit(const hk_inline_plan_t *plan,
     if (mutation == HK_MUTATION_NONE) {
         return HK_MUTATION_NONE;
     }
-    if (mutation != HK_MUTATION_COMPLETE && mutation != HK_MUTATION_PARTIAL)
-        mutation = HK_MUTATION_UNKNOWN;
+    mutation = hk_mutation_normalize(mutation);
 
     if (sink) {
         hk_artifact_t a;
@@ -117,16 +117,15 @@ hk_mutation_state_t hk_inline_commit(const hk_inline_plan_t *plan,
         a.struct_size = sizeof(a);
         a.struct_version = HK_ABI_VERSION_3_0;
         a.kind = HK_ARTIFACT_TARGET_TEXT_PATCH;
-        a.state = mutation == HK_MUTATION_COMPLETE ? HK_ARTIFACT_COMMITTED : HK_ARTIFACT_PARTIALLY_APPLIED;
+        a.state = hk_artifact_state_for_mutation(mutation);
         a.effects = HK_EFFECT_TARGET_TEXT_MUTATION;
-        a.engine_id.data = "inline-terminal";
-        a.engine_id.length = 15;
         a.address = plan->address;
         a.size = plan->size;
         a.original_bytes.representation = HK_BYTE_STORAGE_INLINE;
         a.original_bytes.inline_bytes.data = plan->original;
         a.original_bytes.inline_bytes.size = plan->size;
         a.original_bytes.length = plan->size;
+        a.replacement_pointer = (void *)plan->replacement;
         // Reversible in the narrow, honest sense: the original bytes are held
         // and putting them back restores the entry exactly, because nothing
         // was relocated and no trampoline holds a copy. This is the one place
