@@ -125,6 +125,19 @@ size_t hk_image_catalog_match(const hk_image_catalog_t *catalog,
     return visited;
 }
 
+bool hk_image_catalog_contains_header(const hk_image_catalog_t *catalog,
+                                      const void *header) {
+    if (!catalog || !header) {
+        return false;
+    }
+    for (size_t i = 0; i < catalog->count; i++) {
+        if (catalog->entries[i].header == header) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool hk_image_catalog_populate_from_dyld(hk_image_catalog_t *catalog) {
 #if defined(__APPLE__)
     if (!catalog) {
@@ -138,6 +151,11 @@ bool hk_image_catalog_populate_from_dyld(hk_image_catalog_t *catalog) {
         const char *path = _dyld_get_image_name(i);
         if (!header || !path) {
             all_added = false;
+            continue;
+        }
+        // Refresh is idempotent: a runtime that calls it after a new image
+        // loads must not duplicate every image it already catalogued.
+        if (hk_image_catalog_contains_header(catalog, header)) {
             continue;
         }
 

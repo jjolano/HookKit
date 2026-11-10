@@ -11,8 +11,8 @@ It delivers:
 2. Declarative target, reachability, continuation, mutation, side-effect,
    domain, ownership, result, and artifact models.
 3. A true continuation-free native terminal-inline engine.
-4. Built-in Objective-C, import-rebinding, memory-patch, native inline, and
-   Swift engines.
+4. Built-in Objective-C dispatch and entry, import-rebinding, memory-patch,
+   native inline, and Swift engines.
 5. Certified adapters for the external providers HookKit already vendors
    (ElleKit-compatible/libhooker, Substrate, Substitute, Dobby, Gum/Frida).
 6. Deferred image and class lifecycle support.
@@ -25,8 +25,9 @@ It delivers:
 
 HookKit 3 **is**: a deterministic in-process runtime that analyzes,
 prepares, commits, verifies, owns, and reports interception operations
-across Objective-C dispatch, import slots, function entry points, Swift
-vtables, and controlled memory patches.
+across Objective-C dispatch and entry points, import slots, function entry
+points, Swift vtables, C++ virtual dispatch implementations, and controlled
+memory patches.
 
 HookKit 3 **is not**: a user-facing provider selector, a Shadow settings
 engine, a jailbreak-detection policy engine, a generic arbitrary C-hook

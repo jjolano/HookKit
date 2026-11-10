@@ -38,6 +38,7 @@ THEOS_LAYOUT_DIR_NAME := packaging/layout
 # conformance). Everything below that needs Theos-native variables is guarded
 # the same way.
 HK_HOST_ONLY_GOALS = test test-legacy-bridge test-native-write test-reloc test-swift-abi test-swift-engine \
+	test-function-slot test-objc-entry-wired \
 	test-header-compile test-shadow-manifest test-provider-evidence \
 	test-runtime-lifecycle test-plan-lifecycle test-hook-add \
 	test-plan-analyze test-engine-registry test-backend-policy \
@@ -77,11 +78,13 @@ HookKit_FILES = \
 	src/core/HKArtifactLedger.c src/core/HKIDs.c src/core/HKOwnership.c \
 	src/core/HKImageCatalog.c src/core/HKImageScope.c \
 	src/core/HKInstalled.c src/core/HKPlan.c src/core/HKReport.c \
+	src/core/HKFunctionSlot.c \
 	src/core/HKPlatformPath.c \
 	src/core/HKRuntime.c src/core/HKRuntimeSymbol.c \
 	src/engines/HKInlineEngine.c src/engines/HKInlineVtable.c \
 	src/engines/HKMemoryEngine.c src/engines/HKMemoryVtable.c \
-	src/engines/HKObjCEngine.c src/engines/HKObjCVtable.c \
+	src/engines/HKObjCEngine.c src/engines/HKObjCEntryVtable.c \
+	src/engines/HKObjCVtable.c \
 	src/engines/HKProviderVtable.c \
 	src/engines/HKRebindEngine.c src/engines/HKRebindVtable.c \
 	src/engines/HKRelocInlineEngine.c src/engines/HKRelocInlineVtable.c \
@@ -349,6 +352,7 @@ HK_TEST_CC = clang $(HK_SANITIZE_FLAGS)
 HK_TEST_CXX = clang++ $(HK_SANITIZE_FLAGS)
 HK_HOST_TEST_TARGETS = test-native-write test-legacy-bridge \
 	test-reloc test-swift-abi test-swift-engine test-header-compile \
+	test-function-slot test-objc-entry-wired \
 	test-shadow-manifest test-provider-evidence test-runtime-lifecycle \
 	test-plan-lifecycle test-hook-add test-plan-analyze test-engine-registry \
 	test-backend-policy test-backend-enumeration test-plan-prepare \
@@ -422,6 +426,14 @@ test-swift-abi:
 .PHONY: test-swift-engine
 test-swift-engine:
 	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_swift_engine tests/host/test_swift_engine.c src/engines/HKSwiftEngine.c src/native/hk_swift.c src/native/hk_native.c src/native/hk_arm64.c -ldl $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_swift_engine$(ECHO_END)
+
+.PHONY: test-function-slot
+test-function-slot:
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -DHK_PTRAUTH_TEST=1 -o $(THEOS_OBJ_DIR)/test_function_slot tests/host/test_function_slot.c src/core/HKFunctionSlot.c && $(THEOS_OBJ_DIR)/test_function_slot$(ECHO_END)
+
+.PHONY: test-objc-entry-wired
+test-objc-entry-wired:
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(HK_TEST_CC) -Wall -Wextra -Werror -std=c11 -O2 -o $(THEOS_OBJ_DIR)/test_objc_entry_wired tests/host/test_objc_entry_wired.c $(HK_CORE_SOURCES) $(HK_PLATFORM_ENGINE_SOURCES) -lpthread $(HK_PLATFORM_ENGINE_LDFLAGS) && $(THEOS_OBJ_DIR)/test_objc_entry_wired$(ECHO_END)
 
 # HookKit 3.0 new-ABI header compile tests (spec section 21, Milestone 3):
 # the same include/HookKit/*.h compiled and run under all 4 language modes.
@@ -684,7 +696,7 @@ comma := ,
 HK_CORE_SOURCES = src/core/HKImageCatalog.c src/core/HKIDs.c \
 	src/core/HKRuntime.c src/core/HKOwnership.c src/core/HKPlan.c \
 	src/core/HKReport.c src/core/HKArtifactLedger.c src/core/HKInstalled.c
-HK_PLATFORM_ENGINE_SOURCES = src/core/HKImageScope.c src/engines/HKInlineEngine.c src/engines/HKInlineVtable.c src/engines/HKMemoryEngine.c src/engines/HKMemoryVtable.c src/engines/HKObjCEngine.c src/engines/HKObjCVtable.c src/engines/HKRebindEngine.c src/engines/HKRebindVtable.c src/engines/HKRelocInlineEngine.c src/engines/HKRelocInlineVtable.c src/resolvers/HKChainedFixups.c src/resolvers/HKDyldCachePatches.c src/resolvers/HKExportTrie.c src/resolvers/HKImportSlots.c src/resolvers/HKMachO.c src/resolvers/HKSymbolResolve.c src/resolvers/HKSymbolTable.c src/native/hk_arm64.c src/native/hk_native.c src/native/hk_symbols.c
+HK_PLATFORM_ENGINE_SOURCES = src/core/HKImageScope.c src/engines/HKInlineEngine.c src/engines/HKInlineVtable.c src/engines/HKMemoryEngine.c src/engines/HKMemoryVtable.c src/engines/HKObjCEngine.c src/engines/HKObjCEntryVtable.c src/engines/HKObjCVtable.c src/engines/HKRebindEngine.c src/engines/HKRebindVtable.c src/engines/HKRelocInlineEngine.c src/engines/HKRelocInlineVtable.c src/resolvers/HKChainedFixups.c src/resolvers/HKDyldCachePatches.c src/resolvers/HKExportTrie.c src/resolvers/HKImportSlots.c src/resolvers/HKMachO.c src/resolvers/HKSymbolResolve.c src/resolvers/HKSymbolTable.c src/native/hk_arm64.c src/native/hk_native.c src/native/hk_symbols.c
 HK_PLATFORM_ENGINE_LDFLAGS = $(if $(filter Darwin,$(HOST_OS)),-lobjc)
 MODERN_TOOLCHAIN ?= $(THEOS)/toolchain/modern/linux/iphone
 # Device smokes need a cross clang. SDKBINPATH is only set by the lane
@@ -852,7 +864,7 @@ device-shadow376-smoke:
 .PHONY: device-native-coverage device-static-smoke
 device-native-coverage: device-static-smoke
 device-static-smoke:
-	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(DEVICE_CANONICAL_CLANG) -Wall -Wextra -Werror -O0 -fno-inline -target $(DEVICE_CANONICAL_ARCH)-apple-ios$(DEVICE_CANONICAL_MIN) -isysroot $(DEVICE_CANONICAL_SDK) -I$(CURDIR)/include -I$(CURDIR)/src/core -I$(CURDIR)/src/engines -I$(CURDIR)/src/resolvers -I$(CURDIR)/src/native -lobjc -framework CoreFoundation -o $(THEOS_OBJ_DIR)/device_static_smoke tests/device/device_static_continuation.c src/core/HKArtifactLedger.c src/core/HKIDs.c src/core/HKImageCatalog.c src/core/HKImageScope.c src/core/HKInstalled.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKRuntime.c src/engines/HKInlineEngine.c src/engines/HKInlineVtable.c src/engines/HKMemoryEngine.c src/engines/HKMemoryVtable.c src/engines/HKObjCEngine.c src/engines/HKObjCVtable.c src/engines/HKRebindEngine.c src/engines/HKRebindVtable.c src/engines/HKRelocInlineEngine.c src/engines/HKRelocInlineVtable.c src/engines/HKStaticPool.c src/engines/HKSwiftEngine.c src/resolvers/HKChainedFixups.c src/resolvers/HKDyldCachePatches.c src/resolvers/HKExportTrie.c src/resolvers/HKImportSlots.c src/resolvers/HKMachO.c src/resolvers/HKSymbolResolve.c src/resolvers/HKSymbolTable.c src/native/hk_arm64.c src/native/hk_native.c src/native/hk_symbols.c src/native/hk_swift.c && $(DEVICE_CANONICAL_LDID) -S$(CURDIR)/tests/device/device_smoke.entitlements $(THEOS_OBJ_DIR)/device_static_smoke$(ECHO_END)
+	$(ECHO_NOTHING)mkdir -p $(THEOS_OBJ_DIR) && $(DEVICE_CANONICAL_CLANG) -Wall -Wextra -Werror -O0 -fno-inline -target $(DEVICE_CANONICAL_ARCH)-apple-ios$(DEVICE_CANONICAL_MIN) -isysroot $(DEVICE_CANONICAL_SDK) -I$(CURDIR)/include -I$(CURDIR)/src/core -I$(CURDIR)/src/engines -I$(CURDIR)/src/resolvers -I$(CURDIR)/src/native -lobjc -framework CoreFoundation -o $(THEOS_OBJ_DIR)/device_static_smoke tests/device/device_static_continuation.c src/core/HKArtifactLedger.c src/core/HKIDs.c src/core/HKImageCatalog.c src/core/HKImageScope.c src/core/HKInstalled.c src/core/HKOwnership.c src/core/HKPlan.c src/core/HKReport.c src/core/HKRuntime.c src/engines/HKInlineEngine.c src/engines/HKInlineVtable.c src/engines/HKMemoryEngine.c src/engines/HKMemoryVtable.c src/engines/HKObjCEngine.c src/engines/HKObjCEntryVtable.c src/engines/HKObjCVtable.c src/engines/HKRebindEngine.c src/engines/HKRebindVtable.c src/engines/HKRelocInlineEngine.c src/engines/HKRelocInlineVtable.c src/engines/HKStaticPool.c src/engines/HKSwiftEngine.c src/resolvers/HKChainedFixups.c src/resolvers/HKDyldCachePatches.c src/resolvers/HKExportTrie.c src/resolvers/HKImportSlots.c src/resolvers/HKMachO.c src/resolvers/HKSymbolResolve.c src/resolvers/HKSymbolTable.c src/native/hk_arm64.c src/native/hk_native.c src/native/hk_symbols.c src/native/hk_swift.c && $(DEVICE_CANONICAL_LDID) -S$(CURDIR)/tests/device/device_smoke.entitlements $(THEOS_OBJ_DIR)/device_static_smoke$(ECHO_END)
 
 .PHONY: device-provider-smoke
 device-provider-smoke:

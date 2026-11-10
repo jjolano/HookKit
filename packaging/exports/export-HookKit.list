@@ -8,7 +8,9 @@ _hk_runtime_release
 _hk_runtime_owner_id
 _hk_runtime_enumerate_backends
 _hk_runtime_drain_pending
+_hk_runtime_refresh_images
 _hk_runtime_find_symbol
+_hk_resolve_function_slot
 _hk_report_release
 _hk_plan_create
 _hk_plan_release

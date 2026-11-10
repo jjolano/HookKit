@@ -195,6 +195,16 @@ static void test_generation_bumps_on_add(void) {
     printf("  generation-bumps-on-add: PASS\n");
 }
 
+static void test_contains_header(void) {
+    hk_image_catalog_t *cat = sample_catalog();
+    assert(hk_image_catalog_contains_header(cat, (const void *)0x1000));
+    assert(!hk_image_catalog_contains_header(cat, (const void *)0x9999));
+    assert(!hk_image_catalog_contains_header(NULL, (const void *)0x1000));
+    assert(!hk_image_catalog_contains_header(cat, NULL));
+    hk_image_catalog_destroy(cat);
+    printf("  contains-header: PASS\n");
+}
+
 static void test_path_is_deep_copied(void) {
     // Prove the catalog owns its path copy: mutate the source buffer after
     // adding, then match against the original text. If the catalog had kept
@@ -259,6 +269,7 @@ int main(void) {
     test_explicit_set_union_and_dedup();
     test_early_stop();
     test_generation_bumps_on_add();
+    test_contains_header();
     test_path_is_deep_copied();
     test_null_tolerance();
     test_dyld_population_host_seam();

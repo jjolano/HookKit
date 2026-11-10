@@ -107,6 +107,16 @@ hk_status_t hk_runtime_enumerate_backends(
     hk_backend_enumerator_fn enumerator,
     void *context);
 
+// Explicitly refreshes the runtime's loaded-image catalog from dyld and
+// returns how many images were newly added. HookKit registers no add-image
+// callback: call this from the caller's own dyld notification (or before
+// hk_runtime_drain_pending) when targets may live in images loaded after
+// hk_runtime_create. Duplicate images are not re-added and do not bump the
+// generation. Returns HK_STATUS_UNAVAILABLE on platforms without dyld.
+hk_status_t hk_runtime_refresh_images(
+    hk_runtime_t *runtime,
+    uint32_t *out_added);
+
 // No internal worker thread is created (docs/3.0/ARCHITECTURE.md invariant #7).
 // Deferred work remains queued until the caller invokes this function.
 // Applies queued late-image delta work (Milestone 12) and returns a report of

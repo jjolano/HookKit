@@ -45,6 +45,12 @@ typedef struct {
 // preparation fails cleanly.
 const hk_engine_vtable_t *hk_objc_vtable(void);
 
+// Maps an hk_objc_status_t to the engine prepare result and fills `diag` with
+// the literal message. Shared with the objc-entry wrapper, which performs the
+// same resolution before delegating the entry patch.
+hk_prepare_result_t hk_objc_prepare_result(hk_objc_status_t status,
+                                           hk_prepare_diag_t *diag);
+
 #ifdef __cplusplus
 }
 #endif

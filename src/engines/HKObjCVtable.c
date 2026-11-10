@@ -38,7 +38,7 @@ static hk_engine_capabilities_t objc_describe(void) {
 
 // Every refusal the engine can make, carried through instead of flattened.
 // The messages are literals, as the diag contract requires.
-static hk_prepare_result_t objc_classify(hk_objc_status_t st, hk_prepare_diag_t *diag) {
+hk_prepare_result_t hk_objc_prepare_result(hk_objc_status_t st, hk_prepare_diag_t *diag) {
     diag->error_code = (int64_t)st;
     switch (st) {
         case HK_OBJC_NOT_APPLICABLE:
@@ -81,7 +81,7 @@ static hk_prepare_result_t objc_prepare_one_ctx_status(void *engine_ctx,
         return HK_PREPARE_FAILED;
     }
     hk_objc_status_t st = hk_objc_prepare(&ctx->runtime, &spec->target.objc, plan);
-    hk_prepare_result_t result = objc_classify(st, out_diag);
+    hk_prepare_result_t result = hk_objc_prepare_result(st, out_diag);
     if (result != HK_PREPARE_OK) {
         free(plan);
         return result;

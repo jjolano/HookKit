@@ -109,6 +109,16 @@ hk_objc_status_t hk_objc_prepare(const hk_objc_runtime_t *rt,
     return HK_OBJC_OK;
 }
 
+bool hk_objc_revalidate(const hk_objc_runtime_t *rt,
+                        const hk_objc_plan_t *plan) {
+    if (!runtime_complete(rt) || !plan || !plan->captured) {
+        return false;
+    }
+    void *method = rt->get_instance_method(rt->ctx, plan->cls, plan->sel);
+    return method &&
+           rt->method_get_imp(rt->ctx, method) == plan->original_imp;
+}
+
 hk_mutation_state_t hk_objc_commit(const hk_objc_runtime_t *rt,
                                    const hk_objc_plan_t *plan,
                                    void *replacement,
@@ -127,8 +137,7 @@ hk_mutation_state_t hk_objc_commit(const hk_objc_runtime_t *rt,
     // If someone else replaced it in between, their implementation is the
     // live original -- overwriting it while reporting ours would publish a
     // predecessor that is no longer real.
-    void *method = rt->get_instance_method(rt->ctx, plan->cls, plan->sel);
-    if (!method || rt->method_get_imp(rt->ctx, method) != plan->original_imp) {
+    if (!hk_objc_revalidate(rt, plan)) {
         return HK_MUTATION_NONE;
     }
 

@@ -212,6 +212,11 @@ rebinding, never claim future-image reach without an active future-image
 mechanism, never claim exact-image-scope when the engine actually mutates a
 broader set.
 
+Resolving a function pointer out of a C++ vtable or Swift witness table and
+hooking that implementation through an address target achieves ENTRYPOINT
+reach, not the table's dispatch reach. HookKit reports that honestly; it does
+not write the table and therefore does not claim C++/Swift table dispatch.
+
 ## Process effects and request constraints
 
 ```c
@@ -332,6 +337,17 @@ typedef enum {
 inheritance policy; required-now or deferred availability. Class-method-ness
 is always stated explicitly by the request, never inferred by probing the
 instance class first.
+
+The default request requires `HK_REACH_OBJC_DISPATCH` and resolves to the
+metadata-only `objc` engine. Requiring `HK_REACH_ENTRYPOINT` routes to
+`objc-entry`, which resolves the same class/selector to its current IMP and
+hooks the implementation entry through the relocating engine. That covers
+direct IMP calls that bypass `objc_msgSend`. Dispatch lookup and method
+metadata are unchanged, so the achieved reach is ENTRYPOINT, never
+OBJC_DISPATCH; the dispatch and entry routes own the same target and do not
+chain. Entry mode refuses inherited methods even with
+`ALLOW_INHERITED_OVERRIDE`: patching the ancestor's IMP is shared by every
+subclass, not an override local to the requested class.
 
 **Memory target**: target address or image-relative location; replacement
 bytes; expected bytes; expected-byte mask; size; expected image identity
@@ -556,7 +572,11 @@ typedef struct {
 The current deferred ObjC lifecycle is caller-driven: once its host observes
 the relevant class/load event, it calls `hk_runtime_drain_pending()`. No
 current engine claims future-image reach or registers an automatic callback,
-so `submit` is not used for automatic installation yet.
+so `submit` is not used for automatic installation yet. A host with its own
+dyld add-image callback can call `hk_runtime_refresh_images()` first; it
+adds only images missing from the catalog, bumps the generation only when
+something was added, and returns the count. Refresh and drain remain
+explicit calls, preserving the no-implicit-work invariant.
 
 ```c
 HK_INSTALL_CONTEXT_EARLY_PROCESS
@@ -575,6 +595,7 @@ hk_status_t hk_runtime_create(const hk_runtime_config_t *config, hk_runtime_t **
 void hk_runtime_shutdown(hk_runtime_t *runtime);
 void hk_runtime_release(hk_runtime_t *runtime);
 hk_id_t hk_runtime_owner_id(const hk_runtime_t *runtime);
+hk_status_t hk_runtime_refresh_images(hk_runtime_t *runtime, uint32_t *out_added);
 hk_status_t hk_runtime_drain_pending(hk_runtime_t *runtime, hk_report_t **out_report);
 
 hk_status_t hk_plan_create(hk_runtime_t *runtime, const hk_plan_config_t *config, hk_plan_t **out_plan);
@@ -593,7 +614,24 @@ const hk_installed_hook_t *hk_hook_installed_handle(const hk_hook_t *hook);
 hk_status_t hk_installed_hook_copy_result(const hk_installed_hook_t *installed, hk_hook_result_t *out_result);
 
 void hk_report_release(hk_report_t *report);
+
+// Dispatch-slot resolution. These read a function-pointer slot and return
+// its PAC-stripped implementation; feed that pointer to an address target.
+// The table itself is never written.
+typedef enum {
+    HK_FUNCTION_SLOT_CODE = 0,
+    HK_FUNCTION_SLOT_ASYNC = 1,
+} hk_function_slot_kind_t;
+
+hk_status_t hk_resolve_function_slot(const void *const *slot,
+                                     hk_function_slot_kind_t kind,
+                                     void **out_address);
 ```
+
+The same header provides inline `hk_cxx_vtable_entry()` and
+`hk_swift_witness_entry()` slot-index helpers, plus
+`hk_resolved_entry_spec_init()` to build the entry address spec. Slot readers
+strip PAC and verify executability; they never write the dispatch table.
 
 Active installation data and original slots that live replacements still
 use must survive runtime wrapper release — process-lifetime internal

@@ -128,6 +128,24 @@ static void test_drain_pending_empty_steady_state(void) {
     printf("  drain-pending-empty-steady-state: PASS\n");
 }
 
+static void test_refresh_images_host_behavior(void) {
+    hk_runtime_t *rt = NULL;
+    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
+    uint32_t added = 0xFFFFFFFFu;
+    hk_status_t status = hk_runtime_refresh_images(rt, &added);
+#if defined(__APPLE__)
+    assert(status == HK_STATUS_OK);
+    assert(added == 0);  // all already loaded at creation
+#else
+    assert(status == HK_STATUS_UNAVAILABLE);
+    assert(added == 0);
+#endif
+    assert(hk_runtime_refresh_images(NULL, &added) ==
+           HK_STATUS_INVALID_ARGUMENT);
+    hk_runtime_release(rt);
+    printf("  refresh-images-host-behavior: PASS\n");
+}
+
 static void test_id_generate_monotonic(void) {
     hk_id_t a = hk_id_generate();
     hk_id_t b = hk_id_generate();
@@ -144,6 +162,7 @@ int main(void) {
     test_owner_ids_distinct_but_same_process_nonce();
     test_owner_id_of_null_is_zero();
     test_drain_pending_empty_steady_state();
+    test_refresh_images_host_behavior();
     test_id_generate_monotonic();
     printf("all runtime lifecycle tests passed\n");
     return 0;

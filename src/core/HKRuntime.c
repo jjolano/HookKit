@@ -1051,6 +1051,30 @@ hk_status_t hk_runtime_enumerate_backends(
     return HK_STATUS_OK;
 }
 
+hk_status_t hk_runtime_refresh_images(hk_runtime_t *runtime,
+                                      uint32_t *out_added) {
+    if (out_added) {
+        *out_added = 0;
+    }
+    if (!runtime) {
+        return HK_STATUS_INVALID_ARGUMENT;
+    }
+#if defined(__APPLE__)
+    if (!runtime->catalog) {
+        return HK_STATUS_INVALID_ARGUMENT;
+    }
+    const size_t before = hk_image_catalog_count(runtime->catalog);
+    const bool complete = hk_image_catalog_populate_from_dyld(runtime->catalog);
+    const size_t after = hk_image_catalog_count(runtime->catalog);
+    if (out_added) {
+        *out_added = (uint32_t)(after - before);
+    }
+    return complete ? HK_STATUS_OK : HK_STATUS_INTERNAL_ERROR;
+#else
+    return HK_STATUS_UNAVAILABLE;
+#endif
+}
+
 bool hk_runtime_append_artifacts(hk_runtime_t *runtime,
                                  const hk_artifact_ledger_t *source) {
     if (!runtime || !runtime->artifacts || !source) {
@@ -1255,6 +1279,23 @@ static void hk_runtime_register_platform_engines(hk_runtime_t *runtime) {
         runtime->static_engine.seam_ctx = NULL;  // seams use the process-global pool
         (void)hk_runtime_register_engine_with_context(
             runtime, hk_static_inline_vtable(), &runtime->static_engine);
+
+        // ObjC entry variants reuse the resolution seams above and either the
+        // dynamic or static relocating engine's page/write seams. They are
+        // registered after objc so OBJC_DISPATCH-only requests still take the
+        // metadata route; only requests requiring ENTRYPOINT reach them.
+        runtime->objc_entry_engine.runtime = runtime->objc_engine.runtime;
+        runtime->objc_entry_engine.reloc = runtime->reloc_engine;
+        runtime->objc_entry_engine.inner = hk_reloc_inline_vtable();
+        (void)hk_runtime_register_engine_with_context(
+            runtime, hk_objc_entry_vtable(), &runtime->objc_entry_engine);
+
+        runtime->objc_entry_static_engine.runtime = runtime->objc_engine.runtime;
+        runtime->objc_entry_static_engine.reloc = runtime->static_engine;
+        runtime->objc_entry_static_engine.inner = hk_static_inline_vtable();
+        (void)hk_runtime_register_engine_with_context(
+            runtime, hk_objc_entry_static_vtable(),
+            &runtime->objc_entry_static_engine);
     }
 #endif
 #if defined(HOOKKIT_CANONICAL_3)

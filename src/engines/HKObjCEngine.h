@@ -104,6 +104,13 @@ hk_objc_status_t hk_objc_prepare(const hk_objc_runtime_t *rt,
                                  const hk_objc_target_t *target,
                                  hk_objc_plan_t *out_plan);
 
+// Re-resolves the class/selector and checks that its current IMP still equals
+// the one prepare captured. Returns false for a stale or unusable plan. This
+// is the invariant #3 check shared by the dispatch engine and the entry
+// wrapper; it mutates nothing.
+bool hk_objc_revalidate(const hk_objc_runtime_t *rt,
+                        const hk_objc_plan_t *plan);
+
 // Phase 2. Re-resolves, checks the IMP still matches what prepare captured,
 // then replaces.
 //

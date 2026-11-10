@@ -52,10 +52,14 @@ may have changed.
 
 ## Engines
 
-The runtime includes built-in Objective-C, import-rebinding, memory-patch,
-native inline, relocating inline, and Swift-vtable engines, plus certified
-provider adapters where available. Dobby is excluded from the iOS 9–13 lane;
-the optional Frida Gum provider is packaged separately on modern lanes.
+The runtime includes built-in Objective-C dispatch, Objective-C entry
+(`objc-entry`, for direct IMP calls), import-rebinding, memory-patch, native
+inline, relocating inline, and Swift-vtable engines, plus certified provider
+adapters where available. C++ vtable and Swift witness slots are resolved to
+their implementation with `hk_resolve_function_slot()` and then hooked
+through the relocating entry engine; HookKit does not write those dispatch
+tables. Dobby is excluded from the iOS 9–13 lane; the optional Frida Gum
+provider is packaged separately on modern lanes.
 
 Inline patching needs the process permissions appropriate for executable page
 writes and must normally happen at load time. Function-entry engines report a

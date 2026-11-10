@@ -157,6 +157,7 @@ jobs:
             src/engines/HKMemoryEngine.c \
             src/engines/HKMemoryVtable.c \
             src/engines/HKObjCEngine.c \
+            src/engines/HKObjCEntryVtable.c \
             src/engines/HKObjCVtable.c \
             src/engines/HKRebindEngine.c \
             src/engines/HKRebindVtable.c \

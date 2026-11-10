@@ -17,3 +17,10 @@ enforced by `src/core/HKPlan.c`.
 Automatic routing selects one eligible engine during analysis and commits that
 selection. A caller that implements higher-level retry policy must use the
 per-hook mutation result, never a generic status code, as its safety gate.
+
+The Objective-C entry route (`objc-entry` / `objc-entry-static`) is a composed
+engine: it resolves and revalidates the class/selector, then delegates to the
+relocating engine on the resolved IMP. It declares `NONE` and
+`CALLABLE_CONTINUATION` originals only, never `DIRECT_PREDECESSOR`, and never
+declares an Objective-C metadata mutation. It refuses inherited methods because
+the ancestor IMP is shared by every subclass.

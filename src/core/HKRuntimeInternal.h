@@ -13,6 +13,7 @@
 #include "HKImageCatalog.h"
 #include "../engines/HKInlineVtable.h"
 #include "../engines/HKMemoryVtable.h"
+#include "../engines/HKObjCEntryVtable.h"
 #include "../engines/HKObjCVtable.h"
 #include "../engines/HKProviderVtable.h"
 #include "../engines/HKRebindVtable.h"
@@ -63,6 +64,12 @@ struct hk_runtime {
     // embedded so the registered vtable never points at temporary stack
     // state. Host builds leave it zeroed and tests register their seam.
     hk_objc_engine_ctx_t objc_engine;
+    // Entrypoint variants of the ObjC route. They reuse objc_engine's
+    // resolution seams and the reloc/static contexts' write and page seams,
+    // but no ObjC metadata is changed. Registered after objc_engine so an
+    // OBJC_DISPATCH-only request stays on the metadata engine.
+    hk_objc_entry_engine_ctx_t objc_entry_engine;
+    hk_objc_entry_engine_ctx_t objc_entry_static_engine;
     hk_rebind_engine_ctx_t rebind_engine;
     hk_memory_engine_ctx_t memory_engine;
     hk_inline_engine_ctx_t inline_engine;

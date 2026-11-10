@@ -120,6 +120,209 @@ done:
     return failure ? fail(failure) : 0;
 }
 
+static int hk_entry_original(id self, SEL selector) {
+    (void)self;
+    (void)selector;
+    volatile int value = 7;
+    for (int i = 0; i < 4; i++) {
+        value += 0;
+    }
+    return value;
+}
+
+static int hk_entry_replacement(id self, SEL selector) {
+    (void)self;
+    (void)selector;
+    return 42;
+}
+
+static int run_entrypoint_smoke(void) {
+    Class super_class = objc_getClass("NSObject");
+    Class entry_class = objc_allocateClassPair(
+        super_class, "HKEntryDeviceSmokeObject", 0);
+    SEL selector = sel_registerName("hk_entry_value");
+    if (!super_class || !entry_class || !selector ||
+        !class_addMethod(entry_class, selector, (IMP)hk_entry_original, "i@:")) {
+        return fail("entry class setup");
+    }
+    objc_registerClassPair(entry_class);
+    id object = class_createInstance(entry_class, 0);
+    int (*send_value)(id, SEL) = (int (*)(id, SEL))objc_msgSend;
+    if (!object || send_value(object, selector) != 7) {
+        return fail("entry baseline");
+    }
+
+    hk_runtime_t *runtime = NULL;
+    hk_plan_t *plan = NULL;
+    if (hk_runtime_create(NULL, &runtime) != HK_STATUS_OK ||
+        hk_plan_create(runtime, NULL, &plan) != HK_STATUS_OK) {
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("entry runtime");
+    }
+
+    // The runtime was created after every image loaded, so an explicit
+    // refresh must be idempotent.
+    uint32_t added = 1;
+    if (hk_runtime_refresh_images(runtime, &added) != HK_STATUS_OK || added != 0) {
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("image refresh idempotence");
+    }
+
+    hk_hook_spec_t spec;
+    hk_objc_spec_init_entrypoint(
+        &spec, "device-objc-entry",
+        hk_objc_instance_method(entry_class, selector),
+        (void *)hk_entry_replacement);
+
+    hk_hook_t *hook = NULL;
+    hk_report_t *report = NULL;
+    hk_hook_result_t result;
+    if (hk_plan_add_hook(plan, &spec, &hook) != HK_STATUS_OK ||
+        hk_plan_analyze(plan, NULL) != HK_STATUS_OK ||
+        hk_plan_prepare(plan, NULL) != HK_STATUS_OK ||
+        hk_hook_copy_result(hook, &result) != HK_STATUS_OK) {
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("entry prepare call");
+    }
+    if (result.outcome != HK_OUTCOME_PREPARED ||
+        (result.continuation.kind != HK_CONTINUATION_KIND_DYNAMIC &&
+         result.continuation.kind != HK_CONTINUATION_KIND_STATIC)) {
+        fprintf(stderr,
+                "HookKit ObjC smoke: entry prepare outcome=%d mutation=%d "
+                "engine=%.*s error=%.*s\n",
+                result.outcome, result.mutation,
+                (int)result.diagnostic_engine_id.length,
+                result.diagnostic_engine_id.data ? result.diagnostic_engine_id.data : "",
+                (int)result.error_message.length,
+                result.error_message.data ? result.error_message.data : "");
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("entry prepare");
+    }
+
+    Method method = class_getInstanceMethod(entry_class, selector);
+    if (!method || method_getImplementation(method) != (IMP)hk_entry_original) {
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("entry mutated metadata during prepare");
+    }
+
+    if (hk_plan_commit(plan, &report) != HK_STATUS_OK ||
+        hk_hook_copy_result(hook, &result) != HK_STATUS_OK ||
+        result.outcome != HK_OUTCOME_ACTIVE ||
+        method_getImplementation(method) != (IMP)hk_entry_original ||
+        send_value(object, selector) != 42) {
+        hk_report_release(report);
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("entry commit");
+    }
+
+    // Direct IMP calls bypass objc_msgSend; they must hit the same entry hook.
+    IMP direct = method_getImplementation(method);
+    if (((int (*)(id, SEL))direct)(object, selector) != 42) {
+        hk_report_release(report);
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("direct IMP call");
+    }
+    if (result.continuation.address != 0 &&
+        ((int (*)(id, SEL))result.continuation.address)(object, selector) != 7) {
+        hk_report_release(report);
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("entry continuation");
+    }
+
+    hk_report_release(report);
+    hk_plan_release(plan);
+    hk_runtime_release(runtime);
+    return 0;
+}
+
+static int hk_slot_target(id self, SEL selector) {
+    (void)self;
+    (void)selector;
+    volatile int value = 11;
+    for (int i = 0; i < 4; i++) {
+        value += 0;
+    }
+    return value;
+}
+
+static int hk_slot_replacement(id self, SEL selector) {
+    (void)self;
+    (void)selector;
+    return 77;
+}
+
+// Slot 0 is the conformance descriptor; the requirement helper starts at
+// slot 1. This is the resolver + relocating-entry composition, not a table
+// write.
+static const void *g_witness_table[2] = {
+    (const void *)0x1,
+    (const void *)hk_slot_target,
+};
+
+static int run_slot_entry_smoke(void) {
+    void *implementation = NULL;
+    if (hk_swift_witness_entry(g_witness_table, 0, false, &implementation) !=
+            HK_STATUS_OK ||
+        implementation != (void *)hk_slot_target) {
+        return fail("witness slot resolution");
+    }
+
+    void *direct_slot = (void *)hk_slot_target;
+    if (hk_resolve_function_slot((const void *const *)&direct_slot,
+                                 HK_FUNCTION_SLOT_CODE, &implementation) !=
+            HK_STATUS_OK ||
+        implementation != (void *)hk_slot_target) {
+        return fail("direct slot resolution");
+    }
+
+    hk_hook_spec_t spec;
+    if (!hk_resolved_entry_spec_init(&spec, "device-slot-entry",
+                                     implementation,
+                                     (void *)hk_slot_replacement)) {
+        return fail("slot spec init");
+    }
+
+    hk_runtime_t *runtime = NULL;
+    hk_plan_t *plan = NULL;
+    hk_report_t *report = NULL;
+    hk_hook_t *hook = NULL;
+    hk_hook_result_t result;
+    if (hk_runtime_create(NULL, &runtime) != HK_STATUS_OK ||
+        hk_plan_create(runtime, NULL, &plan) != HK_STATUS_OK ||
+        hk_plan_add_hook(plan, &spec, &hook) != HK_STATUS_OK ||
+        hk_plan_analyze(plan, NULL) != HK_STATUS_OK ||
+        hk_plan_prepare(plan, NULL) != HK_STATUS_OK ||
+        hk_plan_commit(plan, &report) != HK_STATUS_OK ||
+        hk_hook_copy_result(hook, &result) != HK_STATUS_OK ||
+        result.outcome != HK_OUTCOME_ACTIVE ||
+        ((int (*)(id, SEL))implementation)(nil, NULL) != 77) {
+        hk_report_release(report);
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("slot entry hook");
+    }
+    if (result.continuation.address == 0 ||
+        ((int (*)(id, SEL))result.continuation.address)(nil, NULL) != 11) {
+        hk_report_release(report);
+        hk_plan_release(plan);
+        hk_runtime_release(runtime);
+        return fail("slot continuation");
+    }
+
+    hk_report_release(report);
+    hk_plan_release(plan);
+    hk_runtime_release(runtime);
+    return 0;
+}
+
 int main(void) {
     Class super_class = objc_getClass("NSObject");
     if (!super_class) {
@@ -243,6 +446,12 @@ int main(void) {
     }
     puts("HookKit ObjC ownership: PASS (2 chains after teardown, 1 stale-head rejection)");
     if (run_deferred_lifecycle_smoke() != 0) {
+        return 1;
+    }
+    if (run_entrypoint_smoke() != 0) {
+        return 1;
+    }
+    if (run_slot_entry_smoke() != 0) {
         return 1;
     }
     printf("HookKit ObjC smoke: PASS\n");

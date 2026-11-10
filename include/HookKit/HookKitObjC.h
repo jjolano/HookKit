@@ -137,6 +137,31 @@ static inline void hk_objc_spec_init(hk_hook_spec_t *out_spec,
     out_spec->role = HK_OPERATION_MANDATORY;
 }
 
+// Entrypoint variant: resolves the method to its current IMP and hooks that
+// implementation's entry. This covers direct calls that bypass objc_msgSend,
+// at the cost of affecting every selector/class sharing the same IMP. The
+// objc-entry engines claim ENTRYPOINT only -- method metadata and dispatch
+// lookup are unchanged -- so this routes them; the default hk_objc_spec_init
+// still routes the metadata-only engine.
+//
+// Entry mode refuses inherited methods even when the target says
+// ALLOW_INHERITED_OVERRIDE: that policy means "add an override here" for the
+// dispatch engine, while an entry patch would mutate the ancestor's shared
+// IMP for every subclass. Target the ancestor explicitly if that is intended.
+static inline void hk_objc_spec_init_entrypoint(hk_hook_spec_t *out_spec,
+                                                const char *stable_hook_id,
+                                                hk_objc_target_t target,
+                                                void *replacement) {
+    hk_objc_spec_init(out_spec, stable_hook_id, target, replacement);
+    if (!out_spec) {
+        return;
+    }
+    out_spec->required_reach = HK_REACH_ENTRYPOINT;
+    out_spec->preferred_reach = HK_REACH_ENTRYPOINT;
+    out_spec->original_requirement = HK_ORIGINAL_CALLABLE_CONTINUATION;
+    out_spec->continuation_policy = HK_CONTINUATION_ANY;
+}
+
 #ifdef __cplusplus
 }
 #endif

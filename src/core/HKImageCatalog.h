@@ -49,6 +49,11 @@ bool hk_image_catalog_add_entry(hk_image_catalog_t *catalog,
 
 size_t hk_image_catalog_count(const hk_image_catalog_t *catalog);
 
+// True when the catalog already holds an entry with this Mach-O header.
+// Population uses it to stay idempotent across explicit dyld refreshes.
+bool hk_image_catalog_contains_header(const hk_image_catalog_t *catalog,
+                                      const void *header);
+
 // Monotonic counter bumped whenever the image set changes (spec
 // ARCHITECTURE.md invariant #3: a resolution records the generation it was
 // made at, and plan commit/retry revalidates against it. No current engine
@@ -66,9 +71,11 @@ size_t hk_image_catalog_match(const hk_image_catalog_t *catalog,
                               const hk_image_selector_t *selector,
                               hk_image_visit_fn visit, void *ctx);
 
-// Populates the catalog from the current dyld image list. Existing entries are
-// retained, so callers normally invoke this once on a fresh catalog. On Linux
-// the function returns false (the caller can still use synthetic entries).
+// Populates the catalog from the current dyld image list. Idempotent: images
+// already present (matched by Mach-O header) are not re-added and do not bump
+// the generation, so this is also the explicit refresh path after a new image
+// loads. On Linux the function returns false (the caller can still use
+// synthetic entries).
 bool hk_image_catalog_populate_from_dyld(hk_image_catalog_t *catalog);
 
 #ifdef __cplusplus
