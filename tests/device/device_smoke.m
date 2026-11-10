@@ -102,6 +102,21 @@ static BOOL stressDistinctPages(int installed) {
     return YES;
 }
 
+// Automatic routing may select an installed provider, whose trampolines live
+// in that provider's arena. These checks are about HookKit's own relocating
+// allocator, so pin the HookKit group explicitly.
+static HKSubstitutor *nativeSubstitutor(void) {
+    HKSubstitutor *substitutor = [HKSubstitutor new];
+    hookkit_lib_t mask = [HKSubstitutor getAvailableSubstitutorTypes];
+    for (NSDictionary *row in [HKSubstitutor getSubstitutorTypeInfo:mask]) {
+        if ([row[@"id"] isEqualToString:@"HookKit"]) {
+            substitutor.types = (hookkit_lib_t)[row[@"type"] longLongValue];
+            return substitutor;
+        }
+    }
+    return nil;
+}
+
 __attribute__((noinline)) static int dobbyTarget(int x) {
     int result = 0;
     for(int i = 1; i <= x; i++) result += i;
@@ -143,10 +158,14 @@ int main(void) {
         int failures = 0;
         volatile int argument = 10;
 
-        // Automatic routing: the provider path has its own dedicated
-        // device-provider*-smoke coverage.
-        HKSubstitutor *dobby = [HKSubstitutor defaultSubstitutor];
-        hookkit_status_t status = [dobby hookFunction:(void *)dobbyTarget
+        // Both function hooks pin HookKit's relocating route; provider
+        // behavior is covered by the dedicated device-provider*-smoke targets.
+        HKSubstitutor *native = nativeSubstitutor();
+        if (!native) {
+            printf("Native backend: FAIL unavailable\n");
+            return 1;
+        }
+        hookkit_status_t status = [native hookFunction:(void *)dobbyTarget
             withReplacement:(void *)dobbyReplacement outOldPtr:(void **)&dobbyOriginal];
         int dobbyValue = dobbyTarget(argument);
         BOOL dobbyOK = status == HK_OK &&
@@ -155,7 +174,6 @@ int main(void) {
             dobbyOK ? "PASS" : "FAIL", status, dobbyOriginal, dobbyHits, dobbyValue);
         failures += !dobbyOK;
 
-        HKSubstitutor *native = [HKSubstitutor defaultSubstitutor];
         status = [native hookFunction:(void *)nativeTarget
             withReplacement:(void *)nativeReplacement outOldPtr:(void **)&nativeOriginal];
         int nativeValue = nativeTarget(argument);
@@ -185,7 +203,7 @@ int main(void) {
         printf("Entry patch: %s insn=0x%08x\n",
             (entry & 0xFC000000u) == 0x14000000u ? "atomic B" : "16-byte fallback", entry);
 
-        HKSubstitutor *stress = [HKSubstitutor defaultSubstitutor];
+        HKSubstitutor *stress = nativeSubstitutor();
         int installed = 0;
         BOOL stressOK = YES;
 
