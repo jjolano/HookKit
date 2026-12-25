@@ -1,8 +1,8 @@
 // Changing code and live pointers in this process's memory.
 //
 // iOS never executes a writable page, so while a page is being patched nothing
-// on it can run. A thread that does run there faults, whether or not it is in
-// the function being patched. This is why hooks belong at load time.
+// on it can run, whether or not it is the function being patched. All other
+// threads are paused for that long.
 //
 // arm64 only. Elsewhere everything here reports failure.
 
@@ -27,13 +27,15 @@ HK_INTERNAL bool hk_native_range_executable(const void *address, size_t size);
 // one page would undo each other's protection. NONE means nothing was written;
 // UNKNOWN that the bytes may be in place but the page may not be as it was.
 
-// When the kernel will not make the page writable, replaces it with a patched
-// copy, during which the page is briefly not mapped at all.
+// Pauses the other threads meanwhile, and writes nothing if it cannot. A thread
+// stopped inside the bytes being replaced continues in the new ones, which it
+// only survives if they are a single instruction. When the kernel will not make
+// the page writable, replaces it with a patched copy.
 HK_INTERNAL hk_mutation_state_t hk_native_patch_memory(void *target, const void *data,
                                                        size_t size);
 
-// For memory other threads are reading: they see the old pointer or the new
-// one. Never falls back to replacing the page. `slot` must be aligned.
+// For memory other threads are reading: they keep running and see the old pointer
+// or the new one. Never falls back to replacing the page. `slot` must be aligned.
 HK_INTERNAL hk_mutation_state_t hk_native_patch_pointer(void *slot, void *value);
 
 // A writable page for one trampoline of up to `size` bytes, within reach of a B

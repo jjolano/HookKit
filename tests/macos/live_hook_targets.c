@@ -1,6 +1,6 @@
 // Keep live patch targets in a separate image from the test runner. HookKit
-// temporarily removes execute permission from a target page while writing it;
-// sharing that page with the installer would make the test fault by design.
+// temporarily removes execute permission from a target page while writing it and
+// pauses every thread but the installer, whose own code must not be on that page.
 
 __attribute__((visibility("default"), noinline))
 int hk_live_terminal_target(int value) {

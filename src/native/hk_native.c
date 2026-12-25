@@ -100,10 +100,94 @@ bool hk_native_range_executable(const void *address, size_t size) {
     return range_has(address, size, VM_PROT_EXECUTE);
 }
 
+// ---- Other threads ----
+
+// Everything called while other threads are paused. dyld binds a function on its
+// first call and takes a lock to do so, which a paused thread may be holding.
+// Pointers in data are bound when HookKit loads; volatile keeps the compiler
+// from calling the function directly after all.
+static const volatile struct {
+    __typeof__(&task_threads) task_threads;
+    __typeof__(&thread_suspend) thread_suspend;
+    __typeof__(&thread_resume) thread_resume;
+    __typeof__(&mach_port_deallocate) mach_port_deallocate;
+    __typeof__(&vm_allocate) vm_allocate;
+    __typeof__(&vm_deallocate) vm_deallocate;
+    __typeof__(&vm_protect) vm_protect;
+    __typeof__(&vm_remap) vm_remap;
+    __typeof__(&sys_icache_invalidate) flush_code;
+    void *(*copy)(void *, const void *, size_t);
+} bound = {
+    task_threads, thread_suspend, thread_resume, mach_port_deallocate,
+    vm_allocate, vm_deallocate, vm_protect, vm_remap, sys_icache_invalidate, memcpy,
+};
+
+typedef struct {
+    thread_act_array_t items;
+    mach_msg_type_number_t count;
+} thread_list_t;
+
+static bool contains(thread_list_t list, thread_act_t thread) {
+    for (mach_msg_type_number_t i = 0; i < list.count; i++) {
+        if (list.items[i] == thread) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void free_threads(thread_list_t list) {
+    for (mach_msg_type_number_t i = 0; i < list.count; i++) {
+        (void)bound.mach_port_deallocate(mach_task_self(), list.items[i]);
+    }
+    if (list.items) {
+        (void)bound.vm_deallocate(mach_task_self(), (vm_address_t)list.items,
+                                  list.count * sizeof(list.items[0]));
+    }
+}
+
+static void resume_threads(thread_list_t paused, thread_act_t self) {
+    for (mach_msg_type_number_t i = 0; i < paused.count; i++) {
+        if (paused.items[i] != self) {
+            (void)bound.thread_resume(paused.items[i]);
+        }
+    }
+    free_threads(paused);
+}
+
+// Until resume_threads, the caller must not take any lock, which rules out
+// malloc, logging and calling anything that is not in `bound`. False leaves
+// every thread running.
+static bool pause_other_threads(thread_act_t self, thread_list_t *out) {
+    thread_list_t paused = {0};
+    bool found_new = true;
+    // A thread that was still running may have started another one meanwhile.
+    while (found_new) {
+        thread_list_t now = {0};
+        if (bound.task_threads(mach_task_self(), &now.items, &now.count) != KERN_SUCCESS) {
+            resume_threads(paused, self);
+            return false;
+        }
+        found_new = false;
+        // Pausing only fails for a thread that has ended, and so does resuming.
+        for (mach_msg_type_number_t i = 0; i < now.count; i++) {
+            if (now.items[i] != self && !contains(paused, now.items[i]) &&
+                bound.thread_suspend(now.items[i]) == KERN_SUCCESS) {
+                found_new = true;
+            }
+        }
+        free_threads(paused);
+        paused = now;
+    }
+    *out = paused;
+    return true;
+}
+
 // ---- Patching ----
 
 static bool protect(vm_address_t start, vm_size_t size, vm_prot_t protection) {
-    return vm_protect(mach_task_self(), start, size, FALSE, protection) == KERN_SUCCESS;
+    return bound.vm_protect(mach_task_self(), start, size, FALSE, protection) ==
+           KERN_SUCCESS;
 }
 
 // Without VM_PROT_COPY, pages of a signed image cannot become writable at all.
@@ -119,31 +203,45 @@ static bool patchable_range(const void *target, size_t size, page_range_t *out_r
            protection_of(*out_range, out_protection, &uniform) && uniform;
 }
 
-// arm64e under PPL refuses to make some executable pages writable.
+// arm64e under PPL refuses to make some executable pages writable. Not the first
+// choice: it leaves anonymous executable memory in the middle of the image.
 static hk_mutation_state_t replace_pages(page_range_t range, vm_prot_t protection,
                                          void *target, const void *data, size_t size) {
     const mach_port_t task = mach_task_self();
     const vm_size_t length = range.end - range.start;
     vm_address_t copy = 0;
-    if (vm_allocate(task, &copy, length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    if (bound.vm_allocate(task, &copy, length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         return HK_MUTATION_NONE;
     }
-    memcpy((void *)copy, (const void *)range.start, length);
-    memcpy((void *)(copy + ((vm_address_t)target - range.start)), data, size);
+    bound.copy((void *)copy, (const void *)range.start, length);
+    bound.copy((void *)(copy + ((vm_address_t)target - range.start)), data, size);
 
     hk_mutation_state_t mutation = HK_MUTATION_NONE;
     if (protect(copy, length, protection)) {
         vm_address_t destination = range.start;
         vm_prot_t current, maximum;
         // A failure does not say whether the old mapping is still there.
-        mutation = vm_remap(task, &destination, length, 0,
-                            VM_FLAGS_OVERWRITE | VM_FLAGS_FIXED, task, copy, FALSE,
-                            &current, &maximum, VM_INHERIT_NONE) == KERN_SUCCESS
+        mutation = bound.vm_remap(task, &destination, length, 0,
+                                  VM_FLAGS_OVERWRITE | VM_FLAGS_FIXED, task, copy, FALSE,
+                                  &current, &maximum, VM_INHERIT_NONE) == KERN_SUCCESS
             ? HK_MUTATION_COMPLETE : HK_MUTATION_UNKNOWN;
-        sys_icache_invalidate(target, size);
+        // All of the page is new memory, not only the patched bytes.
+        bound.flush_code((void *)range.start, length);
     }
-    vm_deallocate(task, copy, length);
+    (void)bound.vm_deallocate(task, copy, length);
     return mutation;
+}
+
+static hk_mutation_state_t write_pages(page_range_t range, vm_prot_t protection,
+                                       void *target, const void *data, size_t size) {
+    const vm_size_t length = range.end - range.start;
+    if (!make_writable(range.start, length)) {
+        return replace_pages(range, protection, target, data, size);
+    }
+    bound.copy(target, data, size);
+    bound.flush_code(target, size);
+    return protect(range.start, length, protection) ? HK_MUTATION_COMPLETE
+                                                    : HK_MUTATION_UNKNOWN;
 }
 
 hk_mutation_state_t hk_native_patch_memory(void *target, const void *data, size_t size) {
@@ -153,14 +251,18 @@ hk_mutation_state_t hk_native_patch_memory(void *target, const void *data, size_
     if (!patchable_range(target, size, &range, &protection)) {
         return HK_MUTATION_NONE;
     }
-    const vm_size_t length = range.end - range.start;
-    if (!make_writable(range.start, length)) {
-        return replace_pages(range, protection, target, data, size);
+    const thread_act_t self = mach_thread_self();
+    if (self == MACH_PORT_NULL) {
+        return HK_MUTATION_NONE;
     }
-    memcpy(target, data, size);
-    sys_icache_invalidate(target, size);
-    return protect(range.start, length, protection) ? HK_MUTATION_COMPLETE
-                                                    : HK_MUTATION_UNKNOWN;
+    hk_mutation_state_t mutation = HK_MUTATION_NONE;
+    thread_list_t paused;
+    if (pause_other_threads(self, &paused)) {
+        mutation = write_pages(range, protection, target, data, size);
+        resume_threads(paused, self);
+    }
+    (void)mach_port_deallocate(mach_task_self(), self);
+    return mutation;
 }
 
 hk_mutation_state_t hk_native_patch_pointer(void *slot, void *value) {

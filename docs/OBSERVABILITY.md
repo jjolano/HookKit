@@ -131,6 +131,8 @@ times, each in a new process, and all 160 processes passed.
 | Dobby, Gum and ElleKit, also with the trampoline pool used up | Packaged framework |
 | 2.x facade, Shadow 3.7.6 profile, 1.x ABI, 16 hooks at once | Packaged framework |
 | The provider libraries by themselves | Neither |
+| Hooking 32 functions while 3 threads call them (`running-code`) | Source-linked |
+| Pausing threads and routing, standalone probe below | Packaged framework |
 
 There were 101 images. The executable regions went from 17 to 20 for an inline hook
 and stayed at 17 for memory and Objective-C ones.
@@ -138,5 +140,32 @@ and stayed at 17 for memory and Objective-C ones.
 Framework SHA-256:
 `112e3c9fea8d359b70b7f39813ebdb722eda6697f1a70a122202a972f2824874`.
 
-Never run on a device: arm64e, armv7 and armv7s, a kernel that refuses or fails a
-write halfway, and hooking a function while another thread executes it.
+Hooking a function while other threads run it, 2026-12-25 on the same device:
+HookKit's own engine pauses the other threads during the write, as does Gum and
+ElleKit; Dobby does not. A standalone probe (own processes, sources not in the
+repository) ran 3 threads for 20 ms against a hooked function (`target`) or a
+different function on its 16 KB page (`neighbour`):
+
+| Engine | Idle | Neighbour | Target |
+| --- | ---: | ---: | ---: |
+| HookKit (before pausing) | 30/30 | 0/30 | 1/30 |
+| HookKit (pausing) | 10/10 | 10/10 | 10/10 |
+| Dobby | 30/30 | 1/30 | 4/30 |
+| Gum | 30/30 | 30/30 | 30/30 |
+| ElleKit | 30/30 | 30/30 | 30/30 |
+
+The failures were SIGBUS. The probe used the rootless package built from this
+change, SHA-256
+`eaaa4520755ec6637ed7e5c18409a7ebcbd33c4f08a4f7681ec77eab9e8864f7`.
+Pausing cost 52 us per write against 16 us with no other threads and 278 us
+against 46 us with 50. Before the routing change, automatic routing picked Dobby
+for the early-process and main-thread contexts and crashed 10/10 in neighbour
+and target. It now tries Gum, ElleKit and then Dobby; on this device it picked
+Gum in all four contexts and passed 10/10. `running-code` passed 10/10, and once
+more 5/5 after the routing change. On the 3700 system functions the probe
+could resolve, HookKit's own engine prepared none (no trampoline in reach), Gum
+283, ElleKit 220 and Dobby accepted 209.
+
+Never run on a device: arm64e, armv7 and armv7s, and a kernel that refuses or
+fails a write halfway. Hooking a function while another thread executes it has
+been run only as above, not through a committed suite.

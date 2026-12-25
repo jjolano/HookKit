@@ -15,6 +15,8 @@ typedef int mach_port_t;
 typedef int kern_return_t;
 typedef int vm_prot_t;
 typedef unsigned mach_msg_type_number_t;
+typedef mach_port_t thread_act_t;
+typedef thread_act_t *thread_act_array_t;
 typedef struct { vm_prot_t protection; } vm_region_basic_info_data_64_t;
 typedef vm_region_basic_info_data_64_t *vm_region_info_t;
 #define FALSE 0
@@ -42,6 +44,10 @@ typedef vm_region_basic_info_data_64_t *vm_region_info_t;
 #define vm_allocate hk_test_vm_allocate
 #define vm_deallocate hk_test_vm_deallocate
 #define vm_remap hk_test_vm_remap
+#define mach_thread_self hk_test_mach_thread_self
+#define task_threads hk_test_task_threads
+#define thread_suspend hk_test_thread_suspend
+#define thread_resume hk_test_thread_resume
 kern_return_t vm_region_64(mach_port_t, vm_address_t *, vm_size_t *, int,
                            vm_region_info_t, mach_msg_type_number_t *, mach_port_t *);
 kern_return_t mach_port_deallocate(mach_port_t, mach_port_t);
@@ -50,4 +56,8 @@ kern_return_t vm_allocate(mach_port_t, vm_address_t *, vm_size_t, int);
 kern_return_t vm_deallocate(mach_port_t, vm_address_t, vm_size_t);
 kern_return_t vm_remap(mach_port_t, vm_address_t *, vm_size_t, vm_address_t,
                        int, mach_port_t, vm_address_t, int, vm_prot_t *, vm_prot_t *, int);
+thread_act_t mach_thread_self(void);
+kern_return_t task_threads(mach_port_t, thread_act_array_t *, mach_msg_type_number_t *);
+kern_return_t thread_suspend(thread_act_t);
+kern_return_t thread_resume(thread_act_t);
 #endif

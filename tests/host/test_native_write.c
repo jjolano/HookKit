@@ -19,9 +19,53 @@
 
 enum failure { OK, PROBE, RESTORE, ALLOCATE, TEMP_SEAL, REMAP, REMAP_OK };
 static enum failure failure;
+static bool writes_code; // as opposed to a pointer, which pauses nobody
 static unsigned restores, remaps, frees;
 static unsigned restore_failure_call = 1;
 static uintptr_t temporary;
+
+// Thread 1 is the caller. The last one only starts once the others have been
+// listed, as if a thread created it just before being paused.
+enum { SELF = 1, THREADS = 4 };
+static unsigned suspended[THREADS + 1], visible_threads, thread_refs, thread_lists, pauses;
+static unsigned failing_list; // which listing of the threads fails, 0 for none
+static bool no_self;
+
+static void assert_only_caller_runs(void) {
+    for (int i = 1; i <= THREADS; i++) assert(suspended[i] == (i != SELF));
+}
+static void assert_all_run(void) {
+    for (int i = 1; i <= THREADS; i++) assert(suspended[i] == 0);
+    assert(thread_refs == 0 && thread_lists == 0);
+}
+thread_act_t mach_thread_self(void) {
+    if (no_self) return MACH_PORT_NULL;
+    thread_refs++;
+    visible_threads = THREADS - 1;
+    return SELF;
+}
+kern_return_t task_threads(mach_port_t task, thread_act_array_t *list, mach_msg_type_number_t *count) {
+    (void)task;
+    if (failing_list && --failing_list == 0) return KERN_INVALID_ADDRESS;
+    *count = visible_threads;
+    *list = malloc(visible_threads * sizeof(**list));
+    assert(*list);
+    for (unsigned i = 0; i < visible_threads; i++) (*list)[i] = (thread_act_t)i + 1;
+    thread_refs += visible_threads;
+    thread_lists++;
+    visible_threads = THREADS;
+    return KERN_SUCCESS;
+}
+kern_return_t thread_suspend(thread_act_t thread) {
+    assert(thread != SELF);
+    suspended[thread]++; pauses++;
+    return KERN_SUCCESS;
+}
+kern_return_t thread_resume(thread_act_t thread) {
+    assert(suspended[thread]);
+    suspended[thread]--;
+    return KERN_SUCCESS;
+}
 
 kern_return_t vm_region_64(mach_port_t task, vm_address_t *address,
     vm_size_t *size, int flavor, vm_region_info_t info,
@@ -33,11 +77,14 @@ kern_return_t vm_region_64(mach_port_t task, vm_address_t *address,
     return failure == PROBE ? KERN_INVALID_ADDRESS : KERN_SUCCESS;
 }
 kern_return_t mach_port_deallocate(mach_port_t task, mach_port_t port) {
-    (void)task; (void)port; return KERN_SUCCESS;
+    (void)task;
+    if (port != MACH_PORT_NULL) { assert(thread_refs); thread_refs--; }
+    return KERN_SUCCESS;
 }
 kern_return_t vm_protect(mach_port_t task, vm_address_t address, vm_size_t size,
                          int maximum, vm_prot_t protection) {
     (void)task; (void)size; (void)maximum;
+    if (writes_code) assert_only_caller_runs();
     if (protection & VM_PROT_WRITE) {
         if (failure >= ALLOCATE) return KERN_INVALID_ADDRESS;
     } else if (address == temporary) {
@@ -56,8 +103,9 @@ kern_return_t vm_allocate(mach_port_t task, vm_address_t *address, vm_size_t siz
 }
 kern_return_t vm_deallocate(mach_port_t task, vm_address_t address, vm_size_t size) {
     (void)task; (void)size;
-    assert(address == temporary);
-    free((void *)address); temporary = 0;
+    if (address == temporary) temporary = 0;
+    else { assert(thread_lists); thread_lists--; }
+    free((void *)address);
     return KERN_SUCCESS;
 }
 kern_return_t vm_remap(mach_port_t task, vm_address_t *dst, vm_size_t size,
@@ -65,6 +113,7 @@ kern_return_t vm_remap(mach_port_t task, vm_address_t *dst, vm_size_t size,
     int copy, vm_prot_t *cur, vm_prot_t *max, int inherit) {
     (void)task; (void)mask; (void)flags; (void)source_task; (void)copy;
     (void)cur; (void)max; (void)inherit;
+    assert_only_caller_runs();
     remaps++;
     if (failure == REMAP) return KERN_INVALID_ADDRESS;
     memcpy((void *)*dst, (void *)src, size);
@@ -74,7 +123,11 @@ void sys_icache_invalidate(void *address, size_t size) { (void)address; (void)si
 
 static hk_mutation_state_t native_write(void *ctx, uintptr_t dst, const uint8_t *src, size_t size) {
     (void)ctx;
-    return hk_native_patch_memory((void *)dst, src, size);
+    writes_code = true;
+    hk_mutation_state_t mutation = hk_native_patch_memory((void *)dst, src, size);
+    writes_code = false;
+    assert_all_run();
+    return mutation;
 }
 static hk_mutation_state_t native_pointer(void *ctx, uintptr_t dst, uint64_t value) {
     (void)ctx;
@@ -134,6 +187,14 @@ int main(void) {
             hk_artifact_ledger_destroy(ledger);
         }
     }
+    // Threads that cannot all be paused leave the target alone.
+    failure = OK; memcpy(target, body, sizeof(body));
+    for (unsigned attempt = 0; attempt < 3; attempt++) {
+        failing_list = attempt; no_self = attempt == 0;
+        assert(native_write(NULL, (uintptr_t)target, (const uint8_t *)"\1\2\3\4", 4) == HK_MUTATION_NONE);
+        assert(memcmp(target, body, sizeof(body)) == 0);
+    }
+    failing_list = 0; no_self = false;
     // The same real post-store failure must not become NONE in sibling engines.
     failure = RESTORE; restores = 0; memcpy(target, body, sizeof(body));
     hk_inline_plan_t inline_plan;
@@ -151,7 +212,9 @@ int main(void) {
     restores = 0;
     void **slot = (void **)target;
     *slot = NULL;
+    pauses = 0;
     assert(hk_native_patch_pointer(slot, target) == HK_MUTATION_UNKNOWN && *slot == target);
+    assert(pauses == 0);
     failure = ALLOCATE; restores = 0;
     assert(hk_native_patch_pointer(slot, NULL) == HK_MUTATION_NONE && *slot == target);
     // UNKNOWN on either the first or a later rebind slot cannot be flattened
@@ -179,6 +242,6 @@ int main(void) {
         free(plan);
     }
     free(target);
-    puts("native write: real store/restore failure, remap uncertainty, no-store refusal, retention: PASS");
+    puts("native write: real store/restore failure, remap uncertainty, no-store refusal, retention, paused threads: PASS");
     return 0;
 }

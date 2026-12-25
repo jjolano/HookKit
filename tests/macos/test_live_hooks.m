@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,6 +26,42 @@ static hk_mutation_state_t native_write(void *ctx, uintptr_t address,
                          const uint8_t *data, size_t size) {
     (void)ctx;
     return hk_native_patch_memory((void *)address, data, size);
+}
+
+static int (*g_busy_target)(int);
+static bool g_stop;
+static unsigned g_busy_threads;
+
+static void *call_busy_target(void *unused) {
+    assert(g_busy_target(1) == 27);
+    __atomic_add_fetch(&g_busy_threads, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+        assert(g_busy_target(1) == 27);
+    }
+    return unused;
+}
+
+// Writes the bytes that are already there, so only the page protection changes.
+static void test_patching_running_code(void *targets) {
+    g_busy_target = (int (*)(int))dlsym(targets, "hk_live_terminal_target");
+    assert(g_busy_target);
+    void *address = (void *)hk_pac_strip_code((uintptr_t)g_busy_target);
+    pthread_t threads[3];
+    for (unsigned i = 0; i < 3; i++) {
+        assert(pthread_create(&threads[i], NULL, call_busy_target, NULL) == 0);
+    }
+    while (__atomic_load_n(&g_busy_threads, __ATOMIC_ACQUIRE) != 3) {
+    }
+    uint32_t instruction;
+    memcpy(&instruction, address, sizeof(instruction));
+    for (unsigned i = 0; i < 500; i++) {
+        assert(hk_native_patch_memory(address, &instruction, sizeof(instruction)) ==
+               HK_MUTATION_COMPLETE);
+    }
+    __atomic_store_n(&g_stop, true, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 3; i++) {
+        assert(pthread_join(threads[i], NULL) == 0);
+    }
 }
 
 static void test_inline_hooks(void *targets) {
@@ -158,6 +195,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     @autoreleasepool {
+        test_patching_running_code(targets);
         test_inline_hooks(targets);
         test_memory_hook();
         test_objc_hook();

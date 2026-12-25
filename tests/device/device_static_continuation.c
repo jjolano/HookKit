@@ -567,7 +567,58 @@ static void test_concurrent(bool same_page) {
     // Published fixture/continuation pages stay mapped until process exit.
     printf("PASS concurrent targets=%s reader-calls-during-window=%lu fixture-pages=3 simulation=none\n",
            same_page ? "same-idle-page" : "distinct-idle-pages", after - before);
-    puts("GAP scheduler overlap inside individual VM syscalls not proven; executing target page never patched");
+    puts("GAP scheduler overlap inside individual VM syscalls not proven; see running-code for a target page that is executing");
+}
+
+enum { BUSY_FUNCTIONS = 32, BUSY_STRIDE = 64, BUSY_THREADS = 3 };
+
+static void *call_all_busy(void *unused) {
+    (void)unused;
+    __atomic_add_fetch(&workers_ready, 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; !__atomic_load_n(&stop_reader, __ATOMIC_ACQUIRE); i++) {
+        int (*function)(int) =
+            (void *)((uintptr_t)hk_fixture_pages + i % BUSY_FUNCTIONS * BUSY_STRIDE);
+        const int result = function(2);
+        assert(result == 3 || result == 102);
+        __atomic_add_fetch(&reader_calls, 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+// Hooks functions one by one while other threads keep calling all of them. They
+// share a page, so every hook also hits code that is not being hooked.
+static void test_hooking_running_code(void) {
+    const uint32_t code[] = {0x11000400, 0xd503201f, 0xd503201f, 0xd503201f,
+                             0xd65f03c0}; // add w0,w0,#1; nop x3; ret
+    const uintptr_t page = (uintptr_t)hk_fixture_pages;
+    for (unsigned i = 0; i < BUSY_FUNCTIONS; i++) {
+        assert(hk_native_patch_memory((void *)(page + i * BUSY_STRIDE), code, sizeof(code)) ==
+               HK_MUTATION_COMPLETE);
+    }
+    pthread_t threads[BUSY_THREADS];
+    for (unsigned i = 0; i < BUSY_THREADS; i++) {
+        assert(pthread_create(&threads[i], NULL, call_all_busy, NULL) == 0);
+    }
+    while (__atomic_load_n(&workers_ready, __ATOMIC_ACQUIRE) != BUSY_THREADS) sched_yield();
+    hk_runtime_t *runtime = NULL;
+    assert(hk_runtime_create(NULL, &runtime) == HK_STATUS_OK);
+    hk_plan_t *plans[BUSY_FUNCTIONS];
+    for (unsigned i = 0; i < BUSY_FUNCTIONS; i++) {
+        const unsigned long before = __atomic_load_n(&reader_calls, __ATOMIC_ACQUIRE);
+        while (__atomic_load_n(&reader_calls, __ATOMIC_ACQUIRE) == before) sched_yield();
+        const uintptr_t target = page + i * BUSY_STRIDE;
+        hk_hook_t *hook = add_owned_hook(runtime, &plans[i], target, false);
+        assert(hk_plan_prepare(plans[i], NULL) == HK_STATUS_OK);
+        assert(hk_plan_commit(plans[i], NULL) == HK_STATUS_OK);
+        assert(test_result(hook).outcome == HK_OUTCOME_ACTIVE && test_result(hook).verified);
+        assert(((int (*)(int))target)(2) == 102);
+    }
+    __atomic_store_n(&stop_reader, 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < BUSY_THREADS; i++) assert(pthread_join(threads[i], NULL) == 0);
+    for (unsigned i = 0; i < BUSY_FUNCTIONS; i++) hk_plan_release(plans[i]);
+    hk_runtime_release(runtime);
+    printf("PASS hooked %u functions while %u threads called them, calls=%lu\n",
+           BUSY_FUNCTIONS, BUSY_THREADS, reader_calls);
 }
 
 int main(int argc, char **argv) {
@@ -582,6 +633,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[1], "fail-write")) test_injected_failure("write");
         else if (!strcmp(argv[1], "concurrent-distinct")) test_concurrent(false);
         else if (!strcmp(argv[1], "concurrent-same-page")) test_concurrent(true);
+        else if (!strcmp(argv[1], "running-code")) test_hooking_running_code();
         else if (!strcmp(argv[1], "abandoned-reuse")) test_abandoned_reuse();
         else if (!strcmp(argv[1], "stale-cleanup")) test_stale_cleanup();
         else return 2;

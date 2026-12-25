@@ -64,9 +64,13 @@ Dobby is excluded from the iOS 9–13 lane; the optional Frida Gum provider is
 packaged separately on modern lanes.
 
 Inline patching needs the process permissions appropriate for executable page
-writes and must normally happen at load time. Function-entry engines report a
-clean refusal when they can prove they have not changed a target; inspect the
-per-hook mutation state rather than inferring it from a generic error.
+writes. HookKit's own engines pause the process's other threads while they write,
+so the target may be running. Automatic routing tries Gum, ElleKit and then
+Dobby. Dobby does not pause other threads and faults one running on the page it
+writes, so without Gum or ElleKit it is only safe at load time, before other
+threads run code near the target. Function-entry engines report a clean
+refusal when they can prove they have not changed a target; inspect the per-hook
+mutation state rather than inferring it from a generic error.
 
 ## Headers
 

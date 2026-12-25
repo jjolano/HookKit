@@ -5,7 +5,7 @@ obj=${1:?usage: bash tools/run-native-coverage.sh BUILD_OBJECT_DIR [mobile@host]
 host=${2:-mobile@10.0.1.160}
 modes=("${@:3}")
 if [[ ${#modes[@]} == 0 ]]; then
-    modes=(baseline exhaust-fallback exhaust-static fail-alloc fail-seal fail-write abandoned-reuse stale-cleanup concurrent-distinct concurrent-same-page)
+    modes=(baseline exhaust-fallback exhaust-static fail-alloc fail-seal fail-write abandoned-reuse stale-cleanup concurrent-distinct concurrent-same-page running-code)
 fi
 ssh_command=(ssh -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes)
 if [[ -n ${SSHPASS:-} ]]; then
