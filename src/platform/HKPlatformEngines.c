@@ -93,14 +93,11 @@ static void add_arm64_engines(hk_runtime_t *runtime, struct hk_platform *platfor
     add(runtime, &hk_memory_engine, &platform->memory);
 
 #if defined(HK_ARM64_PROVIDERS)
-    // Dobby is last of the providers: its relocator writes a page with execute
-    // permission removed, so it faults any thread running code on that page.
-    // Measured on device, Gum and ElleKit do not. HookKit's own engines stay
-    // after the providers: routing picks an engine during analysis and does
-    // not fall back, and theirs is the trampoline a target may not reach.
+    // Providers that pause other threads during a code write. Measured on
+    // device: Gum and ElleKit do. Dobby is registered below the built-ins
+    // because it does not, and crashes a thread running on the written page.
     add_provider(runtime, &platform->gum, &hk_provider_gum, hk_platform_gum);
     add_provider(runtime, &platform->ellekit, &hk_provider_ellekit, hk_platform_ellekit);
-    add_provider(runtime, &platform->dobby, &hk_provider_dobby, hk_platform_dobby);
 #endif
 
     platform->terminal = (hk_inline_engine_ctx_t){
@@ -127,6 +124,10 @@ static void add_arm64_engines(hk_runtime_t *runtime, struct hk_platform *platfor
         .runtime = &hk_platform_objc, .reloc = &platform->relocating_static,
     };
     add(runtime, &hk_objc_entry_static_engine, &platform->objc_entry_static);
+
+#if defined(HK_ARM64_PROVIDERS)
+    add_provider(runtime, &platform->dobby, &hk_provider_dobby, hk_platform_dobby);
+#endif
 }
 
 hk_status_t hk_platform_attach(hk_runtime_t *runtime) {

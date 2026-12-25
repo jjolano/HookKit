@@ -154,20 +154,38 @@ different function on its 16 KB page (`neighbour`):
 | Gum | 30/30 | 30/30 | 30/30 |
 | ElleKit | 30/30 | 30/30 | 30/30 |
 
-The failures were SIGBUS. The probe used the rootless package built from this
-change, SHA-256
+The failures were SIGBUS. The thread probe used the rootless package with
+pausing and the order Gum, ElleKit, Dobby, SHA-256
 `eaaa4520755ec6637ed7e5c18409a7ebcbd33c4f08a4f7681ec77eab9e8864f7`.
 Pausing cost 52 us per write against 16 us with no other threads and 278 us
 against 46 us with 50. Before the routing change, automatic routing picked Dobby
 for the early-process and main-thread contexts: early-process crashed 10/10 in
 neighbour and target, and main-thread crashed 10/10 in target and 9/10 in
-neighbour (one run survived). It now tries Gum, ElleKit, then Dobby and its own
-engines; on this device it picked Gum in all four contexts and passed 10/10.
-Without Gum or ElleKit, Dobby is still chosen before HookKit's own engines, so
-only the load-time rule applies there. `running-code` passed 10/10 in a new
-process, and once more 5/5 after the routing change. On the 3700 system
-functions the probe could resolve, HookKit's own engine prepared none (no
-trampoline in reach), Gum 283, ElleKit 220 and Dobby accepted 209.
+neighbour (one run survived). It now tries Gum and ElleKit, then HookKit's own
+engines, and Dobby after them; on this device it picked Gum in all four contexts
+and passed 10/10. `running-code` passed 10/10 in a new process, and once more 5/5
+after the routing change. On the 3700 system functions the probe could resolve,
+HookKit's own engine prepared none (no trampoline in reach), Gum 283, ElleKit
+220 and Dobby accepted 209.
+
+With Dobby moved after the built-in engines, the final rootless package
+(SHA-256
+`83520390084152c0eb90c6396c6dd39de8364786c8718c9b4c2dcd6ca25f7ed9`) was verified
+on the device. The runtime engine order was `objc`, `fishhook`, `memory`,
+`provider-gum`, `provider-ellekit`, `inline-terminal`, `inline-relocating`,
+`inline-static`, `objc-entry`, `objc-entry-static`, `provider-dobby`,
+`provider-substitute`. Default routing selected `provider-gum`; restricting the
+runtime to `HookKit,dobby` selected and committed `inline-relocating`, with the
+original callable. `device_provider_lifecycle` passed its new order check and
+all three providers (Dobby, Gum, ElleKit). Shadow 4.0.0's suite with the
+installed framework (SHA-256
+`4f29478222e55b9fececd24f1a270d3068c8d7ab7c960f09cfcfb490b10bc8ca`) and with
+this final one both gave `203 passed, 0 failed, 126 skipped, 3 unsupported`;
+three runs used the final framework, and the installed one was restored with the
+same hash and owner. The final rootless package was then installed on the device
+as `me.jjolano.fmwk.hookkit 3.0.5-1`; the installed framework has SHA-256
+`83520390084152c0eb90c6396c6dd39de8364786c8718c9b4c2dcd6ca25f7ed9` (`root:wheel
+775`).
 
 Never run on a device: arm64e, armv7 and armv7s, and a kernel that refuses or
 fails a write halfway. Hooking a function while another thread executes it is

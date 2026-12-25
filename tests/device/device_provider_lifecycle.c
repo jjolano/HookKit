@@ -234,6 +234,55 @@ static int test_provider(const char *engine_id, int_function_t target,
     return 0;
 }
 
+static bool engine_id_is(const hk_registered_engine_t *engine, const char *id) {
+    return strcmp(engine->engine->capabilities.engine_id, id) == 0;
+}
+
+static int test_route_order(void) {
+    hk_runtime_t *runtime = NULL;
+    CHECK("order", "runtime create", hk_runtime_create(NULL, &runtime) == HK_STATUS_OK);
+    int builtin_last = -1, dobby = -1, gum = -1, ellekit = -1;
+    for (size_t i = 0; i < runtime->engine_count; i++) {
+        const hk_registered_engine_t *engine = &runtime->engines[i];
+        if (engine_id_is(engine, "provider-dobby")) dobby = (int)i;
+        else if (engine_id_is(engine, "provider-gum")) gum = (int)i;
+        else if (engine_id_is(engine, "provider-ellekit")) ellekit = (int)i;
+        else if (strncmp(engine->engine->capabilities.engine_id, "inline-", 7) == 0 ||
+                 strncmp(engine->engine->capabilities.engine_id, "objc-entry", 10) == 0) {
+            builtin_last = (int)i;
+        }
+    }
+    if (dobby >= 0) {
+        CHECK("order", "built-ins registered", builtin_last >= 0);
+        CHECK("order", "built-ins before Dobby", builtin_last < dobby);
+        if (gum >= 0) CHECK("order", "Gum before Dobby", gum < dobby);
+        if (ellekit >= 0) CHECK("order", "ElleKit before Dobby", ellekit < dobby);
+    }
+    hk_runtime_release(runtime);
+
+    // With only HookKit and Dobby allowed, routing must pick the built-in.
+    CHECK("order", "restricted runtime",
+          hk_runtime_create_with_backend_override(NULL, "HookKit,dobby", &runtime) ==
+              HK_STATUS_OK);
+    hk_plan_t *plan = NULL;
+    hk_hook_t *hook = NULL;
+    hk_hook_result_t result;
+    CHECK("order", "plan create", hk_plan_create(runtime, NULL, &plan) == HK_STATUS_OK);
+    hk_hook_spec_t spec;
+    CHECK("order", "spec init", device_test_address_spec(
+          &spec, "order", (void *)dobby_target, (void *)dobby_replacement));
+    CHECK("order", "add hook", hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
+    CHECK("order", "analyze", hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
+    CHECK("order", "analyze result",
+          hk_hook_copy_result(hook, &result) == HK_STATUS_OK &&
+              result.outcome == HK_OUTCOME_ANALYZED &&
+              text_is(result.diagnostic_engine_id, "inline-relocating"));
+    hk_plan_release(plan);
+    hk_runtime_release(runtime);
+    printf("HookKit HK provider order: PASS\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "dynamic-fallback") == 0) {
         return test_provider("provider-ellekit", ellekit_target,
@@ -245,6 +294,9 @@ int main(int argc, char **argv) {
     }
     if (argc != 1) {
         fprintf(stderr, "usage: %s [dynamic-fallback]\n", argv[0]);
+        return 1;
+    }
+    if (test_route_order() != 0) {
         return 1;
     }
     if (test_provider("provider-dobby", dobby_target, dobby_replacement, 8, 43,
