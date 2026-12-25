@@ -249,8 +249,31 @@ static void test_prepared_competing_plans_fail_closed(void) {
     printf("  prepared-competing-plans-fail-closed: PASS\n");
 }
 
+static void test_ownership_growth_preserves_heads(void) {
+    enum { target_count = 100 };
+    hk_ownership_lock();
+    for (unsigned i = 0; i < target_count; i++) {
+        hk_ownership_state_t state;
+        const uint8_t key[] = {0, (uint8_t)i, 0};
+        hk_ownership_lookup_locked(key, sizeof(key), &state);
+        assert(!state.present);
+        assert(hk_ownership_record_locked(&state, key, sizeof(key), "engine",
+                                          (void *)(uintptr_t)(i + 1)));
+    }
+    for (unsigned i = 0; i < target_count; i++) {
+        hk_ownership_state_t state;
+        const uint8_t key[] = {0, (uint8_t)i, 0};
+        hk_ownership_lookup_locked(key, sizeof(key), &state);
+        assert(state.present && state.head_replacement == (void *)(uintptr_t)(i + 1));
+    }
+    hk_ownership_unlock();
+    hk_ownership_reset_for_testing();
+    printf("  ownership-growth-preserves-heads: PASS\n");
+}
+
 int main(void) {
     test_same_target_chains_after_runtime_release();
+    test_ownership_growth_preserves_heads();
     test_non_chainable_engine_reports_conflict();
     test_stale_predecessor_writes_nothing();
     test_prepared_competing_plans_fail_closed();

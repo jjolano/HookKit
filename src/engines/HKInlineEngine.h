@@ -120,6 +120,9 @@ hk_inline_status_t hk_inline_prepare(uintptr_t target, uintptr_t replacement,
                                      size_t expected_size,
                                      hk_inline_plan_t *out_plan);
 
+// True while the entry still holds what prepare captured. Mutates nothing.
+bool hk_inline_revalidate(const hk_inline_plan_t *plan);
+
 // Phase 2. Revalidates the target against what prepare captured (invariant
 // #3), then writes.
 //

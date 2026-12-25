@@ -6,6 +6,14 @@ enforced by `src/core/HKPlan.c`.
 - Analysis is read-only.
 - Preparation may reserve resources but never mutates the requested target.
   Every successful preparation has exactly one `release_prepared` call.
+- `revalidate_one_ctx` re-reads the target without writing and reports whether
+  it still holds what preparation captured. The core calls it for every
+  mandatory member before a domain's first write, and refuses the whole domain
+  if one changed. Commit still makes the same check before its own write. Leave
+  it NULL only when preparation captures nothing that can go stale.
+- Commit publishes the original with `hk_artifact_sink_publish_original` before
+  its first write. That fills the cell the replacement reads; the core clears it
+  again after `HK_MUTATION_NONE`.
 - Commit reports the real mutation state: `HK_MUTATION_NONE`, `COMPLETE`,
   `PARTIAL`, or `UNKNOWN`.
 - Another route may be tried only after `HK_MUTATION_NONE`. `PARTIAL` and

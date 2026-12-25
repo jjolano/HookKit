@@ -9,6 +9,7 @@
 // directly -- analyze/prepare/commit do.
 
 #include <assert.h>
+#include "domain_recheck.h"
 #include "test_harness.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,8 +70,11 @@ static void test_local_method_full_lifecycle(void) {
                                     HK_OBJC_INSTANCE_METHOD,
                                     HK_OBJC_LOCAL_METHOD_ONLY,
                                     (void *)imp_replacement);
+    spec.original_requirement = HK_ORIGINAL_DIRECT_PREDECESSOR;
     hk_hook_t *hook = NULL;
     assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
+    w.rt.watch_cell = &hook->installation->slot.original;
+    w.rt.cell_was_set_at_replace = false;
 
     assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
     assert(hook->matched_engine == hk_objc_vtable());  // routed on the ObjC target kind
@@ -90,6 +94,8 @@ static void test_local_method_full_lifecycle(void) {
     assert(hook->result.outcome == HK_OUTCOME_ACTIVE);
     assert(imp_on(&w.child, "bar") == (void *)imp_replacement);
     assert(w.rt.replace_calls == 1);
+    assert(w.rt.cell_was_set_at_replace);
+    assert(hk_original_slot_load(hk_hook_original_slot(hook)) == (void *)imp_child_bar);
 
     hk_artifact_snapshot_t *snap = NULL;
     assert(hk_report_copy_artifacts(report, &snap) == HK_STATUS_OK);
@@ -639,7 +645,24 @@ static void test_refusals_carry_distinct_diagnostics(void) {
     printf("  refusals-carry-distinct-diagnostics: PASS\n");
 }
 
+static void test_changed_imp_stops_its_domain(void) {
+    world_t w; world_init(&w);
+    hk_objc_engine_ctx_t ectx = engine_ctx_for(&w.rt);
+    hk_runtime_t *rt = NULL;
+    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
+    assert(hk_runtime_register_engine_with_context(rt, hk_objc_vtable(), &ectx));
+    check_domain_recheck(rt, objc_spec("hook.domain", &w.child, "bar",
+                                       HK_OBJC_INSTANCE_METHOD,
+                                       HK_OBJC_LOCAL_METHOD_ONLY,
+                                       (void *)imp_replacement),
+                         &w.child.methods[0].imp);
+    assert(w.rt.replace_calls == 1);
+    hk_runtime_release(rt);
+    printf("  changed-imp-stops-its-domain: PASS\n");
+}
+
 int main(void) {
+    RUN_TEST(test_changed_imp_stops_its_domain);
     RUN_TEST(test_local_method_full_lifecycle);
     RUN_TEST(test_class_method_through_the_lifecycle);
     RUN_TEST(test_inherited_override_reports_irreversible);

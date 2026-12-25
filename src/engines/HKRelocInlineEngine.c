@@ -45,9 +45,8 @@ static hk_reloc_status_t reloc_prepare(uintptr_t target, uintptr_t replacement,
         return HK_RELOC_MISALIGNED;
     }
 
-    // The page comes first because the entry patch's SIZE depends on where it
-    // landed: a thunk within a B's reach makes the patch 4 bytes, otherwise it
-    // has to be the 16-byte form. Nothing about the target is touched here.
+    // A page is always needed for the original. Its placement determines
+    // whether a thunk can provide an atomic patch when the replacement is far.
     hk_artifact_mapping_t mapping = {0};
     const uintptr_t page = alloc(seam_ctx, HK_RELOC_PAGE_BYTES, target, &mapping);
     if (page == 0 || (page & 3u) != 0 ||
@@ -63,22 +62,25 @@ static hk_reloc_status_t reloc_prepare(uintptr_t target, uintptr_t replacement,
     const uintptr_t thunk_addr = page;
     const uintptr_t body_addr = page + HK_RELOC_THUNK_BYTES;
 
-    // Prefer branching at the thunk: 4 bytes is one aligned store, and
-    // therefore atomic against a thread entering the function mid-patch.
-    // Falling back to the 16-byte form is honest, not silent -- the plan says
-    // which happened.
+    // Prefer the replacement directly when it fits in one atomic store.
+    // Otherwise use a nearby thunk, or report the non-atomic far patch.
     size_t patch_size = overwrite_size;
     uintptr_t branch_dest = 0;
+    bool use_thunk = false;
     if (continuation_only) {
         out_plan->atomic_entry_patch = false;
+    } else if (hk_arm64_branch_size(target, replacement) == 4) {
+        patch_size = 4;
+        branch_dest = replacement;
+        out_plan->atomic_entry_patch = true;
     } else if (hk_arm64_branch_size(target, thunk_addr) == 4) {
         patch_size = 4;
         branch_dest = thunk_addr;
+        use_thunk = true;
         out_plan->atomic_entry_patch = true;
     } else {
         patch_size = hk_arm64_branch_size(target, replacement);
         branch_dest = replacement;
-        out_plan->atomic_entry_patch = (patch_size == 4);
     }
     if (patch_size == 0 || patch_size > HK_RELOC_MAX_PATCH) {
         return reloc_release_and_fail(free_page, seam_ctx, page, HK_RELOC_INVALID_ARGUMENT);
@@ -141,9 +143,8 @@ static hk_reloc_status_t reloc_prepare(uintptr_t target, uintptr_t replacement,
 
     // The page is still writable at this point; publishing it is the seam's
     // job, not a store this engine performs.
-    if (!continuation_only) {
-        // The thunk: an absolute jump to the replacement, so a 4-byte B at
-        // the entry can reach an arbitrarily distant replacement.
+    if (use_thunk) {
+        // The thunk reaches a replacement too far from the entry for a B.
         uint8_t thunk[HK_RELOC_THUNK_BYTES];
         memset(thunk, 0, sizeof(thunk));
         const size_t thunk_len = hk_arm64_emit_branch(
@@ -182,8 +183,7 @@ static hk_reloc_status_t reloc_prepare(uintptr_t target, uintptr_t replacement,
     out_plan->mapping.struct_version = HK_ABI_VERSION_3_0;
     out_plan->mapping.mapping_id = hk_id_generate();
     out_plan->mapping.protection = (hk_vm_protection_t){.read = true, .execute = true};
-    // The ORIGINAL is the body, not the page: a caller invoking the page front
-    // would hit the thunk and land back on the replacement, which is a loop.
+    // The original always starts at the body, after the reserved thunk space.
     out_plan->original_entry = body_addr;
     out_plan->patch_size = patch_size;
     out_plan->displaced_count = displaced;
@@ -271,6 +271,12 @@ void hk_reloc_describe_continuation(const hk_reloc_plan_t *plan,
     out_info->fully_inspected = true;
 }
 
+bool hk_reloc_revalidate(const hk_reloc_plan_t *plan) {
+    return plan && plan->captured && !plan->activated && plan->address != 0 &&
+           memcmp((const void *)plan->address, plan->original,
+                  plan->patch_size) == 0;
+}
+
 hk_mutation_state_t hk_reloc_commit(hk_reloc_plan_t *plan,
                                     hk_reloc_write_fn write, void *write_ctx,
                                     hk_reloc_free_fn free_page, void *seam_ctx,
@@ -285,7 +291,7 @@ hk_mutation_state_t hk_reloc_commit(hk_reloc_plan_t *plan,
     // patched it -- refuse rather than overwrite a live hook and report an
     // original that is already stale.
     hk_mutation_state_t mutation = HK_MUTATION_NONE;
-    if (memcmp((const void *)plan->address, plan->original, plan->patch_size) == 0) {
+    if (hk_reloc_revalidate(plan)) {
         mutation = write(write_ctx, plan->address, plan->patch, plan->patch_size);
     }
     if (mutation == HK_MUTATION_NONE) {

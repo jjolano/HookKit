@@ -176,8 +176,9 @@ static void test_pointer_views_are_owned(void) {
     hk_artifact_snapshot_t *verified = NULL;
     assert(hk_artifact_snapshot_from_ledger(ledger, &verified) == HK_STATUS_OK);
     assert(hk_artifact_ledger_mark_compensated(ledger, 0, 1));
-    hk_report_t *report = hk_report_create(NULL, 0, ledger);
+    hk_report_t *report = hk_report_create(0);
     assert(report);
+    report->artifacts = ledger;
     hk_artifact_snapshot_t *compensated = NULL;
     assert(hk_report_copy_artifacts(report, &compensated) == HK_STATUS_OK);
     hk_report_release(report);
@@ -270,7 +271,7 @@ static void test_report_copy_artifacts_empty(void) {
     // A real report (from the internal constructor) carries an empty ledger
     // until the commit path populates it -- prove the public read path
     // reaches it and returns a valid empty snapshot, and its arg checks.
-    hk_report_t *report = hk_report_create(NULL, 0, NULL);
+    hk_report_t *report = hk_report_create(0);
     assert(report != NULL);
 
     hk_artifact_snapshot_t *snap = NULL;
@@ -366,12 +367,9 @@ static void test_payload_view_boundaries(void) {
         assert(hk_artifact_ledger_append(ledger, &a));
         assert(a.original_bytes.inline_bytes.data == &borrowed); // input untouched
     }
-    hk_artifact_ledger_t *copy = hk_artifact_ledger_create();
-    assert(copy && hk_artifact_ledger_append_ledger(copy, ledger));
-    hk_artifact_ledger_destroy(ledger);
     hk_artifact_snapshot_t *snap = NULL;
-    assert(hk_artifact_snapshot_from_ledger(copy, &snap) == HK_STATUS_OK);
-    hk_artifact_ledger_destroy(copy);
+    assert(hk_artifact_snapshot_from_ledger(ledger, &snap) == HK_STATUS_OK);
+    hk_artifact_ledger_destroy(ledger);
     for (size_t i = 0; i < 2; i++) {
         hk_artifact_t out;
         assert(hk_artifact_snapshot_copy_at(snap, i, &out) == HK_STATUS_OK);

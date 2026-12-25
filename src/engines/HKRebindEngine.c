@@ -983,6 +983,35 @@ static void record_artifact(hk_artifact_sink_t *sink, const hk_rebind_site_t *si
     (void)hk_artifact_sink_record(sink, &a);
 }
 
+static bool rebind_predecessor_matches(const hk_rebind_plan_t *plan,
+                                       const hk_artifact_sink_t *expected) {
+    if (!expected || !expected->require_predecessor_match) {
+        return true;
+    }
+    const uint64_t predecessor =
+        (uint64_t)(uintptr_t)expected->required_predecessor;
+    for (uint32_t i = 0; i < plan->count; i++) {
+        if (plan->sites[i].callable_original != predecessor) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hk_rebind_revalidate(const hk_rebind_plan_t *plan,
+                          const hk_artifact_sink_t *expected) {
+    if (!plan || !rebind_predecessor_matches(plan, expected)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < plan->count; i++) {
+        if (hk_rebind_read_slot(plan->sites[i].address) !=
+            plan->sites[i].original) {
+            return false;
+        }
+    }
+    return true;
+}
+
 hk_mutation_state_t hk_rebind_commit(const hk_rebind_target_t *target,
                                      const hk_rebind_plan_t *plan,
                                      uint64_t replacement,
@@ -1003,14 +1032,8 @@ hk_mutation_state_t hk_rebind_commit(const hk_rebind_target_t *target,
         }
     }
 
-    if (sink && sink->require_predecessor_match) {
-        const uint64_t predecessor =
-            (uint64_t)(uintptr_t)sink->required_predecessor;
-        for (uint32_t i = 0; i < plan->count; i++) {
-            if (plan->sites[i].callable_original != predecessor) {
-                return HK_MUTATION_NONE;
-            }
-        }
+    if (!rebind_predecessor_matches(plan, sink)) {
+        return HK_MUTATION_NONE;
     }
 
     uint32_t written = 0;

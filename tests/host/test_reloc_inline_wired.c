@@ -9,6 +9,7 @@
 // unreachable. These tests pin the behaviour that replaced it.
 
 #include <assert.h>
+#include "domain_recheck.h"
 #include "test_harness.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@ typedef struct {
     bool refuse_write;
     bool corrupt_write;
     hk_mutation_state_t write_failure;
+    const hk_original_slot_t *slot;  // when set, must be filled before the store
 } seam_t;
 
 static uintptr_t seam_alloc(void *ctx, size_t size, uintptr_t near,
@@ -51,6 +53,9 @@ static bool seam_seal(void *ctx, uintptr_t page, size_t size) {
 }
 static hk_mutation_state_t seam_write(void *ctx, uintptr_t address, const uint8_t *data, size_t size) {
     seam_t *s = ctx; s->write_calls++;
+    if (s->slot) {
+        assert(hk_original_slot_load(s->slot) == s->page + HK_RELOC_THUNK_BYTES);
+    }
     if (s->refuse_write) return HK_MUTATION_NONE;
     memcpy((void *)address, data, size);
     if (s->corrupt_write) ((uint8_t *)address)[0] ^= 1;
@@ -123,6 +128,8 @@ static void test_full_lifecycle_installs_and_reports(bool refuse_write) {
                                        HK_ORIGINAL_CALLABLE_CONTINUATION);
     hk_hook_t *hook = NULL;
     assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
+    s.slot = hk_hook_original_slot(hook);
+    assert(s.slot && hk_original_slot_load(s.slot) == NULL);
     assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
     assert(hook->matched_engine == hk_reloc_inline_vtable());
     assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
@@ -148,6 +155,7 @@ static void test_full_lifecycle_installs_and_reports(bool refuse_write) {
     if (refuse_write) {
         assert(hook->result.outcome == HK_OUTCOME_FAILED_SAFE && hook->result.mutation == HK_MUTATION_NONE);
         assert(s.free_calls == 1 && !s.page && fn[0] == A64_NOP);
+        assert(hk_original_slot_load(s.slot) == NULL);  // backing was reclaimed
         assert(hook->result.continuation.kind == HK_CONTINUATION_KIND_NONE);
         assert(hook->result.continuation.address == 0 && hook->result.continuation.mapping_size == 0);
         assert(!hook->result.continuation.executable_memory_allocated);
@@ -595,7 +603,7 @@ static void test_prepared_storage_lifetime(void) {
         assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
         assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
         assert(s.alloc_calls == 1 && s.seal_calls == 1 && s.free_calls == 0);
-        assert(hk_hook_original_slot(hook) == NULL);
+        assert(hk_original_slot_load(hk_hook_original_slot(hook)) == NULL);
         if (mode == 1) fn[0] = A64_RET;
         if (mode == 2) {
             if (!rt->catalog) rt->catalog = owned_catalog = hk_image_catalog_create();
@@ -635,7 +643,27 @@ static void test_prepared_storage_lifetime(void) {
     puts("  prepared-storage-lifetime: PASS");
 }
 
+static void test_changed_entry_stops_its_domain(void) {
+    const uint32_t body[] = {A64_NOP, A64_NOP, A64_NOP, A64_NOP, A64_RET};
+    uint32_t *fn = make_fn(body, 5);
+    seam_t s; memset(&s, 0, sizeof(s));
+    hk_reloc_engine_ctx_t ectx = reloc_ctx(&s);
+    hk_runtime_t *rt = NULL;
+    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
+    assert(hk_runtime_register_engine_with_context(rt, hk_reloc_inline_vtable(), &ectx));
+    check_domain_recheck(rt, address_spec("h.domain", (uintptr_t)fn,
+                                          (void *)((uintptr_t)fn + 0x1000),
+                                          HK_ORIGINAL_CALLABLE_CONTINUATION), fn);
+    // The refused plan's trampoline was reclaimed; the installed one was not.
+    assert(s.alloc_calls == 2 && s.free_calls == 1 && s.write_calls == 1);
+    hk_runtime_release(rt);
+    free(s.page);
+    free(fn);
+    printf("  changed-entry-stops-its-domain: PASS\n");
+}
+
 int main(void) {
+    RUN_TEST(test_changed_entry_stops_its_domain);
     hk_ownership_reset_for_testing();
     test_full_lifecycle_installs_and_reports(false);
     hk_ownership_reset_for_testing();

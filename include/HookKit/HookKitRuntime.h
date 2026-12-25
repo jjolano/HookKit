@@ -107,12 +107,15 @@ hk_status_t hk_runtime_enumerate_backends(
     hk_backend_enumerator_fn enumerator,
     void *context);
 
-// Explicitly refreshes the runtime's loaded-image catalog from dyld and
-// returns how many images were newly added. HookKit registers no add-image
-// callback: call this from the caller's own dyld notification (or before
-// hk_runtime_drain_pending) when targets may live in images loaded after
-// hk_runtime_create. Duplicate images are not re-added and do not bump the
-// generation. Returns HK_STATUS_UNAVAILABLE on platforms without dyld.
+// Explicitly reconciles the runtime's loaded-image catalog with dyld: adds
+// newly loaded images, drops unloaded ones, and returns how many were added
+// (an image loaded where another was unloaded counts as added). HookKit
+// registers no image callbacks: call this after images load or unload, and
+// before hk_runtime_drain_pending when targets may live in them. Serialize it
+// with image loads/unloads and with other use of this runtime. An unchanged
+// image set does not bump the generation. Returns HK_STATUS_INTERNAL_ERROR if
+// an image could not be read (it is left out) or on out of memory (the catalog
+// is unchanged), and HK_STATUS_UNAVAILABLE on platforms without dyld.
 hk_status_t hk_runtime_refresh_images(
     hk_runtime_t *runtime,
     uint32_t *out_added);

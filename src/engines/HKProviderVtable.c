@@ -518,6 +518,26 @@ static void provider_record_unknown(hk_artifact_sink_t *sink,
                     HK_EFFECT_UNKNOWN_PROCESS_MUTATION, prepared, spec, NULL);
 }
 
+static bool provider_revalidate(void *engine_ctx,
+                                const hk_hook_spec_t *spec,
+                                void *prepared_state,
+                                const hk_artifact_sink_t *expected) {
+    (void)spec;
+    const provider_prepared_t *prepared = prepared_state;
+    // Provider hooks never chain onto an owned target.
+    if (!prepared || (expected && expected->require_predecessor_match)) {
+        return false;
+    }
+    if (prepared->inspection_size == 0) {
+        return true;
+    }
+    uint8_t current[HK_RELOC_MAX_PATCH];
+    return provider_read_entry(engine_ctx, prepared->target, current,
+                               prepared->inspection_size) &&
+           memcmp(current, prepared->inspected,
+                  prepared->inspection_size) == 0;
+}
+
 static hk_mutation_state_t provider_commit(void *engine_ctx,
                                             const hk_hook_spec_t *spec,
                                             void *prepared_state,
@@ -531,17 +551,8 @@ static hk_mutation_state_t provider_commit(void *engine_ctx,
         prepared->replacement != spec->replacement ||
         !(profile->original_requirements &
           HK_ORIGINAL_REQ_BIT(spec->original_requirement)) ||
-        (sink && sink->require_predecessor_match)) {
+        !provider_revalidate(engine_ctx, spec, prepared, sink)) {
         return HK_MUTATION_NONE;
-    }
-    if (prepared->inspection_size != 0) {
-        uint8_t current[HK_RELOC_MAX_PATCH];
-        if (!provider_read_entry(ctx, prepared->target, current,
-                                 prepared->inspection_size) ||
-            memcmp(current, prepared->inspected,
-                   prepared->inspection_size) != 0) {
-            return HK_MUTATION_NONE;
-        }
     }
 
     // A hybrid original is complete before this call. Publish it to the
@@ -553,13 +564,23 @@ static hk_mutation_state_t provider_commit(void *engine_ctx,
         (profile->publishes_original_before_activation || hybrid);
     void *local_original = NULL;
     if (hybrid && sink) {
-        sink->published_original =
-            (void *)hk_pac_make_callable(prepared->continuation.original_entry);
+        hk_artifact_sink_publish_original(
+            sink, (void *)hk_pac_make_callable(prepared->continuation.original_entry));
         provider_fill_hybrid_continuation(sink, prepared);
     }
-    void **out_original = hybrid || !profile->publishes_original_before_activation
-        ? NULL : (publish_original && sink
-            ? &sink->published_original : &local_original);
+    void **out_original = NULL;
+    if (!hybrid && profile->publishes_original_before_activation) {
+        out_original = &local_original;
+        if (publish_original && sink) {
+            // Hand the vendor the cell the replacement reads: it takes one
+            // output pointer and activates before returning.
+            if (sink->legacy_original) {
+                out_original = sink->legacy_original;
+            } else if (sink->original_slot) {
+                out_original = sink->original_slot;
+            }
+        }
+    }
     prepared->provider_called = true;
     if (ctx->hook(ctx->provider_ctx, (void *)prepared->target,
                   spec->replacement, out_original) != 0 ||
@@ -598,13 +619,11 @@ static hk_mutation_state_t provider_commit(void *engine_ctx,
                                : HK_EFFECT_EXECUTABLE_ALLOCATION,
                         prepared, spec, original);
     }
-    if (sink) {
-        sink->published_original = publish_original ? original : NULL;
-        if (hybrid) {
-            provider_fill_hybrid_continuation(sink, prepared);
-        } else if (original) {
-            provider_fill_continuation(sink, original);
+    if (sink && !hybrid && original) {
+        if (publish_original) {
+            hk_artifact_sink_publish_original(sink, original);
         }
+        provider_fill_continuation(sink, original);
     }
     return HK_MUTATION_COMPLETE;
 }
@@ -678,6 +697,7 @@ static const hk_engine_vtable_t g_dobby_vtable = {
     .discover = provider_discover,
     .analyze_operation = provider_analyze,
     .prepare_one_ctx_status = provider_prepare,
+    .revalidate_one_ctx = provider_revalidate,
     .commit_one_ctx = provider_commit,
     .verify_one_ctx = provider_verify,
     .release_prepared = provider_release,
@@ -689,6 +709,7 @@ static const hk_engine_vtable_t g_gum_vtable = {
     .discover = provider_discover,
     .analyze_operation = provider_analyze,
     .prepare_one_ctx_status = provider_prepare,
+    .revalidate_one_ctx = provider_revalidate,
     .commit_one_ctx = provider_commit,
     .verify_one_ctx = provider_verify,
     .release_prepared = provider_release,
@@ -700,6 +721,7 @@ static const hk_engine_vtable_t g_ellekit_vtable = {
     .discover = provider_discover,
     .analyze_operation = provider_analyze,
     .prepare_one_ctx_status = provider_prepare,
+    .revalidate_one_ctx = provider_revalidate,
     .commit_one_ctx = provider_commit,
     .verify_one_ctx = provider_verify,
     .release_prepared = provider_release,
@@ -711,6 +733,7 @@ static const hk_engine_vtable_t g_substitute_vtable = {
     .discover = provider_discover,
     .analyze_operation = provider_analyze,
     .prepare_one_ctx_status = provider_prepare,
+    .revalidate_one_ctx = provider_revalidate,
     .commit_one_ctx = provider_commit,
     .verify_one_ctx = provider_verify,
     .release_prepared = provider_release,

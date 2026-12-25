@@ -6,6 +6,7 @@
 // the report.
 
 #include <assert.h>
+#include "domain_recheck.h"
 #include "test_harness.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -497,7 +498,23 @@ static void test_atomic_patch_is_unaffected_by_the_guard(void) {
     printf("  atomic-patch-is-unaffected-by-the-guard: PASS\n");
 }
 
+static void test_changed_entry_stops_its_domain(void) {
+    const uint32_t body[] = {A64_NOP, A64_NOP, A64_NOP, A64_NOP, A64_RET};
+    uint32_t *fn = make_fn(body, 5);
+    hk_inline_engine_ctx_t ectx = engine_ctx();
+    hk_runtime_t *rt = NULL;
+    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
+    assert(hk_runtime_register_engine_with_context(rt, hk_inline_vtable(), &ectx));
+    check_domain_recheck(rt, address_spec("hook.domain", (uintptr_t)fn,
+                                          (void *)((uintptr_t)fn + 0x1000),
+                                          HK_ORIGINAL_NONE, NULL, 0), fn);
+    hk_runtime_release(rt);
+    free(fn);
+    printf("  changed-entry-stops-its-domain: PASS\n");
+}
+
 int main(void) {
+    RUN_TEST(test_changed_entry_stops_its_domain);
     RUN_TEST(test_full_lifecycle_patches_and_reports);
     RUN_TEST(test_continuation_request_fails_at_prepare);
     RUN_TEST(test_pinned_prologue_mismatch_fails_at_prepare);

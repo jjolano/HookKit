@@ -260,7 +260,7 @@ static inline hk_mutation_state_t fake_rebind_original_commit(
     a.original_pointer = FAKE_ORIGINAL_PTR;
     a.mechanically_reversible = true;
     (void)hk_artifact_sink_record(sink, &a);
-    sink->published_original = FAKE_ORIGINAL_PTR;
+    hk_artifact_sink_publish_original(sink, FAKE_ORIGINAL_PTR);
     (void)spec;
     return HK_MUTATION_COMPLETE;
 }
@@ -331,7 +331,7 @@ static inline hk_mutation_state_t fake_chain_commit(
         artifact.replacement_pointer = spec->replacement;
         artifact.mechanically_reversible = true;
         (void)hk_artifact_sink_record(sink, &artifact);
-        sink->published_original = prepared->original;
+        hk_artifact_sink_publish_original(sink, prepared->original);
     }
     fake_chain_head = spec->replacement;
     return HK_MUTATION_COMPLETE;

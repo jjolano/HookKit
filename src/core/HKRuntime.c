@@ -701,9 +701,10 @@ static void hk_static_pool_return(uintptr_t slot) {
 // unlike a fresh R-W vm_allocate page they must be unprotected before the
 // engine builds in them; seal restores R-X. `require_reach` gates the claim on
 // the slot being within a 4-byte B of `near`: the default engine wants that (an
-// out-of-range slot would force the non-atomic entry patch it refuses) and can
+// out-of-range slot cannot carry the thunk a far replacement needs) and can
 // fall back to a near page, while the forbid-dynamic engine passes false and
-// serves near targets only, failing honestly on a far one rather than allocating.
+// takes any slot: a far one still works when the replacement itself is in reach
+// of the target, and otherwise fails honestly rather than allocating.
 static uintptr_t hk_static_pool_take(size_t size, uintptr_t near,
                                      bool require_reach) {
     pthread_once(&g_hk_static_pool_once, hk_static_pool_setup);
@@ -765,8 +766,8 @@ static void hk_platform_reloc_free(void *ctx, uintptr_t page, size_t size) {
 }
 
 // Forbid-dynamic backing: the same pool, but pool-only -- no anonymous
-// fallback, because the request refused dynamic executable memory outright. A
-// far or exhausted pool fails the hook honestly rather than allocating.
+// fallback, because the request refused dynamic executable memory outright. An
+// exhausted or unusable pool fails the hook honestly rather than allocating.
 static uintptr_t hk_platform_static_alloc(void *ctx, size_t size, uintptr_t near,
                                          hk_artifact_mapping_t *mapping) {
     (void)ctx;
@@ -900,16 +901,9 @@ static hk_status_t hk_runtime_create_impl(
     runtime->config.struct_size = sizeof(hk_runtime_config_t);
     runtime->config.struct_version = HK_ABI_VERSION_3_0;
 
-    runtime->artifacts = hk_artifact_ledger_create();
-    if (!runtime->artifacts) {
-        free(runtime);
-        return HK_STATUS_OUT_OF_MEMORY;
-    }
-
 #if defined(__APPLE__)
     runtime->catalog = hk_image_catalog_create();
     if (!runtime->catalog) {
-        hk_artifact_ledger_destroy(runtime->artifacts);
         free(runtime);
         return HK_STATUS_OUT_OF_MEMORY;
     }
@@ -976,7 +970,7 @@ void hk_runtime_release(hk_runtime_t *runtime) {
 #if defined(__APPLE__)
     hk_image_catalog_destroy(runtime->catalog);
 #endif
-    hk_artifact_ledger_destroy(runtime->artifacts);
+    hk_artifact_history_clear(&runtime->artifacts);
     free(runtime);
 }
 
@@ -1063,24 +1057,16 @@ hk_status_t hk_runtime_refresh_images(hk_runtime_t *runtime,
     if (!runtime->catalog) {
         return HK_STATUS_INVALID_ARGUMENT;
     }
-    const size_t before = hk_image_catalog_count(runtime->catalog);
-    const bool complete = hk_image_catalog_populate_from_dyld(runtime->catalog);
-    const size_t after = hk_image_catalog_count(runtime->catalog);
+    size_t added = 0;
+    const bool complete =
+        hk_image_catalog_populate_from_dyld(runtime->catalog, &added);
     if (out_added) {
-        *out_added = (uint32_t)(after - before);
+        *out_added = (uint32_t)added;
     }
     return complete ? HK_STATUS_OK : HK_STATUS_INTERNAL_ERROR;
 #else
     return HK_STATUS_UNAVAILABLE;
 #endif
-}
-
-bool hk_runtime_append_artifacts(hk_runtime_t *runtime,
-                                 const hk_artifact_ledger_t *source) {
-    if (!runtime || !runtime->artifacts || !source) {
-        return false;
-    }
-    return hk_artifact_ledger_append_ledger(runtime->artifacts, source);
 }
 
 hk_status_t hk_runtime_copy_artifacts(const hk_runtime_t *runtime,
@@ -1091,7 +1077,7 @@ hk_status_t hk_runtime_copy_artifacts(const hk_runtime_t *runtime,
     if (!runtime || !out_snapshot) {
         return HK_STATUS_INVALID_ARGUMENT;
     }
-    return hk_artifact_snapshot_from_ledger(runtime->artifacts, out_snapshot);
+    return hk_artifact_history_snapshot(&runtime->artifacts, out_snapshot);
 }
 
 static bool hk_runtime_image_matches(void *opaque, size_t index,
@@ -1176,7 +1162,7 @@ static void hk_runtime_register_platform_engines(hk_runtime_t *runtime) {
                                                    &runtime->objc_engine);
 #endif
 
-    (void)hk_image_catalog_populate_from_dyld(runtime->catalog);
+    (void)hk_image_catalog_populate_from_dyld(runtime->catalog, NULL);
 
 #if TARGET_OS_IOS
     if (hk_native_supported()) {

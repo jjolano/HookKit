@@ -2,6 +2,7 @@
 // a batch is the same lifecycle with N specs.
 
 #include "HKLegacyFacade.h"
+#include "../core/HKPlanInternal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,30 +27,13 @@ static hookkit_status_t map_result(const hk_hook_t *hook, void **out_original) {
     if (hk_hook_copy_result(hook, &result) != HK_STATUS_OK) {
         return HK_ERR;
     }
-    // A live replacement may already use an early-published original. Only
-    // proven NONE may clear it, including when preparation backing was freed.
-    if (out_original && result.mutation == HK_MUTATION_NONE) {
-        *out_original = NULL;
-    }
     if (hk_hook_result_refused_cleanly(&result)) {
         return HK_ERR_NOT_SUPPORTED;
     }
     switch (result.outcome) {
         case HK_OUTCOME_ACTIVE:
-            if (!out_original) {
-                return HK_OK;
-            }
-            if (!result.original_available) {
-                return HK_ERR;
-            }
-            {
-                void *installed =
-                    hk_original_slot_load(hk_hook_original_slot(hook));
-                if (installed) {
-                    *out_original = installed;
-                }
-            }
-            return *out_original ? HK_OK : HK_ERR;
+            return !out_original || (result.original_available && *out_original)
+                ? HK_OK : HK_ERR;
         case HK_OUTCOME_FAILED_PARTIAL:
             return HK_ERR_PARTIAL;
         case HK_OUTCOME_FAILED_UNKNOWN:
@@ -184,7 +168,13 @@ hookkit_status_t hk_legacy_apply_specs(const hk_hook_spec_t *specs,
     for (size_t i = 0; i < count; i++) {
         hk_status_t status = hk_plan_add_hook(plan, &specs[i], &hooks[i]);
         out_results[i] = map_status(status);
-        added += hooks[i] != NULL;
+        if (hooks[i]) {
+            // A 2.x replacement reads the caller's cell, not the 3.0 slot, so
+            // commit publishes to that cell before activation (and clears it
+            // again only when nothing was mutated).
+            hooks[i]->legacy_original = originals ? originals[i] : NULL;
+            added++;
+        }
     }
 
     if (added > 0) {
@@ -194,22 +184,6 @@ hookkit_status_t hk_legacy_apply_specs(const hk_hook_spec_t *specs,
             if (hk_plan_prepare(plan, &report) == HK_STATUS_OK) {
                 hk_report_release(report);
                 report = NULL;
-                // Engines that can describe a continuation during preparation
-                // (ObjC and relocating inline) retain the historical early
-                // publication; a provider-owned continuation is published by
-                // the commit path.
-                for (size_t i = 0; i < count; i++) {
-                    if (!hooks[i] || !originals || !originals[i]) {
-                        continue;
-                    }
-                    hk_hook_result_t prepared;
-                    if (hk_hook_copy_result(hooks[i], &prepared) ==
-                            HK_STATUS_OK &&
-                        prepared.outcome == HK_OUTCOME_PREPARED &&
-                        prepared.continuation.address) {
-                        *originals[i] = (void *)prepared.continuation.address;
-                    }
-                }
                 (void)hk_plan_commit(plan, &report);
             }
         }

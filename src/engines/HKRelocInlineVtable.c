@@ -151,6 +151,16 @@ static hk_verify_result_t reloc_inspect_continuation(
     return HK_VERIFY_OK;
 }
 
+static bool reloc_revalidate_one_ctx(void *engine_ctx,
+                                     const hk_hook_spec_t *spec,
+                                     void *prepared,
+                                     const hk_artifact_sink_t *expected) {
+    (void)engine_ctx;
+    (void)spec;
+    (void)expected;
+    return hk_reloc_revalidate(prepared);
+}
+
 static hk_mutation_state_t reloc_commit_one_ctx(void *engine_ctx,
                                                 const hk_hook_spec_t *spec,
                                                 void *prepared,
@@ -161,13 +171,11 @@ static hk_mutation_state_t reloc_commit_one_ctx(void *engine_ctx,
         return HK_MUTATION_NONE;
     }
     hk_reloc_plan_t *plan = prepared;
+    hk_artifact_sink_publish_original(sink, (void *)hk_pac_make_callable(plan->original_entry));
     hk_mutation_state_t state =
         hk_reloc_commit(plan, ctx->write, ctx->write_ctx,
                         ctx->free_page, ctx->seam_ctx, sink);
     if (sink) {
-        if (state == HK_MUTATION_COMPLETE) {
-            sink->published_original = (void *)hk_pac_make_callable(plan->original_entry);
-        }
         // Override the core's cached prepared description even after reclaim.
         hk_reloc_describe_continuation(plan, &sink->continuation);
         sink->has_continuation = true;
@@ -215,6 +223,7 @@ static const hk_engine_vtable_t g_static_vtable = {
     // ever diverge, the two have stopped being one mechanism and the header's
     // claim that only the declaration differs has become false.
     .prepare_one_ctx_status = reloc_prepare_one_ctx_status,
+    .revalidate_one_ctx = reloc_revalidate_one_ctx,
     .commit_one_ctx = reloc_commit_one_ctx,
     .verify_one_ctx = reloc_verify_one_ctx,
     .release_prepared = reloc_release_prepared,
@@ -228,6 +237,7 @@ const hk_engine_vtable_t *hk_static_inline_vtable(void) {
 static const hk_engine_vtable_t g_reloc_vtable = {
     .describe = reloc_describe,
     .prepare_one_ctx_status = reloc_prepare_one_ctx_status,
+    .revalidate_one_ctx = reloc_revalidate_one_ctx,
     .commit_one_ctx = reloc_commit_one_ctx,
     .verify_one_ctx = reloc_verify_one_ctx,
     .release_prepared = reloc_release_prepared,

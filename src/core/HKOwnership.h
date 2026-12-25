@@ -23,7 +23,13 @@ typedef struct {
     bool present;
     void *head_replacement;
     const char *engine_id;  // borrowed from the process-lifetime record
+    struct hk_ownership_record *record;
+    uint32_t hash;
 } hk_ownership_state_t;
+
+// FNV-1a with the high bits folded in, for power-of-two tables. Shared by the
+// ownership ledger and the plan's hook index.
+uint32_t hk_hash_bytes(const void *data, size_t size);
 
 // The core holds this one process-wide guard across ownership lookup,
 // engine mutation, and record update. It is a commit-time lock, not a hook
@@ -37,9 +43,10 @@ void hk_ownership_lookup_locked(
     const uint8_t *key, size_t key_size,
     hk_ownership_state_t *out_state);
 
+// Reuses the lookup for this key under the same uninterrupted lock hold.
 // Copies the key only when creating a process-lifetime record.
 bool hk_ownership_record_locked(
-    const uint8_t *key, size_t key_size,
+    const hk_ownership_state_t *state, const uint8_t *key, size_t key_size,
     const char *engine_id,
     void *replacement);
 

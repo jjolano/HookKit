@@ -27,15 +27,11 @@
 //   commit   revalidates the entry against what prepare read, then patches it.
 //            One aligned store where possible -- see the thunk below.
 //
-// THE INBOUND THUNK IS NOT AN OPTIMIZATION. The trampoline page carries, at
-// its front, an absolute jump to the replacement; the entry patch branches
-// THERE rather than directly at the replacement. The point is that a `B` to a
-// nearby thunk is 4 bytes -- one aligned store, and therefore atomic against a
-// thread entering the function mid-patch. Branching straight to a far
-// replacement needs a 16-byte sequence, which a thread can enter halfway
-// through. The thunk is used whenever the page landed within a `B`'s reach;
-// when it did not, the 16-byte form is the honest fallback and the torn-patch
-// window is real. Reported, not hidden: the plan records which form was used.
+// A direct `B` to a reachable replacement uses one atomic aligned store. If
+// the replacement is too far, a nearby trampoline page can instead carry an
+// inbound thunk so the entry still uses one atomic store. Otherwise the entry
+// needs a 16-byte sequence, which a thread can enter halfway through. The plan
+// records which patch form was used.
 //
 // TWO DEVICE-ONLY SEAMS, and they are narrower than "the trampoline":
 //   hk_reloc_alloc_fn   obtain an executable page (vm_allocate on device)
@@ -72,7 +68,7 @@ extern "C" {
 #endif
 
 // Trampoline layout:
-//   [0 .. THUNK)  inbound thunk -- an absolute jump to the replacement
+//   [0 .. THUNK)  reserved for an inbound thunk when needed
 //   [THUNK .. )   body -- the relocated prologue followed by a jump back
 #define HK_RELOC_THUNK_BYTES HK_A64_MAX_BRANCH_BYTES
 // Worst case: 4 relocated instructions at 24 bytes each, plus a 16-byte jump
@@ -134,7 +130,7 @@ typedef struct {
     uint8_t patch[HK_RELOC_MAX_PATCH];
     size_t patch_size;
     uint32_t displaced_count;
-    // True when the entry patch is a single 4-byte B (via the thunk), and so
+    // True when the entry patch is a single 4-byte B, and so
     // an atomic aligned store. False means a 16-byte sequence, which a thread
     // can enter part-written -- surfaced rather than hidden.
     bool atomic_entry_patch;
@@ -175,6 +171,9 @@ void hk_reloc_record_continuation(hk_artifact_sink_t *sink,
                                   const hk_reloc_plan_t *plan,
                                   const char *mechanism_id,
                                   bool fully_inspected);
+
+// True while the entry still holds what prepare read. Mutates nothing.
+bool hk_reloc_revalidate(const hk_reloc_plan_t *plan);
 
 // Phase 2. Revalidates the entry against what prepare read, then patches it.
 // Records HK_ARTIFACT_TARGET_TEXT_PATCH plus the continuation artifact

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "domain_recheck.h"
 #include "fake_objc_runtime.h"
 #include "../../src/core/HKPlanInternal.h"
 #include "../../src/core/HKOwnership.h"
@@ -357,6 +358,40 @@ static void test_stale_imp_blocks_commit(void) {
     puts("  stale-imp-blocks-commit: PASS");
 }
 
+// Both halves go stale on their own: the method can resolve elsewhere, or the
+// resolved implementation's entry can be patched by someone else.
+static void test_changed_target_stops_its_domain(void) {
+    const uint32_t body[] = {A64_NOP, A64_NOP, A64_NOP, A64_NOP, A64_RET};
+    for (int entry_changes = 0; entry_changes < 2; entry_changes++) {
+        hk_ownership_reset_for_testing();
+        uint32_t *imp = make_fn(body, 5);
+        uint32_t *replacement = make_fn(body, 5);
+        world_t w;
+        world_init(&w);
+        w.child.methods[0].imp = (void *)imp;
+        seam_t s;
+        memset(&s, 0, sizeof(s));
+        hk_objc_entry_engine_ctx_t ectx =
+            entry_ctx(&w.rt, &s, hk_reloc_inline_vtable());
+        hk_runtime_t *rt = NULL;
+        assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
+        assert(hk_runtime_register_engine_with_context(
+                   rt, hk_objc_entry_vtable(), &ectx));
+        check_domain_recheck(rt, objc_entry_spec("hook.domain", &w.child, "bar",
+                                                 HK_OBJC_LOCAL_METHOD_ONLY,
+                                                 (void *)replacement),
+                             entry_changes ? (void *)imp
+                                           : (void *)&w.child.methods[0].imp);
+        assert(s.write_calls == 1);
+        hk_runtime_release(rt);
+        free(s.page);
+        free(imp);
+        free(replacement);
+    }
+    hk_ownership_reset_for_testing();
+    puts("  changed-target-stops-its-domain: PASS");
+}
+
 int main(void) {
     setbuf(stdout, NULL);
     puts("objc-entry wired tests:");
@@ -365,6 +400,7 @@ int main(void) {
     test_static_route_when_dynamic_forbidden();
     test_inherited_entry_is_refused();
     test_stale_imp_blocks_commit();
+    test_changed_target_stops_its_domain();
     puts("objc-entry wired tests: PASS");
     return 0;
 }

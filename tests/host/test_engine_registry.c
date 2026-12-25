@@ -500,8 +500,48 @@ static void test_declared_symbol_scope_remains_achievable(void) {
 
 
 
+static bool count_discovery(void *ctx, hk_engine_discovery_t *out) {
+    ++*(unsigned *)ctx;
+    out->available = true;
+    return true;
+}
+
+static void test_discovery_skips_impossible_routes(void) {
+    const hk_engine_vtable_t address = {
+        .describe = fake_original_any_describe,
+        .discover = count_discovery,
+    };
+    const hk_engine_vtable_t symbol = {
+        .describe = fake_rebind_describe,
+        .discover = count_discovery,
+    };
+    unsigned address_probes = 0, symbol_probes = 0;
+    hk_runtime_t *rt = NULL;
+    hk_plan_t *plan = NULL;
+    hk_hook_t *hook = NULL;
+    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
+    assert(hk_runtime_register_engine_with_context(rt, &address, &address_probes));
+    assert(hk_runtime_register_engine_with_context(rt, &symbol, &symbol_probes));
+    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
+    hk_hook_spec_t spec = symbol_spec("discover", HK_REACH_EXISTING_IMPORTS, 0);
+    assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
+    spec = symbol_spec("forbidden", HK_REACH_EXISTING_IMPORTS, 0);
+    spec.target.symbol.name = "getppid";
+    spec.constraints = HK_FORBID_IMPORT_SLOT_PATCH;
+    hk_hook_t *forbidden = NULL;
+    assert(hk_plan_add_hook(plan, &spec, &forbidden) == HK_STATUS_OK);
+    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
+    assert(hook->result.outcome == HK_OUTCOME_ANALYZED && hook->matched_engine == &symbol);
+    assert(forbidden->result.outcome == HK_OUTCOME_NO_ROUTE);
+    assert(address_probes == 0 && symbol_probes == 1);
+    hk_plan_release(plan);
+    hk_runtime_release(rt);
+    printf("  discovery-skips-impossible-routes: PASS\n");
+}
+
 int main(void) {
     test_routes_on_original_requirement();
+    test_discovery_skips_impossible_routes();
     test_undeclared_requirements_mean_any();
     test_no_engines_registered_still_no_route();
     test_eligible_engine_upgrades_to_analyzed();

@@ -254,7 +254,7 @@ static void test_abandoned_reuse(void) {
         uintptr_t base = hook->result.continuation.mapping_base;
         if (i) assert(base == reused);
         reused = base;
-        assert(!hk_hook_original_slot(hook));
+        assert(!hk_original_slot_load(hk_hook_original_slot(hook)));
         hk_plan_release(plan);
         assert(memcmp(before, (void *)static_target, sizeof(before)) == 0);
         assert(static_target(2) == 17 && default_target(3) == 503);
@@ -295,7 +295,8 @@ static void test_stale_cleanup(void) {
         assert(hook->result.outcome == HK_OUTCOME_FAILED_SAFE);
         assert(hk_hook_result_refused_cleanly(&hook->result));
         assert(hook->result.continuation.kind == HK_CONTINUATION_KIND_NONE);
-        assert(!hook->result.continuation.address && !hk_hook_original_slot(hook));
+        assert(!hook->result.continuation.address &&
+               !hk_original_slot_load(hk_hook_original_slot(hook)));
         assert(memcmp((void *)page, &changed, sizeof(changed)) == 0);
         int (*target)(int) = (void *)page;
         assert(target(2) == (i % 2 ? 3 : 4));

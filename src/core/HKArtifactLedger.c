@@ -19,10 +19,17 @@ typedef struct {
 // Mutable, append-only. Grows geometrically -- the same array-doubling the
 // plan's hook array uses (HKPlan.c). Every borrowed view is copied beside the
 // value so snapshots do not depend on an engine's temporary storage.
+//
+// `next` links the ledger into the histories it was published to. The links
+// live here so publishing needs no allocation.
+enum { IN_RUNTIME, IN_PROCESS, HISTORY_KINDS };
+
 struct hk_artifact_ledger {
     hk_owned_artifact_t *items;
     size_t count;
     size_t capacity;
+    unsigned references;
+    struct hk_artifact_ledger *next[HISTORY_KINDS];
 };
 
 // Immutable: fixed-size array captured at snapshot time. No capacity field
@@ -137,23 +144,48 @@ static bool ensure_capacity(hk_artifact_ledger_t *ledger, size_t needed) {
     return true;
 }
 
-static hk_artifact_ledger_t *g_process_ledger;
-static pthread_mutex_t g_process_ledger_lock = PTHREAD_MUTEX_INITIALIZER;
+static hk_artifact_history_t g_process_history;
+static pthread_mutex_t g_process_history_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_process_cleanup_registered;
 
+static void history_append(hk_artifact_history_t *history, int kind,
+                           hk_artifact_ledger_t *ledger) {
+    __atomic_fetch_add(&ledger->references, 1, __ATOMIC_RELAXED);
+    if (history->last) {
+        history->last->next[kind] = ledger;
+    } else {
+        history->first = ledger;
+    }
+    history->last = ledger;
+}
+
+static void history_clear(hk_artifact_history_t *history, int kind) {
+    hk_artifact_ledger_t *ledger = history->first;
+    memset(history, 0, sizeof(*history));
+    while (ledger) {
+        hk_artifact_ledger_t *next = ledger->next[kind];
+        hk_artifact_ledger_destroy(ledger);
+        ledger = next;
+    }
+}
+
 static void hk_artifact_process_cleanup(void) {
-    pthread_mutex_lock(&g_process_ledger_lock);
-    hk_artifact_ledger_destroy(g_process_ledger);
-    g_process_ledger = NULL;
-    pthread_mutex_unlock(&g_process_ledger_lock);
+    pthread_mutex_lock(&g_process_history_lock);
+    history_clear(&g_process_history, IN_PROCESS);
+    pthread_mutex_unlock(&g_process_history_lock);
 }
 
 hk_artifact_ledger_t *hk_artifact_ledger_create(void) {
-    return (hk_artifact_ledger_t *)calloc(1, sizeof(hk_artifact_ledger_t));
+    hk_artifact_ledger_t *ledger = calloc(1, sizeof(*ledger));
+    if (ledger) {
+        ledger->references = 1;
+    }
+    return ledger;
 }
 
 void hk_artifact_ledger_destroy(hk_artifact_ledger_t *ledger) {
-    if (!ledger) {
+    if (!ledger ||
+        __atomic_sub_fetch(&ledger->references, 1, __ATOMIC_ACQ_REL) != 0) {
         return;
     }
     for (size_t i = 0; i < ledger->count; i++) {
@@ -185,34 +217,6 @@ size_t hk_artifact_ledger_count(const hk_artifact_ledger_t *ledger) {
     return ledger ? ledger->count : 0;
 }
 
-bool hk_artifact_ledger_append_ledger(hk_artifact_ledger_t *ledger,
-                                      const hk_artifact_ledger_t *source) {
-    if (!ledger || !source) {
-        return false;
-    }
-    if (source->count == 0) {
-        return true;
-    }
-    if (source->count > SIZE_MAX - ledger->count) {
-        return false;
-    }
-    size_t needed = ledger->count + source->count;
-    if (!ensure_capacity(ledger, needed)) {
-        return false;
-    }
-    size_t start = ledger->count;
-    for (size_t i = 0; i < source->count; i++) {
-        if (!owned_copy(&source->items[i].value, &ledger->items[start + i])) {
-            for (size_t j = start; j < start + i; j++) {
-                owned_release(&ledger->items[j]);
-            }
-            return false;
-        }
-    }
-    ledger->count = needed;
-    return true;
-}
-
 bool hk_artifact_ledger_mark_verified(hk_artifact_ledger_t *ledger,
                                       size_t start,
                                       size_t count) {
@@ -239,31 +243,23 @@ bool hk_artifact_ledger_mark_compensated(hk_artifact_ledger_t *ledger,
     return true;
 }
 
-bool hk_artifact_process_append_ledger(const hk_artifact_ledger_t *source) {
-    if (!source) {
-        return false;
+void hk_artifact_ledger_publish(hk_artifact_ledger_t *ledger,
+                                hk_artifact_history_t *runtime_history) {
+    if (hk_artifact_ledger_count(ledger) == 0) {
+        return;
     }
-    pthread_mutex_lock(&g_process_ledger_lock);
-    if (!g_process_ledger) {
-        g_process_ledger = hk_artifact_ledger_create();
-        if (g_process_ledger && !g_process_cleanup_registered) {
-            (void)atexit(hk_artifact_process_cleanup);
-            g_process_cleanup_registered = true;
-        }
+    history_append(runtime_history, IN_RUNTIME, ledger);
+    pthread_mutex_lock(&g_process_history_lock);
+    if (!g_process_cleanup_registered) {
+        (void)atexit(hk_artifact_process_cleanup);
+        g_process_cleanup_registered = true;
     }
-    bool ok = g_process_ledger && hk_artifact_ledger_append_ledger(g_process_ledger, source);
-    pthread_mutex_unlock(&g_process_ledger_lock);
-    return ok;
+    history_append(&g_process_history, IN_PROCESS, ledger);
+    pthread_mutex_unlock(&g_process_history_lock);
 }
 
-hk_status_t hk_artifact_process_snapshot(hk_artifact_snapshot_t **out_snapshot) {
-    if (!out_snapshot) {
-        return HK_STATUS_INVALID_ARGUMENT;
-    }
-    pthread_mutex_lock(&g_process_ledger_lock);
-    hk_status_t status = hk_artifact_snapshot_from_ledger(g_process_ledger, out_snapshot);
-    pthread_mutex_unlock(&g_process_ledger_lock);
-    return status;
+void hk_artifact_history_clear(hk_artifact_history_t *runtime_history) {
+    history_clear(runtime_history, IN_RUNTIME);
 }
 
 bool hk_artifact_sink_record(hk_artifact_sink_t *sink, const hk_artifact_t *artifact) {
@@ -296,8 +292,10 @@ bool hk_artifact_sink_record(hk_artifact_sink_t *sink, const hk_artifact_t *arti
     return ok;
 }
 
-hk_status_t hk_artifact_snapshot_from_ledger(const hk_artifact_ledger_t *ledger,
-                                             hk_artifact_snapshot_t **out_snapshot) {
+// Copies `first` and, for a history, every ledger linked after it. HISTORY_KINDS
+// means `first` alone.
+static hk_status_t snapshot_build(const hk_artifact_ledger_t *first, int kind,
+                                  hk_artifact_snapshot_t **out_snapshot) {
     if (!out_snapshot) {
         return HK_STATUS_INVALID_ARGUMENT;
     }
@@ -309,27 +307,50 @@ hk_status_t hk_artifact_snapshot_from_ledger(const hk_artifact_ledger_t *ledger,
         return HK_STATUS_OUT_OF_MEMORY;
     }
 
-    size_t count = ledger ? ledger->count : 0;
+    const bool linked = kind != HISTORY_KINDS;
+    size_t count = 0;
+    for (const hk_artifact_ledger_t *ledger = first; ledger;
+         ledger = linked ? ledger->next[kind] : NULL) {
+        count += ledger->count;
+    }
     if (count > 0) {
         snapshot->items = (hk_owned_artifact_t *)calloc(count, sizeof(*snapshot->items));
         if (!snapshot->items) {
             free(snapshot);
             return HK_STATUS_OUT_OF_MEMORY;
         }
-        for (size_t i = 0; i < count; i++) {
-            if (!owned_copy(&ledger->items[i].value, &snapshot->items[i])) {
-                for (size_t j = 0; j < i; j++) {
-                    owned_release(&snapshot->items[j]);
-                }
-                free(snapshot->items);
-                free(snapshot);
+    }
+    for (const hk_artifact_ledger_t *ledger = first; ledger;
+         ledger = linked ? ledger->next[kind] : NULL) {
+        for (size_t i = 0; i < ledger->count; i++) {
+            if (!owned_copy(&ledger->items[i].value,
+                            &snapshot->items[snapshot->count])) {
+                hk_artifact_snapshot_release(snapshot);
                 return HK_STATUS_OUT_OF_MEMORY;
             }
+            snapshot->count++;
         }
     }
-    snapshot->count = count;
     *out_snapshot = snapshot;
     return HK_STATUS_OK;
+}
+
+hk_status_t hk_artifact_snapshot_from_ledger(const hk_artifact_ledger_t *ledger,
+                                             hk_artifact_snapshot_t **out_snapshot) {
+    return snapshot_build(ledger, HISTORY_KINDS, out_snapshot);
+}
+
+hk_status_t hk_artifact_history_snapshot(const hk_artifact_history_t *runtime_history,
+                                         hk_artifact_snapshot_t **out_snapshot) {
+    return snapshot_build(runtime_history->first, IN_RUNTIME, out_snapshot);
+}
+
+hk_status_t hk_artifact_process_snapshot(hk_artifact_snapshot_t **out_snapshot) {
+    pthread_mutex_lock(&g_process_history_lock);
+    hk_status_t status =
+        snapshot_build(g_process_history.first, IN_PROCESS, out_snapshot);
+    pthread_mutex_unlock(&g_process_history_lock);
+    return status;
 }
 
 // --- public read side (declared in HookKitArtifacts.h) ---

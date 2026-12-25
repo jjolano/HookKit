@@ -18,15 +18,18 @@ typedef struct {
 } hk_key_builder_t;
 
 typedef struct hk_ownership_record {
-    uint8_t *key;
     size_t key_size;
+    uint32_t hash;
     char *engine_id;
     void *head_replacement;
     struct hk_ownership_record *next;
+    uint8_t key[];
 } hk_ownership_record_t;
 
 static pthread_mutex_t g_ownership_lock = PTHREAD_MUTEX_INITIALIZER;
-static hk_ownership_record_t *g_ownership_records;
+static hk_ownership_record_t **g_ownership_buckets;
+static size_t g_ownership_capacity;
+static size_t g_ownership_count;
 
 static bool key_append(hk_key_builder_t *builder,
                        const void *data,
@@ -289,17 +292,35 @@ bool hk_ownership_target_key_copy(const hk_hook_spec_t *spec,
     return key_build(spec, out_key, out_size);
 }
 
-static hk_ownership_record_t *find_record(const uint8_t *key,
-                                          size_t key_size) {
-    for (hk_ownership_record_t *record = g_ownership_records;
-         record;
-         record = record->next) {
-        if (record->key_size == key_size &&
-            memcmp(record->key, key, key_size) == 0) {
-            return record;
+uint32_t hk_hash_bytes(const void *data, size_t size) {
+    const uint8_t *bytes = data;
+    uint32_t hash = UINT32_C(2166136261);
+    for (size_t i = 0; i < size; i++) {
+        hash = (hash ^ bytes[i]) * UINT32_C(16777619);
+    }
+    return hash ^ (hash >> 16);
+}
+
+static bool ownership_grow(void) {
+    size_t capacity = g_ownership_capacity ? g_ownership_capacity * 2 : 16;
+    hk_ownership_record_t **buckets = calloc(capacity, sizeof(*buckets));
+    if (!buckets) {
+        return false;
+    }
+    for (size_t i = 0; i < g_ownership_capacity; i++) {
+        hk_ownership_record_t *record = g_ownership_buckets[i];
+        while (record) {
+            hk_ownership_record_t *next = record->next;
+            size_t bucket = record->hash & (capacity - 1);
+            record->next = buckets[bucket];
+            buckets[bucket] = record;
+            record = next;
         }
     }
-    return NULL;
+    free(g_ownership_buckets);
+    g_ownership_buckets = buckets;
+    g_ownership_capacity = capacity;
+    return true;
 }
 
 void hk_ownership_lock(void) {
@@ -313,19 +334,30 @@ void hk_ownership_unlock(void) {
 void hk_ownership_lookup_locked(
     const uint8_t *key, size_t key_size,
     hk_ownership_state_t *out_state) {
-    memset(out_state, 0, sizeof(*out_state));
-    hk_ownership_record_t *record = find_record(key, key_size);
-    if (record) {
-        out_state->present = true;
-        out_state->head_replacement = record->head_replacement;
-        out_state->engine_id = record->engine_id;
+    uint32_t hash = hk_hash_bytes(key, key_size);
+    *out_state = (hk_ownership_state_t){ .hash = hash };
+    if (!g_ownership_capacity) {
+        return;
+    }
+    size_t bucket = hash & (g_ownership_capacity - 1);
+    for (hk_ownership_record_t *record = g_ownership_buckets[bucket];
+         record; record = record->next) {
+        if (record->hash == hash && record->key_size == key_size &&
+            memcmp(record->key, key, key_size) == 0) {
+            out_state->present = true;
+            out_state->head_replacement = record->head_replacement;
+            out_state->engine_id = record->engine_id;
+            out_state->record = record;
+            return;
+        }
     }
 }
 
-bool hk_ownership_record_locked(const uint8_t *key, size_t key_size,
+bool hk_ownership_record_locked(const hk_ownership_state_t *state,
+                                const uint8_t *key, size_t key_size,
                                 const char *engine_id,
                                 void *replacement) {
-    hk_ownership_record_t *record = find_record(key, key_size);
+    hk_ownership_record_t *record = state->record;
     if (record) {
         if (engine_id &&
             (!record->engine_id || strcmp(record->engine_id, engine_id) != 0)) {
@@ -345,13 +377,13 @@ bool hk_ownership_record_locked(const uint8_t *key, size_t key_size,
         return true;
     }
 
-    record = calloc(1, sizeof(*record));
-    if (!record) {
+    // A failed resize only costs longer chains, unless there is no table yet.
+    if (g_ownership_count >= g_ownership_capacity && !ownership_grow() &&
+        g_ownership_capacity == 0) {
         return false;
     }
-    record->key = malloc(key_size);
-    if (!record->key) {
-        free(record);
+    record = calloc(1, sizeof(*record) + key_size);
+    if (!record) {
         return false;
     }
     memcpy(record->key, key, key_size);
@@ -359,29 +391,37 @@ bool hk_ownership_record_locked(const uint8_t *key, size_t key_size,
         size_t length = strlen(engine_id) + 1;
         record->engine_id = malloc(length);
         if (!record->engine_id) {
-            free(record->key);
             free(record);
             return false;
         }
         memcpy(record->engine_id, engine_id, length);
     }
     record->key_size = key_size;
+    record->hash = state->hash;
     record->head_replacement = replacement;
-    record->next = g_ownership_records;
-    g_ownership_records = record;
+    size_t bucket = record->hash & (g_ownership_capacity - 1);
+    record->next = g_ownership_buckets[bucket];
+    g_ownership_buckets[bucket] = record;
+    g_ownership_count++;
     return true;
 }
 
 void hk_ownership_reset_for_testing(void) {
     hk_ownership_lock();
-    hk_ownership_record_t *record = g_ownership_records;
-    g_ownership_records = NULL;
+    hk_ownership_record_t **buckets = g_ownership_buckets;
+    size_t capacity = g_ownership_capacity;
+    g_ownership_buckets = NULL;
+    g_ownership_capacity = 0;
+    g_ownership_count = 0;
     hk_ownership_unlock();
-    while (record) {
-        hk_ownership_record_t *next = record->next;
-        free(record->key);
-        free(record->engine_id);
-        free(record);
-        record = next;
+    for (size_t i = 0; i < capacity; i++) {
+        hk_ownership_record_t *record = buckets[i];
+        while (record) {
+            hk_ownership_record_t *next = record->next;
+            free(record->engine_id);
+            free(record);
+            record = next;
+        }
     }
+    free(buckets);
 }

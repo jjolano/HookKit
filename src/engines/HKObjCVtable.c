@@ -90,6 +90,15 @@ static hk_prepare_result_t objc_prepare_one_ctx_status(void *engine_ctx,
     return HK_PREPARE_OK;
 }
 
+static bool objc_revalidate_one_ctx(void *engine_ctx,
+                                    const hk_hook_spec_t *spec,
+                                    void *prepared,
+                                    const hk_artifact_sink_t *expected) {
+    hk_objc_engine_ctx_t *ctx = engine_ctx;
+    (void)spec;
+    return ctx && hk_objc_revalidate(&ctx->runtime, prepared, expected);
+}
+
 static hk_mutation_state_t objc_commit_one_ctx(void *engine_ctx,
                                                const hk_hook_spec_t *spec,
                                                void *prepared,
@@ -98,14 +107,8 @@ static hk_mutation_state_t objc_commit_one_ctx(void *engine_ctx,
     if (!ctx || !spec || !prepared) {
         return HK_MUTATION_NONE;
     }
-    void *original = NULL;
-    hk_mutation_state_t state =
-        hk_objc_commit(&ctx->runtime, (const hk_objc_plan_t *)prepared,
-                       spec->replacement, &original, sink);
-    if (state == HK_MUTATION_COMPLETE && sink) {
-        sink->published_original = original;
-    }
-    return state;
+    return hk_objc_commit(&ctx->runtime, (const hk_objc_plan_t *)prepared,
+                          spec->replacement, NULL, sink);
 }
 
 static hk_verify_result_t objc_verify_one_ctx(void *engine_ctx,
@@ -163,6 +166,7 @@ static void objc_release_prepared(void *engine_ctx, void *prepared) {
 static const hk_engine_vtable_t g_objc_vtable = {
     .describe = objc_describe,
     .prepare_one_ctx_status = objc_prepare_one_ctx_status,
+    .revalidate_one_ctx = objc_revalidate_one_ctx,
     .commit_one_ctx = objc_commit_one_ctx,
     .verify_one_ctx = objc_verify_one_ctx,
     .release_prepared = objc_release_prepared,

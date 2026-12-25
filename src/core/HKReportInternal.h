@@ -16,20 +16,19 @@
 // by value. A plain array of value copies is therefore sufficient today.
 //
 // `artifacts` is the report's artifact ledger (spec section 7), or NULL when
-// the phase produced none. Commit transfers its populated ledger; analyze and
-// prepare pass NULL because they make no mutations.
+// the phase makes no mutations (analyze and prepare).
 struct hk_report {
     hk_hook_result_t *results;
     size_t result_count;
     hk_artifact_ledger_t *artifacts;
 };
 
-// Internal constructor (not public API -- callers get reports only via
-// hk_plan_analyze/prepare/commit/hk_runtime_drain_pending). `ledger` may be
-// NULL for analyze/prepare reports; the commit paths pass the populated
-// ledger and transfer ownership on success. NULL on OOM; on failure the
-// caller retains ownership of `ledger`.
-hk_report_t *hk_report_create(const hk_hook_result_t *results, size_t count,
-                              hk_artifact_ledger_t *ledger);
+// Internal constructors (not public API -- callers get reports only via
+// hk_plan_analyze/prepare/commit/hk_runtime_drain_pending). Every phase
+// creates its report first and works in it, so running out of memory is
+// reported before anything is mutated. The caller fills all `count` results.
+// The second form also creates the ledger a commit records into. NULL on OOM.
+hk_report_t *hk_report_create(size_t count);
+hk_report_t *hk_report_create_with_ledger(size_t count);
 
 #endif // HK_CORE_REPORT_INTERNAL_H

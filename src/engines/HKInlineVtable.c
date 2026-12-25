@@ -118,6 +118,16 @@ static hk_prepare_result_t inline_prepare_one_ctx_status(void *engine_ctx,
     return HK_PREPARE_OK;
 }
 
+static bool inline_revalidate_one_ctx(void *engine_ctx,
+                                      const hk_hook_spec_t *spec,
+                                      void *prepared,
+                                      const hk_artifact_sink_t *expected) {
+    (void)engine_ctx;
+    (void)spec;
+    (void)expected;
+    return hk_inline_revalidate(prepared);
+}
+
 static hk_mutation_state_t inline_commit_one_ctx(void *engine_ctx,
                                                  const hk_hook_spec_t *spec,
                                                  void *prepared,
@@ -164,6 +174,7 @@ static void inline_release_prepared(void *engine_ctx, void *prepared) {
 static const hk_engine_vtable_t g_inline_vtable = {
     .describe = inline_describe,
     .prepare_one_ctx_status = inline_prepare_one_ctx_status,
+    .revalidate_one_ctx = inline_revalidate_one_ctx,
     .commit_one_ctx = inline_commit_one_ctx,
     .verify_one_ctx = inline_verify_one_ctx,
     .release_prepared = inline_release_prepared,

@@ -33,20 +33,30 @@ void hk_image_catalog_destroy(hk_image_catalog_t *catalog) {
     free(catalog);
 }
 
+static bool copy_path(const char *path, const char **out_owned) {
+    *out_owned = NULL;
+    if (!path) {
+        return true;
+    }
+    size_t n = strlen(path) + 1;
+    char *owned = (char *)malloc(n);
+    if (!owned) {
+        return false;
+    }
+    memcpy(owned, path, n);
+    *out_owned = owned;
+    return true;
+}
+
 bool hk_image_catalog_add_entry(hk_image_catalog_t *catalog,
                                 const hk_image_entry_t *entry) {
     if (!catalog || !entry) {
         return false;
     }
     // Deep-copy the path first, so a mid-add OOM leaves the catalog unchanged.
-    char *owned_path = NULL;
-    if (entry->path) {
-        size_t n = strlen(entry->path) + 1;
-        owned_path = (char *)malloc(n);
-        if (!owned_path) {
-            return false;
-        }
-        memcpy(owned_path, entry->path, n);
+    const char *owned_path;
+    if (!copy_path(entry->path, &owned_path)) {
+        return false;
     }
 
     if (catalog->count == catalog->capacity) {
@@ -54,7 +64,7 @@ bool hk_image_catalog_add_entry(hk_image_catalog_t *catalog,
         hk_image_entry_t *grown = (hk_image_entry_t *)realloc(
             catalog->entries, new_capacity * sizeof(hk_image_entry_t));
         if (!grown) {
-            free(owned_path);
+            free((char *)owned_path);
             return false;
         }
         catalog->entries = grown;
@@ -125,67 +135,163 @@ size_t hk_image_catalog_match(const hk_image_catalog_t *catalog,
     return visited;
 }
 
-bool hk_image_catalog_contains_header(const hk_image_catalog_t *catalog,
-                                      const void *header) {
-    if (!catalog || !header) {
-        return false;
-    }
-    for (size_t i = 0; i < catalog->count; i++) {
-        if (catalog->entries[i].header == header) {
-            return true;
-        }
-    }
-    return false;
+static bool same_image(const hk_image_entry_t *a, const hk_image_entry_t *b) {
+    return a->header == b->header && a->slide == b->slide &&
+           a->is_main_executable == b->is_main_executable &&
+           a->uuid_present == b->uuid_present &&
+           (!a->uuid_present || memcmp(a->uuid, b->uuid, sizeof(a->uuid)) == 0) &&
+           ((!a->path && !b->path) ||
+            (a->path && b->path && strcmp(a->path, b->path) == 0));
 }
 
-bool hk_image_catalog_populate_from_dyld(hk_image_catalog_t *catalog) {
+static size_t header_bucket(const void *header, size_t mask) {
+    uintptr_t value = (uintptr_t)header >> 3;
+    value ^= value >> 17;
+    value *= (uintptr_t)0x9e3779b1u;
+    value ^= value >> 11;
+    return (size_t)value & mask;
+}
+
+// Index of the unclaimed live image identical to `entry`, or `count`.
+static size_t find_live(const hk_image_entry_t *live, size_t count,
+                        const size_t *table, size_t mask, const bool *claimed,
+                        const hk_image_entry_t *entry) {
+    for (size_t slot = header_bucket(entry->header, mask); table[slot];
+         slot = (slot + 1) & mask) {
+        size_t i = table[slot] - 1;
+        if (!claimed[i] && same_image(entry, &live[i])) {
+            return i;
+        }
+    }
+    return count;
+}
+
+bool hk_image_catalog_reconcile(hk_image_catalog_t *catalog,
+                                const hk_image_entry_t *live, size_t live_count,
+                                size_t *out_added) {
+    if (out_added) {
+        *out_added = 0;
+    }
+    // Open addressing, at most half full, so every probe reaches an empty slot.
+    size_t buckets = 2;
+    while (buckets < live_count * 2) {
+        buckets *= 2;
+    }
+    const size_t slots = live_count ? live_count : 1;
+    hk_image_entry_t *next = (hk_image_entry_t *)malloc(slots * sizeof(*next));
+    size_t *table = (size_t *)calloc(buckets, sizeof(*table));
+    bool *claimed = (bool *)calloc(slots, sizeof(*claimed));
+    if (!next || !table || !claimed) {
+        free(next);
+        free(table);
+        free(claimed);
+        return false;
+    }
+    for (size_t i = 0; i < live_count; i++) {
+        size_t slot = header_bucket(live[i].header, buckets - 1);
+        while (table[slot]) {
+            slot = (slot + 1) & (buckets - 1);
+        }
+        table[slot] = i + 1;
+    }
+
+    // Survivors keep their catalog order and their path storage: prepared
+    // state borrows those pointers.
+    size_t kept = 0;
+    for (size_t i = 0; i < catalog->count; i++) {
+        size_t match = find_live(live, live_count, table, buckets - 1, claimed,
+                                 &catalog->entries[i]);
+        if (match != live_count) {
+            claimed[match] = true;
+            next[kept++] = catalog->entries[i];
+        }
+    }
+    free(table);
+
+    bool copied = true;
+    size_t total = kept;
+    for (size_t i = 0; copied && i < live_count; i++) {
+        if (!claimed[i]) {
+            next[total] = live[i];
+            copied = copy_path(live[i].path, &next[total].path);
+            total += copied;
+        }
+    }
+    free(claimed);
+    if (!copied || (total == kept && kept == catalog->count)) {
+        for (size_t i = kept; i < total; i++) {
+            free((char *)next[i].path);
+        }
+        free(next);
+        return copied;
+    }
+
+    for (size_t i = 0, k = 0; i < catalog->count; i++) {
+        if (k < kept && next[k].path == catalog->entries[i].path) {
+            k++;
+        } else {
+            free((char *)catalog->entries[i].path);
+        }
+    }
+    free(catalog->entries);
+    catalog->entries = next;
+    catalog->count = total;
+    catalog->capacity = live_count;
+    catalog->generation++;
+    if (out_added) {
+        *out_added = total - kept;
+    }
+    return true;
+}
+
+bool hk_image_catalog_populate_from_dyld(hk_image_catalog_t *catalog,
+                                         size_t *out_added) {
+    if (out_added) {
+        *out_added = 0;
+    }
 #if defined(__APPLE__)
     if (!catalog) {
         return false;
     }
-
-    bool all_added = true;
     const uint32_t count = _dyld_image_count();
+    hk_image_entry_t *live =
+        (hk_image_entry_t *)calloc(count ? count : 1, sizeof(*live));
+    if (!live) {
+        return false;
+    }
+
+    // An image that cannot be read is left out, not a reason to abandon the
+    // rest: an empty catalog means "scope not checked" (HKImageScope.c).
+    bool complete = true;
+    size_t live_count = 0;
     for (uint32_t i = 0; i < count; i++) {
         const struct mach_header *header = _dyld_get_image_header(i);
         const char *path = _dyld_get_image_name(i);
-        if (!header || !path) {
-            all_added = false;
-            continue;
-        }
-        // Refresh is idempotent: a runtime that calls it after a new image
-        // loads must not duplicate every image it already catalogued.
-        if (hk_image_catalog_contains_header(catalog, header)) {
-            continue;
-        }
-
-        hk_macho_header_t parsed;
-        if (hk_macho_peek_header(header, HK_MACHO_HEADER_64_SIZE, &parsed) != HK_MACHO_OK) {
-            all_added = false;
+        const uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+        hk_macho_loaded_image_t image;
+        const hk_macho_status_t status =
+            hk_macho_describe_loaded_image(header, slide, &image);
+        // A malformed command still leaves a usable header.
+        if (!path || (status != HK_MACHO_OK && status != HK_MACHO_MALFORMED)) {
+            complete = false;
             continue;
         }
 
-        hk_image_entry_t entry;
-        memset(&entry, 0, sizeof(entry));
-        entry.path = path;
-        entry.header = header;
-        entry.slide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+        hk_image_entry_t *entry = &live[live_count++];
+        entry->path = path;
+        entry->header = header;
+        entry->slide = slide;
         // Jailbreak injection can place a dylib before the executable in the
         // dyld list, so index 0 is not a reliable main-image test.
-        entry.is_main_executable = (parsed.filetype == HK_MH_EXECUTE);
-
-        const size_t command_size = HK_MACHO_HEADER_64_SIZE + parsed.sizeofcmds;
-        if (hk_macho_copy_uuid(header, command_size, entry.uuid) ==
-            HK_MACHO_OK) {
-            entry.uuid_present = true;
-        }
-
-        if (!hk_image_catalog_add_entry(catalog, &entry)) {
-            all_added = false;
-            break;
-        }
+        entry->is_main_executable = (image.filetype == HK_MH_EXECUTE);
+        entry->uuid_present = image.uuid_present;
+        memcpy(entry->uuid, image.uuid, sizeof(entry->uuid));
     }
-    return all_added;
+    if (!hk_image_catalog_reconcile(catalog, live, live_count, out_added)) {
+        complete = false;
+    }
+    free(live);
+    return complete;
 #else
     (void)catalog;
     return false;

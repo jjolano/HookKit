@@ -307,6 +307,24 @@ static hk_prepare_result_t rebind_prepare_one_ctx_status(void *engine_ctx,
     return HK_PREPARE_OK;
 }
 
+static bool rebind_revalidate_one_ctx(void *engine_ctx,
+                                      const hk_hook_spec_t *spec,
+                                      void *prepared,
+                                      const hk_artifact_sink_t *expected) {
+    (void)engine_ctx;
+    (void)spec;
+    const rebind_bundle_t *bundle = prepared;
+    if (!bundle) {
+        return false;
+    }
+    for (size_t i = 0; i < bundle->count; i++) {
+        if (!hk_rebind_revalidate(&bundle->entries[i].plan, expected)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static hk_mutation_state_t rebind_commit_one_ctx(void *engine_ctx,
                                                  const hk_hook_spec_t *spec,
                                                  void *prepared,
@@ -318,6 +336,9 @@ static hk_mutation_state_t rebind_commit_one_ctx(void *engine_ctx,
         return HK_MUTATION_NONE;
     }
     rebind_bundle_t *bundle = prepared;
+    if (bundle->originals_agree && bundle->original) {
+        hk_artifact_sink_publish_original(sink, (void *)(uintptr_t)bundle->original);
+    }
     uint32_t total_written = 0;
     for (size_t i = 0; i < bundle->count; i++) {
         uint32_t written = 0;
@@ -334,9 +355,6 @@ static hk_mutation_state_t rebind_commit_one_ctx(void *engine_ctx,
             }
             return HK_MUTATION_NONE;
         }
-    }
-    if (sink && bundle->originals_agree && bundle->original != 0) {
-        sink->published_original = (void *)(uintptr_t)bundle->original;
     }
     return HK_MUTATION_COMPLETE;
 }
@@ -375,6 +393,7 @@ static void rebind_release_prepared(void *engine_ctx, void *prepared) {
 static const hk_engine_vtable_t g_rebind_vtable = {
     .describe = rebind_describe,
     .prepare_one_ctx_status = rebind_prepare_one_ctx_status,
+    .revalidate_one_ctx = rebind_revalidate_one_ctx,
     .commit_one_ctx = rebind_commit_one_ctx,
     .verify_one_ctx = rebind_verify_one_ctx,
     .release_prepared = rebind_release_prepared,

@@ -79,13 +79,12 @@ typedef struct {
     // shares a mechanism across two vtables cannot record the wrong one.
     const char *engine_id;
 
-    // Engine OUTPUT for the current hook: the original/continuation pointer
-    // it preserved, or NULL if it produced none. The commit loop resets
-    // this to NULL before each hook and reads it after commit_one to build
-    // the hook's original slot (HKInstalled.h). Distinct from the artifact
-    // channel: the artifact is the inspectable record, this is the live
-    // pointer a replacement will actually load through.
+    // Original publication is distinct from the artifact channel. Engines
+    // publish to the replacement's cell before activation, not just to the
+    // commit result. Only the legacy facade supplies a caller-owned cell.
     void *published_original;
+    void **original_slot;
+    void **legacy_original;
 
     // Optional continuation description produced by engines that preserve an
     // executable predecessor. The core copies it into the per-hook result;
@@ -112,6 +111,20 @@ typedef struct {
     hk_effects_t observed_effects;
 } hk_artifact_sink_t;
 
+static inline void hk_artifact_sink_publish_original(hk_artifact_sink_t *sink,
+                                                      void *original) {
+    if (!sink) {
+        return;
+    }
+    sink->published_original = original;
+    if (sink->original_slot) {
+        __atomic_store_n(sink->original_slot, original, __ATOMIC_RELEASE);
+    }
+    if (sink->legacy_original) {
+        __atomic_store_n(sink->legacy_original, original, __ATOMIC_RELEASE);
+    }
+}
+
 // Stamps the contextual identity onto a copy of *artifact (overwriting any
 // the engine left set -- the sink is authoritative for it) and
 // appends it to the sink's ledger. Returns false on a NULL argument or when
@@ -123,6 +136,8 @@ bool hk_artifact_sink_record(hk_artifact_sink_t *sink, const hk_artifact_t *arti
 // Creates an empty ledger. NULL on OOM.
 hk_artifact_ledger_t *hk_artifact_ledger_create(void);
 
+// Drops the caller's reference. The records live on while a history that the
+// ledger was published to still holds one.
 void hk_artifact_ledger_destroy(hk_artifact_ledger_t *ledger);
 
 // Appends one artifact (copied by value -- see the ownership note above).
@@ -135,10 +150,6 @@ bool hk_artifact_ledger_append(hk_artifact_ledger_t *ledger,
                                const hk_artifact_t *artifact);
 
 size_t hk_artifact_ledger_count(const hk_artifact_ledger_t *ledger);
-
-// Appends a value-copy of every record in `source`.
-bool hk_artifact_ledger_append_ledger(hk_artifact_ledger_t *ledger,
-                                      const hk_artifact_ledger_t *source);
 
 // Marks the artifacts emitted by one verified commit. The range is bounded
 // by the caller's pre/post counts, so no artifact from another hook can be
@@ -154,9 +165,24 @@ bool hk_artifact_ledger_mark_compensated(hk_artifact_ledger_t *ledger,
                                          size_t start,
                                          size_t count);
 
-// Process-wide accumulation. The process ledger intentionally lives until
-// process exit; its public read side is an immutable snapshot.
-bool hk_artifact_process_append_ledger(const hk_artifact_ledger_t *source);
+// One runtime's published ledgers, oldest first.
+typedef struct {
+    hk_artifact_ledger_t *first;
+    hk_artifact_ledger_t *last;
+} hk_artifact_history_t;
+
+// Adds a finished ledger to the runtime's history and to the process history,
+// which lives until process exit. Both share the ledger instead of copying it,
+// so this cannot fail: it runs after the mutation the records describe.
+// Publish a ledger once, and do not change it afterwards.
+void hk_artifact_ledger_publish(hk_artifact_ledger_t *ledger,
+                                hk_artifact_history_t *runtime_history);
+
+// Releases a runtime's history. The process history is unaffected.
+void hk_artifact_history_clear(hk_artifact_history_t *runtime_history);
+
+hk_status_t hk_artifact_history_snapshot(const hk_artifact_history_t *runtime_history,
+                                         hk_artifact_snapshot_t **out_snapshot);
 hk_status_t hk_artifact_process_snapshot(hk_artifact_snapshot_t **out_snapshot);
 
 // Deep-copies the ledger's current contents into a fresh immutable

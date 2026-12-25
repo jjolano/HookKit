@@ -110,8 +110,13 @@ hk_objc_status_t hk_objc_prepare(const hk_objc_runtime_t *rt,
 }
 
 bool hk_objc_revalidate(const hk_objc_runtime_t *rt,
-                        const hk_objc_plan_t *plan) {
+                        const hk_objc_plan_t *plan,
+                        const hk_artifact_sink_t *expected) {
     if (!runtime_complete(rt) || !plan || !plan->captured) {
+        return false;
+    }
+    if (expected && expected->require_predecessor_match &&
+        plan->original_imp != expected->required_predecessor) {
         return false;
     }
     void *method = rt->get_instance_method(rt->ctx, plan->cls, plan->sel);
@@ -128,16 +133,11 @@ hk_mutation_state_t hk_objc_commit(const hk_objc_runtime_t *rt,
         return HK_MUTATION_NONE;
     }
 
-    if (sink && sink->require_predecessor_match &&
-        plan->original_imp != sink->required_predecessor) {
-        return HK_MUTATION_NONE;
-    }
-
     // Invariant #3: the method must still resolve to what prepare captured.
     // If someone else replaced it in between, their implementation is the
     // live original -- overwriting it while reporting ours would publish a
     // predecessor that is no longer real.
-    if (!hk_objc_revalidate(rt, plan)) {
+    if (!hk_objc_revalidate(rt, plan, sink)) {
         return HK_MUTATION_NONE;
     }
 
@@ -146,6 +146,7 @@ hk_mutation_state_t hk_objc_commit(const hk_objc_runtime_t *rt,
     if (out_original) {
         *out_original = plan->original_imp;
     }
+    hk_artifact_sink_publish_original(sink, plan->original_imp);
 
     void *replaced = rt->replace_method(rt->ctx, plan->cls, plan->sel,
                                         replacement, plan->types);
@@ -157,6 +158,9 @@ hk_mutation_state_t hk_objc_commit(const hk_objc_runtime_t *rt,
     void *original = replaced ? replaced : plan->original_imp;
     if (replaced && out_original) {
         *out_original = replaced;
+    }
+    if (original != plan->original_imp) {
+        hk_artifact_sink_publish_original(sink, original);
     }
 
     if (sink) {

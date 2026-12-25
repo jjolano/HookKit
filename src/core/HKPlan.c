@@ -208,6 +208,9 @@ static void hk_hook_free(struct hk_hook *hook) {
         return;
     }
     hk_hook_release_prepared(hook);
+    if (hook->installation && !hook->installation->retained) {
+        free(hook->installation);
+    }
     free(hook->target_key);
     free(hook->stable_hook_id_owned);
     free(hook->owned_symbol_name);
@@ -225,12 +228,72 @@ static void hk_hook_free(struct hk_hook *hook) {
     free(hook);
 }
 
-static bool hk_hooks_target_equal(const struct hk_hook *left,
-                                  const struct hk_hook *right) {
-    return left && right && left->target_key && right->target_key &&
-           left->target_key_size == right->target_key_size &&
-           memcmp(left->target_key, right->target_key,
-                  left->target_key_size) == 0;
+static struct hk_hook *hk_plan_bucket(const hk_plan_t *plan, int index,
+                                      uint32_t hash) {
+    return plan->buckets
+        ? plan->buckets[hash & (plan->hook_capacity - 1)][index] : NULL;
+}
+
+static bool hk_plan_has_id(const hk_plan_t *plan, const char *id, uint32_t hash) {
+    const struct hk_hook *hook = hk_plan_bucket(plan, HK_PLAN_BY_ID, hash);
+    while (hook && (hook->index_hash[HK_PLAN_BY_ID] != hash ||
+                    strcmp(hook->stable_hook_id_owned, id) != 0)) {
+        hook = hook->index_next[HK_PLAN_BY_ID];
+    }
+    return hook != NULL;
+}
+
+static bool hk_plan_has_target(const hk_plan_t *plan, const uint8_t *key,
+                               size_t key_size, uint32_t hash) {
+    const struct hk_hook *hook = hk_plan_bucket(plan, HK_PLAN_BY_TARGET, hash);
+    while (hook && (hook->index_hash[HK_PLAN_BY_TARGET] != hash ||
+                    hook->target_key_size != key_size ||
+                    memcmp(hook->target_key, key, key_size) != 0)) {
+        hook = hook->index_next[HK_PLAN_BY_TARGET];
+    }
+    return hook != NULL;
+}
+
+// Compares addresses only: `candidate` may be another plan's hook, or garbage.
+static bool hk_plan_owns_hook(const hk_plan_t *plan, const hk_hook_t *candidate) {
+    const struct hk_hook *hook = hk_plan_bucket(
+        plan, HK_PLAN_BY_ADDRESS, hk_hash_bytes(&candidate, sizeof(candidate)));
+    while (hook && hook != candidate) {
+        hook = hook->index_next[HK_PLAN_BY_ADDRESS];
+    }
+    return hook != NULL;
+}
+
+static void hk_plan_index_hook(hk_plan_t *plan, struct hk_hook *hook) {
+    for (int index = 0; index < HK_PLAN_INDEX_COUNT; index++) {
+        struct hk_hook **head = &plan->buckets[
+            hook->index_hash[index] & (plan->hook_capacity - 1)][index];
+        hook->index_next[index] = *head;
+        *head = hook;
+    }
+}
+
+// Doubles the hook array and rebuilds the index. False leaves the plan as is.
+static bool hk_plan_grow_hooks(hk_plan_t *plan) {
+    const size_t capacity = plan->hook_capacity ? plan->hook_capacity * 2 : 4;
+    struct hk_hook *(*buckets)[HK_PLAN_INDEX_COUNT] =
+        calloc(capacity, sizeof(*buckets));
+    if (!buckets) {
+        return false;
+    }
+    struct hk_hook **hooks = realloc(plan->hooks, capacity * sizeof(*hooks));
+    if (!hooks) {
+        free(buckets);
+        return false;
+    }
+    free(plan->buckets);
+    plan->buckets = buckets;
+    plan->hooks = hooks;
+    plan->hook_capacity = capacity;
+    for (size_t i = 0; i < plan->hook_count; i++) {
+        hk_plan_index_hook(plan, hooks[i]);
+    }
+    return true;
 }
 
 hk_status_t hk_plan_create(
@@ -288,6 +351,7 @@ void hk_plan_release(hk_plan_t *plan) {
         hk_hook_free(hook);
     }
     free(plan->hooks);
+    free(plan->buckets);
     for (size_t i = 0; i < plan->domain_count; i++) {
         free(plan->domains[i]->stable_domain_id_owned);
         free(plan->domains[i]);
@@ -679,6 +743,34 @@ static void hk_hook_apply_verification(struct hk_hook *hook,
     out->error_message.length = strlen(out->error_message.data);
 }
 
+static const char *const HK_OWNERSHIP_CONFLICT =
+    "existing target ownership is not chainable by this engine";
+
+// Whether this hook's engine may install on top of the target's current owner.
+static bool hk_hook_ownership_allows(const struct hk_hook *hook,
+                                     const hk_ownership_state_t *ownership) {
+    if (!ownership->present) {
+        return true;
+    }
+    hk_engine_capabilities_t caps = hook->matched_engine->describe();
+    return (caps.chainable_target_kinds &
+            HK_TARGET_KIND_BIT(hook->spec.target_kind)) != 0 &&
+           hk_engine_ids_equal(caps.engine_id, ownership->engine_id);
+}
+
+static bool hk_hook_dispatch_revalidate(const struct hk_hook *hook,
+                                        const hk_ownership_state_t *ownership) {
+    if (!hook->matched_engine->revalidate_one_ctx) {
+        return true;
+    }
+    const hk_artifact_sink_t expected = {
+        .require_predecessor_match = ownership->present,
+        .required_predecessor = ownership->head_replacement,
+    };
+    return hook->matched_engine->revalidate_one_ctx(
+        hook->matched_engine_ctx, &hook->spec, hook->prepared_state, &expected);
+}
+
 // The single commit path used by hk_plan_commit and
 // hk_runtime_drain_pending. The ownership lock spans gate, mutation,
 // verification, and ownership publication so all three phases order the
@@ -706,14 +798,9 @@ static void hk_commit_one(hk_runtime_t *runtime,
     hk_ownership_lookup_locked(hook->target_key, hook->target_key_size,
                                &ownership);
     hk_engine_capabilities_t caps = hook->matched_engine->describe();
-    const hk_target_kind_mask_t target_bit =
-        HK_TARGET_KIND_BIT(hook->spec.target_kind);
-    if (ownership.present &&
-        (!(caps.chainable_target_kinds & target_bit) ||
-         !hk_engine_ids_equal(caps.engine_id, ownership.engine_id))) {
-        hk_plan_set_ownership_error(
-            out, HK_OUTCOME_CONFLICT,
-            "existing target ownership is not chainable by this engine");
+    if (!hk_hook_ownership_allows(hook, &ownership)) {
+        hk_plan_set_ownership_error(out, HK_OUTCOME_CONFLICT,
+                                    HK_OWNERSHIP_CONFLICT);
         if (failed) (*failed)++;
         hook->result = *out;
         hk_ownership_unlock();
@@ -727,6 +814,9 @@ static void hk_commit_one(hk_runtime_t *runtime,
     sink.runtime_owner_id = hk_runtime_owner_id(runtime);
     sink.request_id = hook->hook_id;
     sink.engine_id = caps.engine_id;
+    sink.original_slot =
+        hook->installation ? &hook->installation->slot.original : NULL;
+    sink.legacy_original = hook->legacy_original;
     sink.has_continuation = hook->has_prepared_continuation;
     sink.continuation = hook->prepared_continuation;
     sink.require_predecessor_match = ownership.present;
@@ -734,6 +824,10 @@ static void hk_commit_one(hk_runtime_t *runtime,
     const size_t artifact_start = hk_artifact_ledger_count(ledger);
 
     hk_mutation_state_t mutation = hk_hook_dispatch_commit(hook, &sink);
+    if (mutation == HK_MUTATION_NONE) {
+        // Nothing can be calling through it, and its backing may be reclaimed.
+        hk_artifact_sink_publish_original(&sink, NULL);
+    }
     if (sink.record_failed && mutation == HK_MUTATION_COMPLETE) {
         mutation = HK_MUTATION_UNKNOWN;
     }
@@ -751,7 +845,7 @@ static void hk_commit_one(hk_runtime_t *runtime,
     hk_hook_apply_verification(hook, ledger, artifact_start, &mutation, out);
     if (mutation == HK_MUTATION_COMPLETE &&
         !hk_ownership_record_locked(
-            hook->target_key, hook->target_key_size, caps.engine_id,
+            &ownership, hook->target_key, hook->target_key_size, caps.engine_id,
             hook->spec.replacement)) {
         mutation = HK_MUTATION_UNKNOWN;
         hk_result_set_error(out, "core",
@@ -779,19 +873,17 @@ static void hk_commit_one(hk_runtime_t *runtime,
         out->outcome = HK_OUTCOME_ACTIVE;
         if (active) (*active)++;
         if (sink.published_original) {
-            hk_id_t installed_id = hk_id_generate();
-            out->installed_id = installed_id;
-            out->original_available = true;
-            hk_installed_hook_t *rec =
-                hk_installed_record_create(installed_id,
-                                           sink.published_original, out);
-            if (rec) {
-                hook->installed = rec;
-            } else {
-                // The mutation happened, but the process-lifetime handle
-                // could not be retained; do not advertise a false slot.
-                out->installed_id = (hk_id_t){0};
-                out->original_available = false;
+            // An HK_ORIGINAL_NONE request has no slot, but an engine that
+            // produced an original anyway still gets an installed handle.
+            if (!hook->installation) {
+                hook->installation = hk_installed_record_alloc();
+                if (hook->installation) {
+                    hook->installation->slot.original = sink.published_original;
+                }
+            }
+            if (hook->installation) {
+                out->installed_id = hk_id_generate();
+                out->original_available = true;
             }
         }
         break;
@@ -808,6 +900,10 @@ static void hk_commit_one(hk_runtime_t *runtime,
         out->outcome = HK_OUTCOME_FAILED_UNKNOWN;
         if (failed) (*failed)++;
         break;
+    }
+    // PARTIAL and UNKNOWN retain it too: the replacement may be live.
+    if (mutation != HK_MUTATION_NONE && hook->installation) {
+        hk_installed_record_retain(hook->installation, out);
     }
     hook->result = *out;
 }
@@ -849,10 +945,10 @@ hk_status_t hk_plan_add_hook(
         // catch it, so it does, rather than deferring to hk_plan_analyze.
         return HK_STATUS_INVALID_ARGUMENT;
     }
-    for (size_t i = 0; i < plan->hook_count; i++) {
-        if (strcmp(plan->hooks[i]->stable_hook_id_owned, spec->stable_hook_id) == 0) {
-            return HK_STATUS_INVALID_ARGUMENT;
-        }
+    const uint32_t id_hash =
+        hk_hash_bytes(spec->stable_hook_id, strlen(spec->stable_hook_id));
+    if (hk_plan_has_id(plan, spec->stable_hook_id, id_hash)) {
+        return HK_STATUS_INVALID_ARGUMENT;
     }
     if (spec->domain) {
         bool found = false;
@@ -872,17 +968,7 @@ hk_status_t hk_plan_add_hook(
         return HK_STATUS_INVALID_ARGUMENT;
     }
     for (size_t i = 0; i < spec->commit_after_count; i++) {
-        if (!spec->commit_after[i]) {
-            return HK_STATUS_INVALID_ARGUMENT;
-        }
-        bool found = false;
-        for (size_t j = 0; j < plan->hook_count; j++) {
-            if (plan->hooks[j] == spec->commit_after[i]) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
+        if (!hk_plan_owns_hook(plan, spec->commit_after[i])) {
             // Must already be a member of this plan: hk_hook_spec_t is
             // deep-copied once at add time with no update API, so a
             // forward reference to a not-yet-added hook could never
@@ -918,14 +1004,17 @@ hk_status_t hk_plan_add_hook(
         hk_hook_free(hook);
         return HK_STATUS_OUT_OF_MEMORY;
     }
-    for (size_t i = 0; i < plan->hook_count; i++) {
-        if (hk_hooks_target_equal(plan->hooks[i], hook)) {
-            // Sibling hooks prepare against the same pre-commit state, so
-            // they cannot form a reliable chain. Deliberate chaining uses
-            // separate plans, where each successor sees a published head.
-            hk_hook_free(hook);
-            return HK_STATUS_INVALID_ARGUMENT;
-        }
+    hook->index_hash[HK_PLAN_BY_ID] = id_hash;
+    hook->index_hash[HK_PLAN_BY_TARGET] =
+        hk_hash_bytes(hook->target_key, hook->target_key_size);
+    hook->index_hash[HK_PLAN_BY_ADDRESS] = hk_hash_bytes(&hook, sizeof(hook));
+    if (hk_plan_has_target(plan, hook->target_key, hook->target_key_size,
+                           hook->index_hash[HK_PLAN_BY_TARGET])) {
+        // Sibling hooks prepare against the same pre-commit state, so
+        // they cannot form a reliable chain. Deliberate chaining uses
+        // separate plans, where each successor sees a published head.
+        hk_hook_free(hook);
+        return HK_STATUS_INVALID_ARGUMENT;
     }
 
     if (spec->commit_after_count > 0) {
@@ -940,6 +1029,13 @@ hk_status_t hk_plan_add_hook(
     }
     hook->spec.commit_after = hook->owned_commit_after;
 
+    if (spec->original_requirement != HK_ORIGINAL_NONE) {
+        hook->installation = hk_installed_record_alloc();
+        if (!hook->installation) {
+            hk_hook_free(hook);
+            return HK_STATUS_OUT_OF_MEMORY;
+        }
+    }
     hook->hook_id = hk_id_generate();
 
     memset(&hook->result, 0, sizeof(hook->result));
@@ -949,17 +1045,12 @@ hk_status_t hk_plan_add_hook(
     hook->result.outcome = HK_OUTCOME_UNANALYZED;
     hook->result.mutation = HK_MUTATION_NONE;
 
-    if (plan->hook_count == plan->hook_capacity) {
-        size_t new_capacity = plan->hook_capacity == 0 ? 4 : plan->hook_capacity * 2;
-        struct hk_hook **grown = (struct hk_hook **)realloc(
-            plan->hooks, new_capacity * sizeof(struct hk_hook *));
-        if (!grown) {
-            hk_hook_free(hook);
-            return HK_STATUS_OUT_OF_MEMORY;
-        }
-        plan->hooks = grown;
-        plan->hook_capacity = new_capacity;
+    if (plan->hook_count == plan->hook_capacity && !hk_plan_grow_hooks(plan)) {
+        hk_hook_free(hook);
+        return HK_STATUS_OUT_OF_MEMORY;
     }
+    hk_plan_index_hook(plan, hook);
+    hook->plan_index = plan->hook_count;
     plan->hooks[plan->hook_count++] = hook;
 
     *out_hook = hook;
@@ -1058,16 +1149,31 @@ static void hk_hook_analyze_one(const hk_plan_t *plan, struct hk_hook *hook, hk_
     hk_engine_capabilities_t best_caps;
     memset(&best_caps, 0, sizeof(best_caps));
     hk_reachability_t best_reach = 0;
+    hk_constraints_t constraints =
+        hk_effective_constraints(hook->spec.constraints, hook->spec.continuation_policy);
 
     for (size_t i = 0; i < plan->runtime->engine_count; i++) {
         const hk_engine_vtable_t *candidate = plan->runtime->engines[i];
-        void *candidate_ctx = plan->runtime->engine_ctxs[i];
         hk_engine_capabilities_t caps = candidate->describe();
+        if (!hk_engine_eligible_minimal_full(&caps, hook->spec.target_kind,
+                                             hook->spec.required_reach,
+                                             hook->spec.original_requirement,
+                                             constraints) ||
+            !hk_engine_honors_symbol_defining_scope(hook, &caps) ||
+            !hk_engine_supports_install_context(
+                &caps, plan->runtime->config.install_context) ||
+            !hk_engine_supports_platform(
+                &caps, plan->runtime->platform_architecture,
+                plan->runtime->platform_ios_version,
+                plan->runtime->engine_testing[i])) {
+            continue;
+        }
         hk_reachability_t effective_reach =
             hk_engine_effective_reach(plan, hook, &caps);
+        void *candidate_ctx = plan->runtime->engine_ctxs[i];
         uint32_t route_rank = 0;
-
-        if (!hk_engine_discoverable(candidate, candidate_ctx)) {
+        if ((hook->spec.required_reach & ~effective_reach) != 0 ||
+            !hk_engine_discoverable(candidate, candidate_ctx)) {
             continue;
         }
         if (candidate->analyze_operation) {
@@ -1087,20 +1193,7 @@ static void hk_hook_analyze_one(const hk_plan_t *plan, struct hk_hook *hook, hk_
                 continue;
             }
         }
-        if (!hk_engine_eligible_minimal_full(&caps, hook->spec.target_kind,
-                                             hook->spec.required_reach,
-                                             hook->spec.original_requirement,
-                                             hk_effective_constraints(
-                                                 hook->spec.constraints,
-                                                 hook->spec.continuation_policy)) ||
-            (hook->spec.required_reach & ~effective_reach) != 0 ||
-            !hk_engine_honors_symbol_defining_scope(hook, &caps) ||
-            !hk_engine_supports_install_context(
-                &caps, plan->runtime->config.install_context) ||
-            !hk_engine_supports_platform(
-                &caps, plan->runtime->platform_architecture,
-                plan->runtime->platform_ios_version,
-                plan->runtime->engine_testing[i])) {
+        if ((hook->spec.required_reach & ~effective_reach) != 0) {
             continue;
         }
         unsigned preferred = (unsigned)__builtin_popcountll(
@@ -1194,25 +1287,17 @@ void hk_runtime_free_pending_hooks(hk_runtime_t *runtime) {
     runtime->pending_capacity = 0;
 }
 
-// Publishes one phase's results and artifact ledger. On success the report
-// owns `ledger`; on failure the caller still owns it.
-static hk_status_t hk_publish_report(hk_runtime_t *runtime,
-                                     const hk_hook_result_t *results,
-                                     size_t count,
-                                     hk_artifact_ledger_t *ledger,
-                                     hk_report_t **out_report) {
-    hk_report_t *report = hk_report_create(results, count, ledger);
-    if (!report) {
-        return HK_STATUS_OUT_OF_MEMORY;
-    }
-    (void)hk_runtime_append_artifacts(runtime, ledger);
-    (void)hk_artifact_process_append_ledger(ledger);
+// Hands one finished phase's report to the caller, or releases it, and
+// publishes its artifacts. Allocates nothing: the targets may already be
+// written, so nothing here may fail.
+static void hk_publish_report(hk_runtime_t *runtime, hk_report_t *report,
+                              hk_report_t **out_report) {
+    hk_artifact_ledger_publish(report->artifacts, &runtime->artifacts);
     if (out_report) {
         *out_report = report;
     } else {
         hk_report_release(report);
     }
-    return HK_STATUS_OK;
 }
 
 // Retries every queued hook, in queue order.
@@ -1235,20 +1320,15 @@ hk_status_t hk_runtime_drain_pending(hk_runtime_t *runtime, hk_report_t **out_re
     }
 
     const size_t n = runtime->pending_count;
-    hk_hook_result_t *results = (hk_hook_result_t *)calloc(n, sizeof(*results));
-    if (!results) {
-        return HK_STATUS_OUT_OF_MEMORY;
-    }
-    hk_artifact_ledger_t *ledger = hk_artifact_ledger_create();
-    if (!ledger) {
-        free(results);
+    hk_report_t *report = hk_report_create_with_ledger(n);
+    if (!report) {
         return HK_STATUS_OUT_OF_MEMORY;
     }
 
     size_t keep = 0;
     for (size_t i = 0; i < n; i++) {
         struct hk_hook *hook = runtime->pending[i];
-        hk_hook_result_t *out = &results[i];
+        hk_hook_result_t *out = &report->results[i];
         *out = hook->result;
 
         hk_prepare_diag_t diag;
@@ -1266,20 +1346,15 @@ hk_status_t hk_runtime_drain_pending(hk_runtime_t *runtime, hk_report_t **out_re
 
         out->image_generation =
             hk_image_catalog_generation(runtime->catalog);
-        hk_commit_one(runtime, hook->result.plan_id, hook, out, ledger,
-                      NULL, NULL);
+        hk_commit_one(runtime, hook->result.plan_id, hook, out,
+                      report->artifacts, NULL, NULL);
         // Installed or failed, it is no longer waiting on anything.
         hk_hook_free(hook);
     }
     runtime->pending_count = keep;
 
-    hk_status_t status =
-        hk_publish_report(runtime, results, n, ledger, out_report);
-    free(results);
-    if (status != HK_STATUS_OK) {
-        hk_artifact_ledger_destroy(ledger);
-    }
-    return status;
+    hk_publish_report(runtime, report, out_report);
+    return HK_STATUS_OK;
 }
 
 hk_status_t hk_plan_analyze(hk_plan_t *plan, hk_report_t **out_report) {
@@ -1299,26 +1374,17 @@ hk_status_t hk_plan_analyze(hk_plan_t *plan, hk_report_t **out_report) {
         return HK_STATUS_INVALID_STATE;
     }
 
-    hk_hook_result_t *results = NULL;
-    if (plan->hook_count > 0) {
-        results = (hk_hook_result_t *)malloc(plan->hook_count * sizeof(hk_hook_result_t));
-        if (!results) {
-            return HK_STATUS_OUT_OF_MEMORY;
-        }
+    hk_report_t *report = hk_report_create(plan->hook_count);
+    if (!report) {
+        return HK_STATUS_OUT_OF_MEMORY;
     }
 
     for (size_t i = 0; i < plan->hook_count; i++) {
-        hk_hook_analyze_one(plan, plan->hooks[i], &results[i]);
-        plan->hooks[i]->result = results[i];  // hk_hook_copy_result reads this directly
+        hk_hook_analyze_one(plan, plan->hooks[i], &report->results[i]);
+        plan->hooks[i]->result = report->results[i];  // hk_hook_copy_result reads this directly
     }
 
-    hk_status_t status = hk_publish_report(
-        plan->runtime, results, plan->hook_count, NULL, out_report);
-    free(results);
-    if (status != HK_STATUS_OK) {
-        return status;
-    }
-
+    hk_publish_report(plan->runtime, report, out_report);
     plan->state = HK_PLAN_ANALYZED;
     return HK_STATUS_OK;
 }
@@ -1520,26 +1586,24 @@ hk_status_t hk_plan_prepare(hk_plan_t *plan, hk_report_t **out_report) {
         return HK_STATUS_INVALID_STATE;
     }
 
-    hk_hook_result_t *results = NULL;
-    if (plan->hook_count > 0) {
-        results = (hk_hook_result_t *)malloc(plan->hook_count * sizeof(hk_hook_result_t));
-        if (!results) {
-            return HK_STATUS_OUT_OF_MEMORY;
-        }
+    hk_report_t *report = hk_report_create(plan->hook_count);
+    if (!report) {
+        return HK_STATUS_OUT_OF_MEMORY;
     }
+    hk_hook_result_t *results = report->results;
 
     bool *domain_gate_ok = NULL;
     bool *domain_prepare_failed = NULL;
     if (plan->domain_count > 0) {
         domain_gate_ok = (bool *)malloc(plan->domain_count * sizeof(bool));
         if (!domain_gate_ok) {
-            free(results);
+            hk_report_release(report);
             return HK_STATUS_OUT_OF_MEMORY;
         }
         domain_prepare_failed = (bool *)calloc(plan->domain_count, sizeof(bool));
         if (!domain_prepare_failed) {
             free(domain_gate_ok);
-            free(results);
+            hk_report_release(report);
             return HK_STATUS_OUT_OF_MEMORY;
         }
         for (size_t d = 0; d < plan->domain_count; d++) {
@@ -1605,13 +1669,7 @@ hk_status_t hk_plan_prepare(hk_plan_t *plan, hk_report_t **out_report) {
     free(domain_gate_ok);
     free(domain_prepare_failed);
 
-    hk_status_t status = hk_publish_report(
-        plan->runtime, results, plan->hook_count, NULL, out_report);
-    free(results);
-    if (status != HK_STATUS_OK) {
-        return status;
-    }
-
+    hk_publish_report(plan->runtime, report, out_report);
     if (failed == 0) {
         plan->state = HK_PLAN_PREPARED;
     } else if (prepared == 0 && attempted > 0) {
@@ -1638,21 +1696,10 @@ hk_status_t hk_plan_prepare(hk_plan_t *plan, hk_report_t **out_report) {
 // is nothing to violate it), which is different from having correctly
 // implemented multi-engine retry -- stated so this isn't mistaken for
 // that once a second engine per hook becomes possible.
-static size_t hk_plan_hook_index(const hk_plan_t *plan,
-                                 const struct hk_hook *needle) {
-    for (size_t i = 0; i < plan->hook_count; i++) {
-        if (plan->hooks[i] == needle) return i;
-    }
-    return plan->hook_count;
-}
-
-static bool hk_commit_dependencies_processed(const hk_plan_t *plan,
-                                             const struct hk_hook *hook,
+static bool hk_commit_dependencies_processed(const struct hk_hook *hook,
                                              const bool *processed) {
     for (size_t i = 0; i < hook->spec.commit_after_count; i++) {
-        size_t dependency = hk_plan_hook_index(
-            plan, (const struct hk_hook *)hook->spec.commit_after[i]);
-        if (dependency == plan->hook_count || !processed[dependency]) {
+        if (!processed[hook->spec.commit_after[i]->plan_index]) {
             return false;
         }
     }
@@ -1749,7 +1796,7 @@ static bool hk_build_commit_order(const hk_plan_t *plan,
         for (size_t i = 0; i < plan->hook_count; i++) {
             struct hk_hook *candidate = plan->hooks[i];
             if (processed[i] || candidate->result.outcome != HK_OUTCOME_PREPARED ||
-                !hk_commit_dependencies_processed(plan, candidate, processed)) {
+                !hk_commit_dependencies_processed(candidate, processed)) {
                 continue;
             }
             if (best == plan->hook_count ||
@@ -1817,24 +1864,33 @@ static void hk_plan_set_ownership_error(hk_hook_result_t *out,
     hk_result_set_error(out, "core", message, HK_STATUS_INVALID_STATE);
 }
 
-static bool hk_domain_commit_preflight(const hk_plan_t *plan,
-                                       const struct hk_domain *domain)
-{
-    const uint64_t generation = hk_image_catalog_generation(
-        plan->runtime->catalog);
-    for (size_t i = 0; i < plan->hook_count; i++) {
-        const struct hk_hook *hook = plan->hooks[i];
-        if (hook->spec.domain != domain ||
-            hook->spec.role != HK_OPERATION_MANDATORY) {
-            continue;
-        }
-        if (hook->result.outcome != HK_OUTCOME_PREPARED ||
-            hook->result.image_generation != generation ||
-            !hk_commit_dependency_ready_for_domain(hook, domain)) {
-            return false;
-        }
+// Re-reads one mandatory member's owner and target. On a change, settles the
+// member with the reason and returns false.
+static bool hk_domain_member_is_current(struct hk_hook *hook,
+                                        hk_hook_result_t *out) {
+    hk_ownership_state_t ownership;
+    hk_ownership_lock();
+    hk_ownership_lookup_locked(hook->target_key, hook->target_key_size,
+                               &ownership);
+    const bool allowed = hk_hook_ownership_allows(hook, &ownership);
+    const bool current = allowed && hk_hook_dispatch_revalidate(hook, &ownership);
+    hk_ownership_unlock();
+    if (current) {
+        return true;
     }
-    return true;
+
+    *out = hook->result;
+    if (!allowed) {
+        hk_plan_set_ownership_error(out, HK_OUTCOME_CONFLICT,
+                                    HK_OWNERSHIP_CONFLICT);
+    } else {
+        hk_plan_set_ownership_error(out, HK_OUTCOME_STALE_PLAN,
+                                    "target changed after preparation");
+        out->retryable = true;
+        out->currently_valid = false;
+    }
+    hook->result = *out;
+    return false;
 }
 
 // Mark every prepared member of a domain before any member is dispatched.
@@ -1881,8 +1937,33 @@ static size_t hk_mark_domain_commit_preflight_failed(
     return marked;
 }
 
-
-
+// Runs before a domain's first write. Returns how many members it refused;
+// zero means the domain may start. Another thread can still change a target
+// after this returns, so hk_commit_one repeats the checks for each hook.
+static size_t hk_domain_commit_preflight(const hk_plan_t *plan,
+                                         const struct hk_domain *domain,
+                                         hk_hook_result_t *results)
+{
+    const uint64_t generation = hk_image_catalog_generation(
+        plan->runtime->catalog);
+    for (size_t i = 0; i < plan->hook_count; i++) {
+        struct hk_hook *hook = plan->hooks[i];
+        if (hook->spec.domain != domain ||
+            hook->spec.role != HK_OPERATION_MANDATORY) {
+            continue;
+        }
+        if (hook->result.outcome != HK_OUTCOME_PREPARED ||
+            hook->result.image_generation != generation ||
+            !hk_commit_dependency_ready_for_domain(hook, domain)) {
+            return hk_mark_domain_commit_preflight_failed(plan, domain, results);
+        }
+        if (!hk_domain_member_is_current(hook, &results[i])) {
+            return 1 + hk_mark_domain_commit_preflight_failed(plan, domain,
+                                                              results);
+        }
+    }
+    return 0;
+}
 
 hk_status_t hk_plan_commit(hk_plan_t *plan, hk_report_t **out_report) {
     if (out_report) {
@@ -1895,35 +1976,23 @@ hk_status_t hk_plan_commit(hk_plan_t *plan, hk_report_t **out_report) {
         return HK_STATUS_INVALID_STATE;
     }
 
-    hk_hook_result_t *results = NULL;
-    if (plan->hook_count > 0) {
-        results = (hk_hook_result_t *)malloc(plan->hook_count * sizeof(hk_hook_result_t));
-        if (!results) {
-            return HK_STATUS_OUT_OF_MEMORY;
-        }
-        // commit_order below only visits hooks that reached PREPARED --
-        // anything else (NO_ROUTE, FAILED_SAFE from an earlier stage, ...)
-        // is settled and never touched by that loop. Seed every slot from
-        // the hook's current result up front so those stay their honest
-        // pre-commit outcome instead of the malloc'd memory's leftovers.
-        for (size_t i = 0; i < plan->hook_count; i++) {
-            results[i] = plan->hooks[i]->result;
-        }
-    }
-
-    // The artifact ledger engines record into during this commit. Built now
-    // (before the report exists) and adopted into the report at the end.
-    hk_artifact_ledger_t *ledger = hk_artifact_ledger_create();
-    if (!ledger) {
-        free(results);
+    // Everything this commit needs to report is allocated here, before the
+    // first write, so OUT_OF_MEMORY always means nothing was touched.
+    hk_report_t *report = hk_report_create_with_ledger(plan->hook_count);
+    if (!report) {
         return HK_STATUS_OUT_OF_MEMORY;
     }
     size_t *commit_order = NULL;
     size_t commit_count = 0;
     if (!hk_build_commit_order(plan, &commit_order, &commit_count)) {
-        hk_artifact_ledger_destroy(ledger);
-        free(results);
+        hk_report_release(report);
         return HK_STATUS_OUT_OF_MEMORY;
+    }
+    // commit_order only visits hooks that reached PREPARED. Seed every slot so
+    // the already-settled ones keep their pre-commit outcome.
+    hk_hook_result_t *results = report->results;
+    for (size_t i = 0; i < plan->hook_count; i++) {
+        results[i] = plan->hooks[i]->result;
     }
     size_t attempted = 0, active = 0, failed = 0;
 
@@ -1946,12 +2015,11 @@ hk_status_t hk_plan_commit(hk_plan_t *plan, hk_report_t **out_report) {
                     break;
                 }
             }
-            if (!domain_seen && !hk_domain_commit_preflight(
-                    plan, hook->spec.domain)) {
-                size_t blocked = hk_mark_domain_commit_preflight_failed(
-                    plan, hook->spec.domain, results);
-                attempted += blocked;
-                failed += blocked;
+            const size_t refused = domain_seen ? 0 : hk_domain_commit_preflight(
+                plan, hook->spec.domain, results);
+            if (refused != 0) {
+                attempted += refused;
+                failed += refused;
                 continue;
             }
         }
@@ -1990,19 +2058,12 @@ hk_status_t hk_plan_commit(hk_plan_t *plan, hk_report_t **out_report) {
             continue;
         }
 
-        hk_commit_one(plan->runtime, plan->plan_id, hook, out, ledger,
-                      &active, &failed);
+        hk_commit_one(plan->runtime, plan->plan_id, hook, out,
+                      report->artifacts, &active, &failed);
     }
 
     free(commit_order);
-    hk_status_t status = hk_publish_report(
-        plan->runtime, results, plan->hook_count, ledger, out_report);
-    free(results);
-    if (status != HK_STATUS_OK) {
-        hk_artifact_ledger_destroy(ledger);
-        return status;
-    }
-
+    hk_publish_report(plan->runtime, report, out_report);
     if (failed == 0) {
         plan->state = HK_PLAN_COMMITTED;
     } else if (active == 0 && attempted > 0) {
@@ -2013,26 +2074,10 @@ hk_status_t hk_plan_commit(hk_plan_t *plan, hk_report_t **out_report) {
     return HK_STATUS_OK;
 }
 
-// Original-slot / installed-handle accessors. hk_original_slot_load and
-// hk_installed_hook_copy_result live in HKInstalled.c (they need only the
-// installed-record internals); the two below need struct hk_hook, so they
-// live here. All four were previously undefined -- the state they describe
-// (a process-lifetime installed record) did not exist until hk_plan_commit
-// began creating one for an active hook whose engine published an original.
-
-// The hook's original slot, or NULL if it has no retained original (never
-// went ACTIVE, or its engine published none). The returned slot points into
-// the process-global installed registry and stays valid after this hook /
-// plan / runtime is released -- the whole reason that registry exists.
 const hk_original_slot_t *hk_hook_original_slot(const hk_hook_t *hook) {
-    if (!hook || !hook->installed || !hook->installed->has_original) {
-        return NULL;
-    }
-    return &hook->installed->slot;
+    return hook && hook->installation ? &hook->installation->slot : NULL;
 }
 
-// The hook's installed handle, or NULL if it has no retained installation.
-// Same process-lifetime survival as the slot above.
 const hk_installed_hook_t *hk_hook_installed_handle(const hk_hook_t *hook) {
-    return hook ? hook->installed : NULL;
+    return hook && hook->result.original_available ? hook->installation : NULL;
 }

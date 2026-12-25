@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "domain_recheck.h"
 #include "../../src/core/HKPlanInternal.h"
 #include "../../src/core/HKInstalled.h"
 #include "../../src/core/HKOwnership.h"
@@ -23,6 +24,8 @@ typedef struct {
     bool hook_requested_original;
     void *original;
     void *visible_original;
+    const hk_original_slot_t *slot;
+    void **legacy_cell;
     void *installed;
     unsigned discover_calls;
     unsigned validate_calls;
@@ -82,10 +85,17 @@ static int fake_hook(void *opaque, void *target, void *replacement,
         (!out_original && !fake->allow_null_original)) {
         return -1;
     }
-    fake->installed = replacement;
     if (out_original) {
         *out_original = fake->original;
     }
+    // Whichever cell the replacement reads must be filled before activation.
+    if (fake->slot) {
+        assert(hk_original_slot_load(fake->slot) == fake->original);
+    }
+    if (fake->legacy_cell) {
+        assert(*fake->legacy_cell == fake->original);
+    }
+    fake->installed = replacement;
     return 0;
 }
 
@@ -208,6 +218,35 @@ static void reset_test_state(void) {
     hk_installed_reset_for_testing();
 }
 
+static void test_vendor_fills_the_legacy_cell(void) {
+    fake_provider_t fake = fake_provider();
+    hk_provider_engine_ctx_t ctx =
+        provider_context(HK_PROVIDER_DOBBY, &fake, false, true);
+    void *cell = NULL;
+    hk_runtime_t *runtime = NULL;
+    hk_plan_t *plan = NULL;
+    hk_hook_t *hook = NULL;
+    assert(hk_runtime_create(NULL, &runtime) == HK_STATUS_OK);
+    assert(hk_runtime_register_engine_with_context(runtime,
+                                                    hk_dobby_provider_vtable(),
+                                                    &ctx));
+    assert(hk_plan_create(runtime, NULL, &plan) == HK_STATUS_OK);
+    hk_hook_spec_t spec = address_spec("provider.legacy-cell", &fake);
+    assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
+    hook->legacy_original = fake.legacy_cell = &cell;
+    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
+    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
+    assert(cell == NULL);
+    assert(hk_plan_commit(plan, NULL) == HK_STATUS_OK);
+    assert(fake.hook_calls == 1 && hook->result.outcome == HK_OUTCOME_ACTIVE);
+    assert(cell == fake.original);
+    assert(hk_original_slot_load(hk_hook_original_slot(hook)) == fake.original);
+    hk_plan_release(plan);
+    hk_runtime_release(runtime);
+    reset_test_state();
+    puts("  vendor-fills-the-legacy-cell: PASS");
+}
+
 static void test_dobby_full_lifecycle(void) {
     fake_provider_t fake = fake_provider();
     hk_provider_engine_ctx_t ctx =
@@ -222,6 +261,8 @@ static void test_dobby_full_lifecycle(void) {
     assert(hk_plan_create(runtime, NULL, &plan) == HK_STATUS_OK);
     hk_hook_spec_t spec = address_spec("provider.dobby.lifecycle", &fake);
     assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
+    fake.slot = hk_hook_original_slot(hook);
+    assert(fake.slot && !hk_original_slot_load(fake.slot));
     assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
     assert(hook->matched_engine == hk_dobby_provider_vtable());
     assert(fake.discover_calls == 1 && fake.validate_calls == 1);
@@ -518,7 +559,10 @@ static void test_ellekit_hybrid_failure_lifetime(bool static_backing) {
             hk_report_release(report);
         }
         assert(!hook->result.original_available);
-        assert(hk_original_slot_load(hk_hook_original_slot(hook)) == NULL);
+        // A failed vendor call may still have activated the replacement, so
+        // its original stays published; every other failure changed nothing.
+        assert(hk_original_slot_load(hk_hook_original_slot(hook)) ==
+               (failure == PROVIDER_FAIL ? fake.page + HK_RELOC_THUNK_BYTES : NULL));
         hk_plan_release(plan);
         hk_runtime_release(runtime);
         // Once called, even a failing vendor may have made the continuation live.
@@ -675,7 +719,26 @@ static void test_substitute_old_lane_lifecycle(void) {
     puts("  substitute-old-lane-lifecycle: PASS");
 }
 
+static void test_changed_entry_stops_its_domain(void) {
+    fake_provider_t fake = fake_provider();
+    hk_provider_engine_ctx_t ctx =
+        provider_context(HK_PROVIDER_DOBBY, &fake, false, true);
+    hk_runtime_t *runtime = NULL;
+    assert(hk_runtime_create(NULL, &runtime) == HK_STATUS_OK);
+    assert(hk_runtime_register_engine_with_context(runtime,
+                                                    hk_dobby_provider_vtable(),
+                                                    &ctx));
+    check_domain_recheck(runtime, address_spec("provider.domain", &fake),
+                         fake.entry);
+    assert(fake.hook_calls == 1);
+    hk_runtime_release(runtime);
+    reset_test_state();
+    puts("  changed-entry-stops-its-domain: PASS");
+}
+
 int main(void) {
+    test_changed_entry_stops_its_domain();
+    test_vendor_fills_the_legacy_cell();
     test_dobby_full_lifecycle();
     test_gum_activation_and_constraints();
     test_ellekit_uses_hookkit_hybrid_continuation(false);

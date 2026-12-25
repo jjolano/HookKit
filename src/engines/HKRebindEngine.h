@@ -117,6 +117,11 @@ hk_rebind_status_t hk_rebind_prepare_with_lookup(
     hk_symbol_name_convention_t convention, hk_rebind_plan_t *out_plan,
     hk_cache_patch_lookup_t *lookup);
 
+// True while every slot holds what prepare recorded and matches the
+// predecessor `expected` requires, if any. Mutates nothing.
+bool hk_rebind_revalidate(const hk_rebind_plan_t *plan,
+                          const hk_artifact_sink_t *expected);
+
 // Phase 2. Revalidates each slot against what prepare recorded, then writes.
 //
 // Returns the honest mutation state (spec section 4.4):

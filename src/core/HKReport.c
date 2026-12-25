@@ -4,29 +4,31 @@
 #include "HKReportInternal.h"
 
 #include <stdlib.h>
-#include <string.h>
 
 #include "HKArtifactLedger.h"
 
-// Builds an owned report from `count` result snapshots. Copies by value
-// (see HKReportInternal.h on why that's sufficient today). Returns NULL on
-// OOM -- callers propagate HK_STATUS_OUT_OF_MEMORY.
-hk_report_t *hk_report_create(const hk_hook_result_t *results, size_t count,
-                              hk_artifact_ledger_t *ledger) {
+hk_report_t *hk_report_create(size_t count) {
     hk_report_t *report = (hk_report_t *)calloc(1, sizeof(hk_report_t));
     if (!report) {
         return NULL;
     }
-    report->artifacts = ledger;  // NULL is a valid empty ledger
     if (count > 0) {
         report->results = (hk_hook_result_t *)malloc(count * sizeof(hk_hook_result_t));
         if (!report->results) {
             free(report);
             return NULL;
         }
-        memcpy(report->results, results, count * sizeof(hk_hook_result_t));
     }
     report->result_count = count;
+    return report;
+}
+
+hk_report_t *hk_report_create_with_ledger(size_t count) {
+    hk_report_t *report = hk_report_create(count);
+    if (report && !(report->artifacts = hk_artifact_ledger_create())) {
+        hk_report_release(report);
+        return NULL;
+    }
     return report;
 }
 

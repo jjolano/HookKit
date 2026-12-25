@@ -944,7 +944,76 @@ static void test_image_span_tracks_both_ends(void) {
     printf("  image-span-tracks-both-ends: PASS\n");
 }
 
+// ---- loaded image of either word size -----------------------------------
+
+static size_t put_segment_32(uint8_t *b, size_t at, const char *name,
+                             uint32_t vmaddr, uint32_t vmsize) {
+    put_u32(b, at, HK_LC_SEGMENT);
+    put_u32(b, at + 4, HK_SEGMENT_COMMAND_32_SIZE);
+    memcpy(b + at + 8, name, strlen(name));
+    put_u32(b, at + 24, vmaddr);
+    put_u32(b, at + 28, vmsize);
+    return at + HK_SEGMENT_COMMAND_32_SIZE;
+}
+
+static void test_describes_32_bit_loaded_image(void) {
+    uint8_t img[512] = {0};
+    size_t at = HK_MACHO_HEADER_32_SIZE;
+    at = put_segment_32(img, at, "__PAGEZERO", 0, 0x4000);
+    at = put_segment_32(img, at, "__TEXT", 0x4000, 0x8000);
+    // 12 bytes: valid in a 32-bit image, misaligned in a 64-bit one.
+    put_u32(img, at, 0x26u);
+    put_u32(img, at + 4, 12);
+    at += 12;
+    put_u32(img, at, HK_LC_UUID);
+    put_u32(img, at + 4, 24);
+    memset(img + at + 8, 0xAB, 16);
+    at += 24;
+    const size_t data_segment = at;
+    at = put_segment_32(img, at, "__DATA", 0xC000, 0x4000);
+    write_header(img, HK_MH_MAGIC, 5, (uint32_t)(at - HK_MACHO_HEADER_32_SIZE));
+    // write_header writes a 64-bit header; its reserved word is our first
+    // command, so put that back.
+    put_u32(img, HK_MACHO_HEADER_32_SIZE, HK_LC_SEGMENT);
+    put_u32(img, 12, HK_MH_EXECUTE);
+
+    hk_macho_loaded_image_t image;
+    assert(hk_macho_describe_loaded_image(img, 0x1000, &image) == HK_MACHO_OK);
+    assert(image.filetype == HK_MH_EXECUTE);
+    assert(image.uuid_present && image.uuid[0] == 0xAB && image.uuid[15] == 0xAB);
+    assert(image.mapped && image.start == 0x5000 && image.end == 0x11000);
+
+    // The 64-bit-only readers still refuse it.
+    hk_macho_header_t h;
+    assert(hk_macho_read_header(img, sizeof(img), &h) == HK_MACHO_NOT_64_BIT);
+
+    // A bad command is reported, but the image can still be identified.
+    put_u32(img, data_segment + 4, 52);
+    assert(hk_macho_describe_loaded_image(img, 0, &image) == HK_MACHO_MALFORMED);
+    assert(image.filetype == HK_MH_EXECUTE && image.uuid_present);
+
+    put_u32(img, 0, HK_MH_CIGAM);
+    assert(hk_macho_describe_loaded_image(img, 0, &image) == HK_MACHO_NOT_64_BIT);
+    assert(hk_macho_describe_loaded_image(NULL, 0, &image) == HK_MACHO_NOT_MACHO);
+    printf("  describes-32-bit-loaded-image: PASS\n");
+}
+
+static void test_describe_agrees_with_64_bit_span(void) {
+    uint8_t img[SEG_IMG_SIZE];
+    build_segment_image(img, 0x100000000ull);
+    uintptr_t start = 0, end = 0;
+    assert(hk_macho_image_span_for_loaded_image(img, SEG_IMG_SIZE, 0x4000, &start, &end)
+           == HK_MACHO_OK);
+    hk_macho_loaded_image_t image;
+    assert(hk_macho_describe_loaded_image(img, 0x4000, &image) == HK_MACHO_OK);
+    assert(image.mapped && image.start == start && image.end == end);
+    assert(!image.uuid_present);
+    printf("  describe-agrees-with-64-bit-span: PASS\n");
+}
+
 int main(void) {
+    test_describes_32_bit_loaded_image();
+    test_describe_agrees_with_64_bit_span();
     test_valid_header();
     test_selects_thin_fat32_and_fat64_slices();
     test_select_slice_ignores_cpusubtype_capability_bits();

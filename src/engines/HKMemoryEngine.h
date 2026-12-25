@@ -70,6 +70,9 @@ hk_mempatch_status_t hk_mempatch_prepare(uintptr_t address, size_t size,
                                          hk_bytes_view_t mask,
                                          hk_mempatch_plan_t *out_plan);
 
+// True while the region still holds what prepare captured. Mutates nothing.
+bool hk_mempatch_revalidate(uintptr_t address, const hk_mempatch_plan_t *plan);
+
 // Phase 2. Revalidates the region against what prepare captured, then writes
 // `replacement` (which must be exactly `plan->size` bytes). `sink` may be NULL.
 //

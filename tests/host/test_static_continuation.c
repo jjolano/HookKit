@@ -544,7 +544,8 @@ static void test_domain_rollback_clears_continuation(void) {
         assert(memcmp(&result.continuation, &empty, sizeof(empty)) == 0);
         assert(memcmp(&report->results[0].continuation, &empty, sizeof(empty)) == 0);
         assert(!report->results[0].currently_valid);
-        assert(fn[0] == A64_NOP && hk_hook_original_slot(hook) == NULL);
+        assert(fn[0] == A64_NOP &&
+               hk_original_slot_load(hk_hook_original_slot(hook)) == NULL);
         hk_report_release(report);
         hk_plan_release(plan);
         hk_runtime_release(rt);

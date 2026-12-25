@@ -90,6 +90,11 @@ hk_inline_status_t hk_inline_prepare(uintptr_t target, uintptr_t replacement,
     return HK_INLINE_OK;
 }
 
+bool hk_inline_revalidate(const hk_inline_plan_t *plan) {
+    return plan && plan->captured && plan->address != 0 &&
+           memcmp((const void *)plan->address, plan->original, plan->size) == 0;
+}
+
 hk_mutation_state_t hk_inline_commit(const hk_inline_plan_t *plan,
                                      hk_inline_write_fn write, void *write_ctx,
                                      hk_artifact_sink_t *sink) {
@@ -101,7 +106,7 @@ hk_mutation_state_t hk_inline_commit(const hk_inline_plan_t *plan,
     // Invariant #3: the entry must still hold what prepare captured. If it
     // changed since, something else patched it -- refuse rather than overwrite
     // a hook that is already live and report an original that is stale.
-    if (memcmp((const void *)plan->address, plan->original, plan->size) != 0) {
+    if (!hk_inline_revalidate(plan)) {
         return HK_MUTATION_NONE;
     }
 

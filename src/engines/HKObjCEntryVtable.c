@@ -119,6 +119,18 @@ static hk_prepare_result_t entry_prepare(void *engine_ctx,
     return HK_PREPARE_OK;
 }
 
+static bool entry_revalidate(void *engine_ctx,
+                             const hk_hook_spec_t *spec,
+                             void *opaque_prepared,
+                             const hk_artifact_sink_t *expected) {
+    hk_objc_entry_engine_ctx_t *ctx = engine_ctx;
+    objc_entry_prepared_t *prepared = opaque_prepared;
+    return ctx && ctx->inner && prepared && prepared->inner &&
+           hk_objc_revalidate(&ctx->runtime, &prepared->objc, expected) &&
+           ctx->inner->revalidate_one_ctx(&ctx->reloc, spec, prepared->inner,
+                                          expected);
+}
+
 static hk_mutation_state_t entry_commit(void *engine_ctx,
                                         const hk_hook_spec_t *spec,
                                         void *opaque_prepared,
@@ -128,13 +140,9 @@ static hk_mutation_state_t entry_commit(void *engine_ctx,
     if (!ctx || !ctx->inner || !spec || !prepared || !prepared->inner) {
         return HK_MUTATION_NONE;
     }
-    if (sink && sink->require_predecessor_match &&
-        prepared->objc.original_imp != sink->required_predecessor) {
-        return HK_MUTATION_NONE;
-    }
     // Revalidate before the inner engine writes anything: if another hook
     // replaced the method after prepare, the IMP we planned to patch is stale.
-    if (!hk_objc_revalidate(&ctx->runtime, &prepared->objc)) {
+    if (!hk_objc_revalidate(&ctx->runtime, &prepared->objc, sink)) {
         return HK_MUTATION_NONE;
     }
 
@@ -154,7 +162,7 @@ static hk_verify_result_t entry_verify(void *engine_ctx,
             "objc-entry verification received invalid prepared state";
         return HK_VERIFY_FAILED;
     }
-    if (!hk_objc_revalidate(&ctx->runtime, &prepared->objc)) {
+    if (!hk_objc_revalidate(&ctx->runtime, &prepared->objc, NULL)) {
         out_diag->error_message =
             "objc method no longer resolves to the IMP captured at prepare";
         return HK_VERIFY_FAILED;
@@ -192,6 +200,7 @@ static void entry_release_prepared(void *engine_ctx, void *opaque_prepared) {
 static const hk_engine_vtable_t g_entry_dynamic = {
     .describe = entry_dynamic_describe,
     .prepare_one_ctx_status = entry_prepare,
+    .revalidate_one_ctx = entry_revalidate,
     .commit_one_ctx = entry_commit,
     .verify_one_ctx = entry_verify,
     .release_prepared = entry_release_prepared,
@@ -201,6 +210,7 @@ static const hk_engine_vtable_t g_entry_dynamic = {
 static const hk_engine_vtable_t g_entry_static = {
     .describe = entry_static_describe,
     .prepare_one_ctx_status = entry_prepare,
+    .revalidate_one_ctx = entry_revalidate,
     .commit_one_ctx = entry_commit,
     .verify_one_ctx = entry_verify,
     .release_prepared = entry_release_prepared,

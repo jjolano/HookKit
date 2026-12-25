@@ -587,7 +587,65 @@ static void test_memory_target_requires_a_precondition(void) {
     printf("  memory-target-requires-a-precondition: PASS\n");
 }
 
+// Every lookup has to keep working after the plan's index is rebuilt.
+static void test_lookups_survive_index_growth(void) {
+    enum { count = 100 };
+    hk_runtime_t *rt = NULL, *other_rt = NULL;
+    hk_plan_t *plan = NULL, *other = NULL;
+    make_plan(&rt, &plan);
+    make_plan(&other_rt, &other);
+
+    hk_hook_t *hooks[count];
+    char id[32], symbol[32];
+    for (int i = 0; i < count; i++) {
+        snprintf(id, sizeof(id), "hook.%d", i);
+        snprintf(symbol, sizeof(symbol), "symbol_%d", i);
+        hk_hook_spec_t spec = base_spec(id, HK_TARGET_FUNCTION_SYMBOL);
+        spec.target.symbol.name = symbol;
+        const hk_hook_t *after[] = { i ? hooks[i / 2] : NULL };
+        spec.commit_after = after;
+        spec.commit_after_count = i ? 1 : 0;
+        assert(hk_plan_add_hook(plan, &spec, &hooks[i]) == HK_STATUS_OK);
+    }
+
+    hk_hook_t *rejected = NULL;
+    for (int i = 0; i < count; i++) {
+        snprintf(id, sizeof(id), "hook.%d", i);
+        hk_hook_spec_t same_id = base_spec(id, HK_TARGET_FUNCTION_SYMBOL);
+        same_id.target.symbol.name = "unused_symbol";
+        assert(hk_plan_add_hook(plan, &same_id, &rejected) == HK_STATUS_INVALID_ARGUMENT);
+
+        snprintf(symbol, sizeof(symbol), "symbol_%d", i);
+        hk_hook_spec_t same_target = base_spec("hook.unused", HK_TARGET_FUNCTION_SYMBOL);
+        same_target.target.symbol.name = symbol;
+        assert(hk_plan_add_hook(plan, &same_target, &rejected) == HK_STATUS_INVALID_ARGUMENT);
+    }
+
+    // commit_after may only name this plan's hooks. The second pointer is not
+    // a hook at all, so the lookup must not follow it.
+    hk_hook_t *foreign = NULL;
+    hk_hook_spec_t foreign_spec = base_spec("hook.foreign", HK_TARGET_FUNCTION_SYMBOL);
+    foreign_spec.target.symbol.name = "foreign_symbol";
+    assert(hk_plan_add_hook(other, &foreign_spec, &foreign) == HK_STATUS_OK);
+    const hk_hook_t *outsiders[] = { foreign, (const hk_hook_t *)(uintptr_t)0x10 };
+    for (int i = 0; i < 2; i++) {
+        hk_hook_spec_t spec = base_spec("hook.dependent", HK_TARGET_FUNCTION_SYMBOL);
+        spec.target.symbol.name = "dependent_symbol";
+        spec.commit_after = &outsiders[i];
+        spec.commit_after_count = 1;
+        assert(hk_plan_add_hook(plan, &spec, &rejected) == HK_STATUS_INVALID_ARGUMENT);
+    }
+    assert(plan->hook_count == count);
+
+    hk_plan_release(other);
+    hk_plan_release(plan);
+    hk_runtime_release(other_rt);
+    hk_runtime_release(rt);
+    printf("  lookups-survive-index-growth: PASS\n");
+}
+
 int main(void) {
+    test_lookups_survive_index_growth();
     test_memory_target_requires_a_precondition();
     test_symbol_target_deep_copied();
     test_objc_target_deep_copied();

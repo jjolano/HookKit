@@ -27,6 +27,7 @@
 
 typedef struct {
     uint8_t *page;
+    uint8_t *supplied_page;
     size_t page_size;
     bool sealed;
     unsigned alloc_calls;
@@ -45,7 +46,8 @@ static uintptr_t seam_alloc(void *ctx, size_t size, uintptr_t near,
     s->alloc_calls++;
     if (s->refuse_alloc) return 0;
     (void)near;
-    s->page = aligned_alloc(16, (size + 15) & ~(size_t)15);
+    s->page = s->supplied_page ? s->supplied_page :
+        aligned_alloc(16, (size + 15) & ~(size_t)15);
     assert(s->page);
     memset(s->page, 0, size);
     s->page_size = size;
@@ -75,10 +77,13 @@ static hk_mutation_state_t seam_write(void *ctx, uintptr_t address, const uint8_
 static void seam_free_page(void *ctx, uintptr_t page, size_t size) {
     seam_t *s = ctx; (void)size;
     s->free_calls++;
-    free((void *)page);
+    if ((void *)page != s->supplied_page) free((void *)page);
     if ((uintptr_t)s->page == page) s->page = NULL;
 }
-static void seam_free(seam_t *s) { free(s->page); s->page = NULL; }
+static void seam_free(seam_t *s) {
+    if (s->page != s->supplied_page) free(s->page);
+    s->page = NULL;
+}
 
 // Follows whichever branch form was emitted at `at`. hk_arm64_emit_branch
 // picks a 4-byte B when the destination is within reach and the 16-byte
@@ -117,15 +122,15 @@ static void test_prepare_builds_a_trampoline_and_commit_patches(void) {
                             seam_alloc, seam_seal, seam_free_page, &s, &plan) == HK_RELOC_OK);
     assert(plan.captured);
     assert(s.alloc_calls == 1 && s.seal_calls == 1 && s.sealed);
-    // Which branch form the entry gets depends on where the allocator put the
-    // page, which no test controls -- under ASan it lands far, under plain
-    // malloc it lands near. So assert the INVARIANT rather than the accident:
-    // the atomic flag means exactly "the patch is one 4-byte store".
-    assert(plan.atomic_entry_patch == (plan.patch_size == 4));
-    assert(plan.patch_size == 4 || plan.patch_size == 16);
-    assert(plan.displaced_count == plan.patch_size / 4);
-    // The original a caller invokes is the BODY, not the page front. Invoking
-    // the front would hit the thunk and land back on the replacement.
+    // A reachable replacement takes the direct atomic branch, regardless of
+    // where the allocator put the continuation page.
+    assert(plan.atomic_entry_patch && plan.patch_size == 4);
+    assert(plan.displaced_count == 1);
+    // The patch is encoded for the target address, not for its buffer.
+    uint32_t expected_patch[4];
+    assert(hk_arm64_emit_branch(expected_patch, target, replacement) == 4);
+    assert(memcmp(plan.patch, expected_patch, 4) == 0);
+    // The original a caller invokes is always the BODY, not the page front.
     assert(plan.original_entry == plan.trampoline + HK_RELOC_THUNK_BYTES);
 
     // Prepare touched nothing in the target.
@@ -137,23 +142,15 @@ static void test_prepare_builds_a_trampoline_and_commit_patches(void) {
     // ...followed by a jump back to the instruction after the patch.
     assert(branch_destination((uintptr_t)&bodyp[1]) == target + 4);
 
-    // The thunk reaches the replacement, in whichever form it needed.
-    assert(branch_destination(plan.trampoline) == replacement);
+    // Direct branches leave the reserved thunk space untouched.
+    const uint8_t empty_thunk[HK_RELOC_THUNK_BYTES] = {0};
+    assert(memcmp(s.page, empty_thunk, sizeof(empty_thunk)) == 0);
 
     hk_artifact_ledger_t *ledger = hk_artifact_ledger_create();
     hk_artifact_sink_t sink; memset(&sink, 0, sizeof(sink)); sink.ledger = ledger;
     assert(hk_reloc_commit(&plan, seam_write, &s, seam_free_page, &s, &sink) == HK_MUTATION_COMPLETE);
 
-    // Control reaches the replacement -- via the thunk when the page landed
-    // near enough for a 4-byte B, directly otherwise. Both are correct; which
-    // one happened is an allocator accident, so follow whichever was emitted.
-    uintptr_t first_hop = branch_destination(target);
-    if (first_hop == plan.trampoline) {
-        assert(plan.atomic_entry_patch);   // the thunk exists to buy this
-        assert(branch_destination(plan.trampoline) == replacement);
-    } else {
-        assert(first_hop == replacement);
-    }
+    assert(branch_destination(target) == replacement);
     assert(fn[4] == A64_RET);   // nothing past the patch window moved
 
     // Two artifacts, and the trampoline is recorded FIRST because it existed
@@ -190,6 +187,78 @@ static void test_prepare_builds_a_trampoline_and_commit_patches(void) {
     seam_free(&s);
     free(fn);
     printf("  prepare-builds-a-trampoline-and-commit-patches: PASS\n");
+}
+
+static void test_near_thunk_and_continuation_only(void) {
+    // Keep target and page in one allocation to guarantee a reachable thunk.
+    uint8_t *arena = aligned_alloc(16, 64 + ((HK_RELOC_PAGE_BYTES + 15) & ~(size_t)15));
+    assert(arena);
+    uint32_t *fn = (uint32_t *)arena;
+    fn[0] = A64_NOP;
+    fn[1] = A64_NOP;
+    fn[2] = A64_NOP;
+    fn[3] = A64_NOP;
+    const uintptr_t target = (uintptr_t)fn;
+    const uintptr_t replacement = target + HK_A64_BRANCH_REACH_BYTES;
+    seam_t s = {.supplied_page = arena + 64};
+    hk_reloc_plan_t plan;
+
+    assert(hk_reloc_prepare(target, target + 4, NULL, 0, seam_alloc,
+                            seam_seal, seam_free_page, &s, &plan) == HK_RELOC_OK);
+    const uint8_t empty_thunk[HK_RELOC_THUNK_BYTES] = {0};
+    assert(plan.atomic_entry_patch && plan.patch_size == 4);
+    assert(memcmp(s.page, empty_thunk, sizeof(empty_thunk)) == 0);
+    assert(hk_reloc_commit(&plan, seam_write, &s, seam_free_page, &s, NULL)
+           == HK_MUTATION_COMPLETE);
+    assert(branch_destination(target) == target + 4);
+    fn[0] = A64_NOP;
+
+    assert(hk_reloc_prepare(target, replacement, NULL, 0, seam_alloc,
+                            seam_seal, seam_free_page, &s, &plan) == HK_RELOC_OK);
+    assert(plan.atomic_entry_patch && plan.patch_size == 4);
+    assert(plan.original_entry == plan.trampoline + HK_RELOC_THUNK_BYTES);
+    assert(branch_destination(plan.trampoline) == replacement);
+    assert(fn[0] == A64_NOP);
+    assert(hk_reloc_commit(&plan, seam_write, &s, seam_free_page, &s, NULL)
+           == HK_MUTATION_COMPLETE);
+    assert(branch_destination(target) == plan.trampoline);
+    assert(branch_destination(plan.trampoline) == replacement);
+
+    fn[0] = A64_NOP;
+    assert(hk_reloc_prepare_continuation(target, 8, NULL, 0, seam_alloc,
+                                         seam_seal, seam_free_page, &s, &plan) == HK_RELOC_OK);
+    assert(memcmp(s.page, empty_thunk, sizeof(empty_thunk)) == 0);
+    assert(!plan.atomic_entry_patch && plan.patch_size == 8 && plan.displaced_count == 2);
+    assert(plan.original_entry == plan.trampoline + HK_RELOC_THUNK_BYTES);
+    assert(branch_destination(plan.original_entry + 8) == target + 8);
+    assert(fn[0] == A64_NOP && fn[1] == A64_NOP);
+    free(arena);
+}
+
+static void test_far_replacement_and_page(void) {
+    const size_t page_offset = HK_A64_BRANCH_REACH_BYTES + 64u;
+    const size_t size = page_offset + ((HK_RELOC_PAGE_BYTES + 15) & ~(size_t)15);
+    uint8_t *arena = aligned_alloc(16, size);
+    assert(arena);
+    uint32_t *fn = (uint32_t *)arena;
+    for (size_t i = 0; i < 4; i++) fn[i] = A64_NOP;
+    const uintptr_t target = (uintptr_t)fn;
+    const uintptr_t replacement = target + HK_A64_BRANCH_REACH_BYTES;
+    seam_t s = {.supplied_page = arena + page_offset};
+    hk_reloc_plan_t plan;
+
+    assert(hk_reloc_prepare(target, replacement, NULL, 0, seam_alloc,
+                            seam_seal, seam_free_page, &s, &plan) == HK_RELOC_OK);
+    assert(!plan.atomic_entry_patch && plan.patch_size == 16 && plan.displaced_count == 4);
+    const uint8_t empty_thunk[HK_RELOC_THUNK_BYTES] = {0};
+    assert(memcmp(s.page, empty_thunk, sizeof(empty_thunk)) == 0);
+    assert(plan.original_entry == plan.trampoline + HK_RELOC_THUNK_BYTES);
+    assert(branch_destination(plan.original_entry + 16) == target + 16);
+    assert(fn[0] == A64_NOP && fn[3] == A64_NOP);
+    assert(hk_reloc_commit(&plan, seam_write, &s, seam_free_page, &s, NULL)
+           == HK_MUTATION_COMPLETE);
+    assert(branch_destination(target) == replacement);
+    free(arena);
 }
 
 // The whole reason the terminal engine exists separately: this one serves a
@@ -411,6 +480,8 @@ static void test_revalidation_and_argument_validation(void) {
 
 int main(void) {
     test_prepare_builds_a_trampoline_and_commit_patches();
+    test_near_thunk_and_continuation_only();
+    test_far_replacement_and_page();
     test_pc_relative_prologue_is_rewritten();
     test_terminator_anywhere_is_fatal();
     test_trap_stub_alignment_and_precondition();

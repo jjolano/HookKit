@@ -37,6 +37,16 @@ bash tools/bench/run_device_bench.sh $DEVICE_SSH --iters 5000 --iters-e2e 50 --w
 `tests/device/device_lifecycle_smoke.c`; signposts use `os_signpost` with the
 `dev.hookkit` subsystem.
 
+The device call benchmarks measure batches of 256 indirect calls to the same
+local function before installation, through the installed hook, and through
+its callable original (`device_call_baseline`, `device_call_hooked`, and
+`device_call_original`, in ns per 256-call batch). `--iters` controls the
+sample count.
+The memory-plan `device_analyze`, `device_prepare`, and `device_commit` timings
+measure their respective phases. `device_create_add` measures runtime and plan
+creation plus hook additions; `device_e2e_total` spans those and the phases,
+including report releases between phases.
+
 ## Instruments
 
 ```sh

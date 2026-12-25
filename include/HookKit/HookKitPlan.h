@@ -139,7 +139,9 @@ hk_status_t hk_plan_prepare(
 
 // Revalidates before every write (invariant #3); never falls back to
 // another route after HK_MUTATION_PARTIAL or HK_MUTATION_UNKNOWN
-// (invariant #4).
+// (invariant #4). If a mandatory domain member's target or owner changed
+// after preparation, the whole domain is refused before its first write.
+// HK_STATUS_OUT_OF_MEMORY means nothing was written.
 hk_status_t hk_plan_commit(
     hk_plan_t *plan,
     hk_report_t **out_report);
@@ -150,6 +152,13 @@ hk_status_t hk_hook_copy_result(
     const hk_hook_t *hook,
     hk_hook_result_t *out_result);
 
+// For a request that requires an original, the slot is available as soon as
+// hk_plan_add_hook returns: hand it to the replacement before committing.
+// HookKit fills it before the replacement becomes reachable; until then, and
+// again if the commit changes nothing, it loads NULL. So a non-NULL slot does
+// not mean the hook is installed -- check the hook's result for that. Once a
+// commit may have activated the replacement the slot lives for the rest of the
+// process; otherwise it is freed with its hook.
 const hk_original_slot_t *hk_hook_original_slot(const hk_hook_t *hook);
 void *hk_original_slot_load(const hk_original_slot_t *slot);
 

@@ -154,6 +154,16 @@ typedef struct hk_engine_vtable {
                                                   void **out_prepared,
                                                   hk_prepare_diag_t *out_diag);
 
+    // Read-only: does the target still hold what prepare captured, and does
+    // the captured predecessor match the one `expected` requires? Commit makes
+    // the same check before its own write; the core asks every mandatory
+    // member first so a stale one stops its domain before anything is written.
+    // NULL means prepare captured nothing that can go stale.
+    bool (*revalidate_one_ctx)(void *engine_ctx,
+                               const hk_hook_spec_t *spec,
+                               void *prepared,
+                               const hk_artifact_sink_t *expected);
+
     // `prepared` is exactly what prepare produced for this hook. The engine
     // does not release it.
     hk_mutation_state_t (*commit_one_ctx)(void *engine_ctx,

@@ -180,8 +180,8 @@ static void test_ownership_key_reuse(void) {
     hk_ownership_lookup_locked(hook->target_key, hook->target_key_size, &state);
     assert(!state.present && !g_fi_fired);
     fi_disarm();
-    assert(hk_ownership_record_locked(hook->target_key, hook->target_key_size,
-                                      "key-engine", (void *)1));
+    assert(hk_ownership_record_locked(&state, hook->target_key,
+                                      hook->target_key_size, "key-engine", (void *)1));
     // The record must own a copy, not retain the hook's storage.
     memset(hook->target_key, 0, hook->target_key_size);
     hk_plan_release(plan);
@@ -191,7 +191,7 @@ static void test_ownership_key_reuse(void) {
     hk_ownership_lookup_locked(key, key_size, &state);
     assert(state.present && state.head_replacement == (void *)1);
     const char *engine_id = state.engine_id;
-    assert(hk_ownership_record_locked(key, key_size, "key-engine",
+    assert(hk_ownership_record_locked(&state, key, key_size, "key-engine",
                                       (void *)3));
     hk_ownership_lookup_locked(key, key_size, &state);
     assert(state.present && state.head_replacement == (void *)3);
@@ -202,6 +202,33 @@ static void test_ownership_key_reuse(void) {
     free(key);
     hk_ownership_reset_for_testing();
     printf("  ownership-key-copy-and-allocation-free-reuse: PASS\n");
+}
+
+// Fails each allocation of a refresh that both drops and adds images: the
+// catalog must come out either fully reconciled or untouched.
+static void test_catalog_reconcile_oom(void) {
+    for (int n = 1;; n++) {
+        hk_image_catalog_t *catalog = hk_image_catalog_create();
+        hk_image_entry_t old = {.path = "/old", .header = (void *)0x1000};
+        const hk_image_entry_t live[] = {
+            {.path = "/new-a", .header = (void *)0x2000},
+            {.path = "/new-b", .header = (void *)0x3000},
+        };
+        assert(catalog && hk_image_catalog_add_entry(catalog, &old));
+        size_t added = 0;
+        fi_arm(n);
+        bool ok = hk_image_catalog_reconcile(catalog, live, 2, &added);
+        fi_disarm();
+        assert(ok == !g_fi_fired);
+        assert(hk_image_catalog_count(catalog) == (ok ? 2u : 1u));
+        assert(hk_image_catalog_generation(catalog) == (ok ? 2u : 1u));
+        assert(added == (ok ? 2u : 0u));
+        hk_image_catalog_destroy(catalog);
+        if (ok) {
+            break;
+        }
+    }
+    printf("  catalog-reconcile-oom-leaves-catalog-unchanged: PASS\n");
 }
 
 static void test_artifact_allocations(void) {
@@ -229,25 +256,22 @@ static void test_artifact_allocations(void) {
         int append_count = g_fi_count;
         size_t append_bytes = g_fi_bytes;
         fi_arm(INT_MAX);
-        hk_artifact_ledger_t *copy = hk_artifact_ledger_create();
-        assert(copy && hk_artifact_ledger_append_ledger(copy, source));
-        int copy_count = g_fi_count;
-        size_t copy_bytes = g_fi_bytes;
-        fi_arm(INT_MAX);
+        hk_artifact_history_t history = {0};
+        hk_artifact_ledger_publish(source, &history);
+        assert(g_fi_count == 0);  // publishing runs after a mutation
         hk_artifact_snapshot_t *snapshot = NULL;
-        assert(hk_artifact_snapshot_from_ledger(copy, &snapshot) == HK_STATUS_OK);
+        assert(hk_artifact_history_snapshot(&history, &snapshot) == HK_STATUS_OK);
         int snapshot_count = g_fi_count;
         size_t snapshot_bytes = g_fi_bytes;
         fi_disarm();
         assert(append_count == (shape ? 70 : 6));
-        assert(copy_count == (shape ? 66 : 2));
         assert(snapshot_count == (shape ? 66 : 2));
         hk_artifact_ledger_destroy(source);
-        hk_artifact_ledger_destroy(copy);
+        hk_artifact_history_clear(&history);
         assert(hk_artifact_snapshot_count(snapshot) == 64);
         hk_artifact_snapshot_release(snapshot);
-        printf("  artifact-allocations shape=%d records=64: append=%d/%zu copy=%d/%zu snapshot=%d/%zu (calls/requested-bytes)\n",
-               shape, append_count, append_bytes, copy_count, copy_bytes,
+        printf("  artifact-allocations shape=%d records=64: append=%d/%zu publish=0 snapshot=%d/%zu (calls/requested-bytes)\n",
+               shape, append_count, append_bytes,
                snapshot_count, snapshot_bytes);
     }
 #endif
@@ -265,7 +289,7 @@ static void test_artifact_copy_failures_and_lifetimes(void) {
     hk_artifact_ledger_t *source = hk_artifact_ledger_create();
     assert(source && hk_artifact_ledger_append(source, &a));
     assert(hk_artifact_ledger_append(source, &a));
-    for (int op = 0; op < 3; op++) {
+    for (int op = 0; op < 2; op++) {
         int n = 1;
         for (;; n++) {
             hk_artifact_ledger_t *dest = hk_artifact_ledger_create();
@@ -278,8 +302,6 @@ static void test_artifact_copy_failures_and_lifetimes(void) {
             bool ok;
             if (op == 0) {
                 ok = hk_artifact_ledger_append(dest, &a);
-            } else if (op == 1) {
-                ok = hk_artifact_ledger_append_ledger(dest, source);
             } else {
                 hk_status_t status = hk_artifact_snapshot_from_ledger(source, &snap);
                 assert(status == HK_STATUS_OK || status == HK_STATUS_OUT_OF_MEMORY);
@@ -289,8 +311,8 @@ static void test_artifact_copy_failures_and_lifetimes(void) {
             fi_disarm();
             assert(ok == !g_fi_fired);
             assert(hk_artifact_ledger_count(dest) ==
-                   (size_t)(4 + (ok && op < 2 ? op + 1 : 0)));
-            if (op == 2) hk_artifact_snapshot_release(snap);
+                   (size_t)(4 + (ok && op == 0)));
+            if (op == 1) hk_artifact_snapshot_release(snap);
             assert(hk_artifact_snapshot_from_ledger(dest, &snap) == HK_STATUS_OK);
             hk_artifact_ledger_destroy(dest);
             hk_artifact_t out;
@@ -301,17 +323,17 @@ static void test_artifact_copy_failures_and_lifetimes(void) {
             assert(n < 32);
         }
 #if defined(__linux__)
-        assert(n == (op == 0 ? 3 : op == 1 ? 4 : 5));
+        assert(n == (op == 0 ? 3 : 5));
 #endif
         printf("  artifact-oom op=%d: %d allocation sites swept\n", op, n - 1);
     }
 
     hk_runtime_t *rt = NULL;
     assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_append_artifacts(rt, source));
-    assert(hk_artifact_process_append_ledger(source));
-    hk_report_t *report = hk_report_create(NULL, 0, source);
+    hk_report_t *report = hk_report_create(0);
     assert(report);
+    report->artifacts = source;
+    hk_artifact_ledger_publish(source, &rt->artifacts);
     hk_artifact_snapshot_t *report_snap = NULL, *runtime_snap = NULL, *process_snap = NULL;
     assert(hk_report_copy_artifacts(report, &report_snap) == HK_STATUS_OK);
     hk_report_release(report);
@@ -338,10 +360,82 @@ static void test_artifact_copy_failures_and_lifetimes(void) {
     printf("  artifact-report-runtime-process-lifetimes: PASS\n");
 }
 
+static size_t runtime_record_count(const hk_runtime_t *rt) {
+    hk_artifact_snapshot_t *snap = NULL;
+    assert(hk_runtime_copy_artifacts(rt, &snap) == HK_STATUS_OK);
+    size_t count = hk_artifact_snapshot_count(snap);
+    hk_artifact_snapshot_release(snap);
+    return count;
+}
+
+static size_t process_record_count(void) {
+    hk_artifact_snapshot_t *snap = NULL;
+    assert(hk_copy_process_artifacts(&snap) == HK_STATUS_OK);
+    size_t count = hk_artifact_snapshot_count(snap);
+    hk_artifact_snapshot_release(snap);
+    return count;
+}
+
+// A commit that runs out of memory either never started, or kept every record
+// it made in all three places.
+static void test_commit_oom_never_drops_records(void) {
+    int n = 1, refused = 0;
+    for (;; n++) {
+        hk_ownership_reset_for_testing();
+        hk_runtime_t *rt = NULL;
+        hk_plan_t *plan = NULL;
+        assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
+        assert(hk_runtime_register_engine_for_testing(rt, &fake_rebind_engine));
+        assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
+        add_one(plan, "oom.a", "getpid");
+        add_one(plan, "oom.b", "getppid");
+        assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
+        assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
+        const size_t process_before = process_record_count();
+
+        hk_report_t *report = NULL;
+        fi_arm(n);
+        hk_status_t status = hk_plan_commit(plan, &report);
+        fi_disarm();
+
+        const size_t kept = runtime_record_count(rt);
+        assert(process_record_count() - process_before == kept);
+        if (status == HK_STATUS_OUT_OF_MEMORY) {
+            refused++;
+            assert(!report && kept == 0);
+            assert(hk_plan_state(plan) == HK_PLAN_PREPARED);
+            for (size_t i = 0; i < 2; i++) {
+                assert(plan->hooks[i]->result.outcome == HK_OUTCOME_PREPARED);
+            }
+        } else {
+            assert(status == HK_STATUS_OK && report);
+            assert(hk_artifact_ledger_count(report->artifacts) == kept);
+            size_t active = 0;
+            for (size_t i = 0; i < 2; i++) {
+                active += plan->hooks[i]->result.outcome == HK_OUTCOME_ACTIVE;
+            }
+            assert(kept >= active);
+            assert(g_fi_fired || (active == 2 && kept == 2));
+        }
+        hk_report_release(report);
+        hk_plan_release(plan);
+        hk_runtime_release(rt);
+        if (!g_fi_fired) break;
+        assert(n < 64);
+    }
+#if defined(__linux__)
+    assert(refused > 0 && n - 1 > refused);  // failures landed on both sides
+#endif
+    printf("  commit-oom-never-drops-records: PASS (%d sites, %d refused)\n",
+           n - 1, refused);
+}
+
 int main(void) {
+    test_commit_oom_never_drops_records();
     test_artifact_allocations();
     test_artifact_copy_failures_and_lifetimes();
     test_ownership_key_reuse();
+    test_catalog_reconcile_oom();
     int n = 1;
     for (;;) {
         run_once(n);

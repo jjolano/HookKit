@@ -195,16 +195,6 @@ static void test_generation_bumps_on_add(void) {
     printf("  generation-bumps-on-add: PASS\n");
 }
 
-static void test_contains_header(void) {
-    hk_image_catalog_t *cat = sample_catalog();
-    assert(hk_image_catalog_contains_header(cat, (const void *)0x1000));
-    assert(!hk_image_catalog_contains_header(cat, (const void *)0x9999));
-    assert(!hk_image_catalog_contains_header(NULL, (const void *)0x1000));
-    assert(!hk_image_catalog_contains_header(cat, NULL));
-    hk_image_catalog_destroy(cat);
-    printf("  contains-header: PASS\n");
-}
-
 static void test_path_is_deep_copied(void) {
     // Prove the catalog owns its path copy: mutate the source buffer after
     // adding, then match against the original text. If the catalog had kept
@@ -246,14 +236,129 @@ static void test_null_tolerance(void) {
     printf("  null-tolerance: PASS\n");
 }
 
+typedef struct {
+    const char *paths[8];
+    const void *headers[8];
+    size_t count;
+} image_list_t;
+
+static bool collect_image(void *ctx, size_t index, const hk_image_entry_t *entry) {
+    image_list_t *list = (image_list_t *)ctx;
+    assert(index == list->count && list->count < 8);
+    list->paths[list->count] = entry->path;
+    list->headers[list->count++] = entry->header;
+    return true;
+}
+
+static image_list_t image_list(hk_image_catalog_t *catalog) {
+    image_list_t list = {0};
+    hk_image_selector_t selector = sel_kind(HK_IMAGE_ANY_LOADED);
+    hk_image_catalog_match(catalog, &selector, collect_image, &list);
+    return list;
+}
+
+static hk_image_entry_t live_image(const char *path, uintptr_t header, uint8_t uuid_fill) {
+    hk_image_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.path = path;
+    e.header = (const void *)header;
+    e.slide = 0x4000;
+    e.uuid_present = true;
+    memset(e.uuid, uuid_fill, sizeof(e.uuid));
+    return e;
+}
+
+static void test_reconcile_tracks_loads_and_unloads(void) {
+    hk_image_catalog_t *cat = hk_image_catalog_create();
+    assert(cat);
+    const hk_image_entry_t a = live_image("/a", 0x1000, 1);
+    const hk_image_entry_t b = live_image("/b", 0x2000, 2);
+    const hk_image_entry_t c = live_image("/c", 0x3000, 3);
+    size_t added = 0;
+
+    assert(hk_image_catalog_reconcile(cat, (hk_image_entry_t[]){a, b}, 2, &added));
+    assert(added == 2 && hk_image_catalog_generation(cat) == 1);
+    const image_list_t first = image_list(cat);
+    assert(first.count == 2 && first.paths[0] != a.path);  // copied, not borrowed
+
+    // Same images, reported in another order: nothing moves, no new generation.
+    assert(hk_image_catalog_reconcile(cat, (hk_image_entry_t[]){b, a}, 2, &added));
+    image_list_t now = image_list(cat);
+    assert(added == 0 && hk_image_catalog_generation(cat) == 1);
+    assert(now.paths[0] == first.paths[0] && now.paths[1] == first.paths[1]);
+
+    // /a unloaded, /c loaded: the count is unchanged but the set is not.
+    assert(hk_image_catalog_reconcile(cat, (hk_image_entry_t[]){c, b}, 2, &added));
+    now = image_list(cat);
+    assert(added == 1 && hk_image_catalog_generation(cat) == 2 && now.count == 2);
+    assert(now.paths[0] == first.paths[1] && now.headers[1] == c.header);
+    hk_image_selector_t gone = sel_kind(HK_IMAGE_EXACT_HEADER);
+    gone.header = a.header;
+    visit_ctx_t v = {{0}, 0, 0};
+    assert(hk_image_catalog_match(cat, &gone, record_visit, &v) == 0);
+
+    // A different image at a reused header address is a replacement, whether
+    // its UUID, path or slide gives it away.
+    hk_image_entry_t reused[] = {live_image("/b", 0x2000, 9),
+                                 live_image("/other", 0x2000, 9),
+                                 live_image("/other", 0x2000, 9)};
+    reused[2].slide = 0x8000;
+    for (size_t i = 0; i < 3; i++) {
+        assert(hk_image_catalog_reconcile(cat, (hk_image_entry_t[]){reused[i], c}, 2, &added));
+        assert(added == 1 && hk_image_catalog_generation(cat) == 3 + i);
+        now = image_list(cat);
+        assert(now.count == 2 && now.headers[0] == c.header &&
+               strcmp(now.paths[1], reused[i].path) == 0);
+    }
+
+    // Unload only, and then an add after the catalog is emptied.
+    assert(hk_image_catalog_reconcile(cat, NULL, 0, &added));
+    assert(added == 0 && hk_image_catalog_count(cat) == 0);
+    assert(hk_image_catalog_generation(cat) == 6);
+    add(cat, "/again", false, (const void *)0x1000, false, 0);
+    assert(hk_image_catalog_count(cat) == 1);
+    hk_image_catalog_destroy(cat);
+    printf("  reconcile-tracks-loads-and-unloads: PASS\n");
+}
+
+// Enough images for the header index to collide and wrap.
+static void test_reconcile_many_images(void) {
+    enum { N = 1000 };
+    static hk_image_entry_t live[N];
+    hk_image_catalog_t *cat = hk_image_catalog_create();
+    assert(cat);
+    for (size_t i = 0; i < N; i++) {
+        live[i] = live_image("/image", 0x100000000u + i * 0x4000u, (uint8_t)i);
+    }
+    size_t added = 0;
+    assert(hk_image_catalog_reconcile(cat, live, N, &added) && added == N);
+    assert(hk_image_catalog_reconcile(cat, live, N, &added) && added == 0);
+    assert(hk_image_catalog_generation(cat) == 1);
+
+    // Drop every odd image.
+    for (size_t i = 0; i < N / 2; i++) {
+        live[i] = live[2 * i];
+    }
+    assert(hk_image_catalog_reconcile(cat, live, N / 2, &added) && added == 0);
+    assert(hk_image_catalog_count(cat) == N / 2 && hk_image_catalog_generation(cat) == 2);
+    for (size_t i = 0; i < N; i++) {
+        hk_image_selector_t s = sel_kind(HK_IMAGE_EXACT_HEADER);
+        s.header = (const void *)(0x100000000u + i * 0x4000u);
+        visit_ctx_t v = {{0}, 0, 0};
+        assert(hk_image_catalog_match(cat, &s, record_visit, &v) == (i % 2 == 0));
+    }
+    hk_image_catalog_destroy(cat);
+    printf("  reconcile-many-images: PASS\n");
+}
+
 static void test_dyld_population_host_seam(void) {
     hk_image_catalog_t *cat = hk_image_catalog_create();
     assert(cat != NULL);
 #if defined(__APPLE__)
-    assert(hk_image_catalog_populate_from_dyld(cat));
+    assert(hk_image_catalog_populate_from_dyld(cat, NULL));
     assert(hk_image_catalog_count(cat) > 0);
 #else
-    assert(!hk_image_catalog_populate_from_dyld(cat));
+    assert(!hk_image_catalog_populate_from_dyld(cat, NULL));
     assert(hk_image_catalog_count(cat) == 0);
 #endif
     hk_image_catalog_destroy(cat);
@@ -269,9 +374,10 @@ int main(void) {
     test_explicit_set_union_and_dedup();
     test_early_stop();
     test_generation_bumps_on_add();
-    test_contains_header();
     test_path_is_deep_copied();
     test_null_tolerance();
+    test_reconcile_tracks_loads_and_unloads();
+    test_reconcile_many_images();
     test_dyld_population_host_seam();
     printf("all image catalog tests passed\n");
     return 0;

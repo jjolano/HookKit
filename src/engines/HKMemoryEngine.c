@@ -54,6 +54,11 @@ hk_mempatch_status_t hk_mempatch_prepare(uintptr_t address, size_t size,
     return HK_MEMPATCH_OK;
 }
 
+bool hk_mempatch_revalidate(uintptr_t address, const hk_mempatch_plan_t *plan) {
+    return plan && plan->captured && address != 0 &&
+           memcmp((const void *)address, plan->original, plan->size) == 0;
+}
+
 hk_mutation_state_t hk_mempatch_commit(uintptr_t address,
                                        const hk_mempatch_plan_t *plan,
                                        hk_bytes_view_t replacement,
@@ -71,7 +76,7 @@ hk_mutation_state_t hk_mempatch_commit(uintptr_t address,
 
     // Invariant #3: the region must still hold what prepare captured. If it
     // changed since, something else touched it -- refuse rather than overwrite.
-    if (memcmp((const void *)address, plan->original, plan->size) != 0) {
+    if (!hk_mempatch_revalidate(address, plan)) {
         return HK_MUTATION_NONE;
     }
 

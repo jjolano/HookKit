@@ -6,6 +6,7 @@
 // Nothing here is a fake engine.
 
 #include <assert.h>
+#include "domain_recheck.h"
 #include "test_harness.h"
 #include "test_fixtures.h"
 #include "rebind_fixture.h"
@@ -25,7 +26,10 @@
 #define REPLACEMENT 0xBBBB2222ull
 
 static hk_mutation_state_t buffer_write(void *ctx, uintptr_t address, uint64_t value) {
-    (void)ctx;
+    // A test may pass its hook's slot, which must be filled before the store.
+    if (ctx) {
+        assert(hk_original_slot_load(ctx) == (void *)(uintptr_t)ORIGINAL);
+    }
     memcpy((void *)address, &value, sizeof(value));
     return HK_MUTATION_COMPLETE;
 }
@@ -88,8 +92,11 @@ static void test_full_lifecycle_rebinds_and_reports(void) {
     assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
 
     hk_hook_spec_t spec = symbol_spec("hook.malloc", "malloc", (void *)(uintptr_t)REPLACEMENT);
+    spec.original_requirement = HK_ORIGINAL_DIRECT_PREDECESSOR;
     hk_hook_t *hook = NULL;
     assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
+    ectx.write_ctx = (void *)hk_hook_original_slot(hook);
+    assert(ectx.write_ctx);
 
     // The real router matches the rebind engine on target kind + reach.
     assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
@@ -458,7 +465,25 @@ static void test_required_original_rejects_ambiguous_catalog(void) {
     printf("  required-original-rejects-ambiguous-catalog: PASS\n");
 }
 
+static void test_changed_slot_stops_its_domain(void) {
+    uint8_t *img = aligned_alloc(64, IMG_SIZE);
+    assert(img);
+    hk_test_build_rebind_image(img);
+    hk_rebind_engine_ctx_t ectx = engine_ctx_for(img);
+    hk_runtime_t *rt = NULL;
+    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
+    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), &ectx));
+    // The LAST slot: every site is rechecked, not just the first.
+    check_domain_recheck(rt, symbol_spec("hook.domain", "malloc",
+                                         (void *)(uintptr_t)REPLACEMENT),
+                         img + GOT_OFF + 8);
+    hk_runtime_release(rt);
+    free(img);
+    printf("  changed-slot-stops-its-domain: PASS\n");
+}
+
 int main(void) {
+    RUN_TEST(test_changed_slot_stops_its_domain);
     RUN_TEST(test_full_lifecycle_rebinds_and_reports);
     RUN_TEST(test_absent_symbol_fails_at_prepare);
     RUN_TEST(test_no_environment_fails_cleanly);

@@ -7,6 +7,17 @@
 
 #include <string.h>
 
+// The first 28 bytes are laid out the same in both word sizes.
+static void read_header_fields(const uint8_t *base, hk_macho_header_t *out) {
+    out->magic      = hk_read_u32(base);
+    out->cputype    = hk_read_u32(base + 4);
+    out->cpusubtype = hk_read_u32(base + 8);
+    out->filetype   = hk_read_u32(base + 12);
+    out->ncmds      = hk_read_u32(base + 16);
+    out->sizeofcmds = hk_read_u32(base + 20);
+    out->flags      = hk_read_u32(base + 24);
+}
+
 hk_macho_status_t hk_macho_peek_header(const void *image, size_t size,
                                        hk_macho_header_t *out_header) {
     if (!image || !out_header) {
@@ -37,13 +48,7 @@ hk_macho_status_t hk_macho_peek_header(const void *image, size_t size,
         return HK_MACHO_TOO_SMALL;
     }
 
-    out_header->magic      = magic;
-    out_header->cputype    = hk_read_u32(base + 4);
-    out_header->cpusubtype = hk_read_u32(base + 8);
-    out_header->filetype   = hk_read_u32(base + 12);
-    out_header->ncmds      = hk_read_u32(base + 16);
-    out_header->sizeofcmds = hk_read_u32(base + 20);
-    out_header->flags      = hk_read_u32(base + 24);
+    read_header_fields(base, out_header);
     // base + 28 is `reserved`, deliberately not surfaced.
     return HK_MACHO_OK;
 }
@@ -142,23 +147,17 @@ hk_macho_status_t hk_macho_copy_uuid(const void *image, size_t size,
     return HK_MACHO_OK;
 }
 
-hk_macho_status_t hk_macho_iterate_load_commands(const void *image, size_t size,
-                                                 hk_macho_lc_visit_fn visit,
-                                                 void *ctx) {
-    if (!visit) {
-        return HK_MACHO_NOT_MACHO;
-    }
-    hk_macho_header_t header;
-    hk_macho_status_t status = hk_macho_read_header(image, size, &header);
-    if (status != HK_MACHO_OK) {
-        return status;
-    }
-    const uint8_t *base = (const uint8_t *)image;
+// Walks the commands after a header whose region is known to be readable.
+static hk_macho_status_t walk_load_commands(const uint8_t *base,
+                                            const hk_macho_header_t *header,
+                                            hk_macho_lc_visit_fn visit,
+                                            void *ctx) {
+    const bool is_64_bit = header->magic == HK_MH_MAGIC_64;
+    const uint32_t alignment = is_64_bit ? 8u : 4u;
+    size_t offset = is_64_bit ? HK_MACHO_HEADER_64_SIZE : HK_MACHO_HEADER_32_SIZE;
+    const size_t end = offset + header->sizeofcmds;
 
-    size_t offset = HK_MACHO_HEADER_64_SIZE;
-    const size_t end = HK_MACHO_HEADER_64_SIZE + header.sizeofcmds;  // validated to fit
-
-    for (uint32_t i = 0; i < header.ncmds; i++) {
+    for (uint32_t i = 0; i < header->ncmds; i++) {
         // Invariant: offset <= end, so `end - offset` never underflows.
         if (end - offset < HK_LOAD_COMMAND_SIZE) {
             return HK_MACHO_MALFORMED;
@@ -167,9 +166,9 @@ hk_macho_status_t hk_macho_iterate_load_commands(const void *image, size_t size,
         uint32_t cmdsize = hk_read_u32(base + offset + 4);
 
         // cmdsize < 8 would mean the cursor never advances -- reject before
-        // any chance of an infinite loop. 64-bit Mach-O also requires
-        // 8-byte-aligned command sizes.
-        if (cmdsize < HK_LOAD_COMMAND_SIZE || (cmdsize % 8u) != 0u) {
+        // any chance of an infinite loop. Command sizes are also multiples of
+        // the word size.
+        if (cmdsize < HK_LOAD_COMMAND_SIZE || (cmdsize % alignment) != 0u) {
             return HK_MACHO_MALFORMED;
         }
         if (cmdsize > end - offset) {
@@ -182,6 +181,20 @@ hk_macho_status_t hk_macho_iterate_load_commands(const void *image, size_t size,
         offset += cmdsize;
     }
     return HK_MACHO_OK;
+}
+
+hk_macho_status_t hk_macho_iterate_load_commands(const void *image, size_t size,
+                                                 hk_macho_lc_visit_fn visit,
+                                                 void *ctx) {
+    if (!visit) {
+        return HK_MACHO_NOT_MACHO;
+    }
+    hk_macho_header_t header;
+    hk_macho_status_t status = hk_macho_read_header(image, size, &header);
+    if (status != HK_MACHO_OK) {
+        return status;
+    }
+    return walk_load_commands((const uint8_t *)image, &header, visit, ctx);
 }
 
 typedef struct {
@@ -722,6 +735,81 @@ hk_macho_status_t hk_macho_image_span_for_loaded_image(const void *header,
     *out_start = (uintptr_t)(acc.min_vmaddr + slide);
     *out_end = (uintptr_t)(acc.max_end + slide);
     return HK_MACHO_OK;
+}
+
+typedef struct {
+    const uint8_t *base;
+    bool is_64_bit;
+    bool malformed;
+    span_acc_t span;
+    hk_macho_loaded_image_t *out;
+} describe_ctx_t;
+
+static bool describe_visit(void *opaque, uint32_t cmd, size_t offset, uint32_t cmdsize) {
+    describe_ctx_t *d = opaque;
+    if (cmd == HK_LC_UUID && !d->out->uuid_present) {
+        if (cmdsize < 24u) {
+            d->malformed = true;
+            return true;
+        }
+        memcpy(d->out->uuid, d->base + offset + 8, sizeof(d->out->uuid));
+        d->out->uuid_present = true;
+        return true;
+    }
+    if (cmd != (d->is_64_bit ? HK_LC_SEGMENT_64 : HK_LC_SEGMENT)) {
+        return true;
+    }
+    hk_macho_segment_t segment;
+    if (d->is_64_bit) {
+        if (!read_segment(d->base, offset, cmdsize, &segment)) {
+            d->malformed = true;
+            return true;
+        }
+    } else {
+        if (cmdsize < HK_SEGMENT_COMMAND_32_SIZE) {
+            d->malformed = true;
+            return true;
+        }
+        // Only what the span needs; the layout differs from here on.
+        memcpy(segment.segname, d->base + offset + 8, 16);
+        segment.segname[16] = '\0';
+        segment.vmaddr = hk_read_u32(d->base + offset + 24);
+        segment.vmsize = hk_read_u32(d->base + offset + 28);
+    }
+    return span_visit(&d->span, 0, &segment);
+}
+
+hk_macho_status_t hk_macho_describe_loaded_image(const void *header,
+                                                 uintptr_t slide,
+                                                 hk_macho_loaded_image_t *out) {
+    if (!header || !out) {
+        return HK_MACHO_NOT_MACHO;
+    }
+    memset(out, 0, sizeof(*out));
+
+    hk_macho_header_t parsed;
+    hk_macho_status_t status =
+        hk_macho_peek_header(header, HK_MACHO_HEADER_64_SIZE, &parsed);
+    if (status == HK_MACHO_NOT_64_BIT &&
+        hk_read_u32((const uint8_t *)header) == HK_MH_MAGIC) {
+        read_header_fields((const uint8_t *)header, &parsed);
+    } else if (status != HK_MACHO_OK) {
+        return status;
+    }
+    out->filetype = parsed.filetype;
+
+    describe_ctx_t ctx = {
+        .base = (const uint8_t *)header,
+        .is_64_bit = parsed.magic == HK_MH_MAGIC_64,
+        .out = out,
+    };
+    status = walk_load_commands(ctx.base, &parsed, describe_visit, &ctx);
+    if (ctx.span.any) {
+        out->mapped = true;
+        out->start = (uintptr_t)(ctx.span.min_vmaddr + slide);
+        out->end = (uintptr_t)(ctx.span.max_end + slide);
+    }
+    return status == HK_MACHO_OK && ctx.malformed ? HK_MACHO_MALFORMED : status;
 }
 
 hk_macho_status_t hk_macho_symtab_view_for_loaded_image(const void *header,

@@ -63,11 +63,11 @@ typedef struct {
     // and same default (false, refuse) as the terminal adapter's -- see
     // HKInlineVtable.h for the observed crash behind that default.
     //
-    // This engine reaches the hazard less often: the inbound thunk exists so
-    // the entry patch can be a 4-byte B, and it is whenever the page lands
-    // within a B's reach of the target. The non-atomic form only appears when
-    // the allocator could not place it near, which is exactly the case worth
-    // refusing rather than papering over.
+    // This engine reaches the hazard less often: the entry patch is a 4-byte B
+    // whenever the replacement, or failing that the page carrying the inbound
+    // thunk, is within a B's reach of the target. The non-atomic form only
+    // appears when neither is, which is exactly the case worth refusing rather
+    // than papering over.
     bool allow_non_atomic_entry_patch;
 
 } hk_reloc_engine_ctx_t;

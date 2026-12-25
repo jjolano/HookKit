@@ -17,7 +17,6 @@
 #ifndef HK_CORE_INSTALLED_H
 #define HK_CORE_INSTALLED_H
 
-#include <stdatomic.h>
 #include <stdbool.h>
 
 #include "../../include/HookKit/HookKitPlan.h"
@@ -27,31 +26,25 @@
 extern "C" {
 #endif
 
-// The stable location a live replacement loads the current original pointer
-// from. Atomic because a future re-hook/update can republish the original
-// under a concurrent reader (no such update path exists yet, but the load
-// is on the replacement's hot path, so the type is right from the start).
+// Ordinary aligned storage also serves as the output cell for vendor ABIs
+// that publish a callable original before activating their patch. HookKit
+// accesses the cell with atomic loads and stores.
 struct hk_original_slot {
-    _Atomic(void *) original;
+    void *original;
 };
 
-// One active installation. Process-lifetime; linked into the global
-// registry at creation. `result` is a value snapshot taken at commit.
+// Allocated before activation for requested originals. Once the target may
+// have activated, the registry owns this record for the process lifetime.
 struct hk_installed_hook {
-    hk_id_t installed_id;
-    bool has_original;                 // false => no original slot exposed
-    struct hk_original_slot slot;      // meaningful only when has_original
+    struct hk_original_slot slot;
+    bool retained;
     hk_hook_result_t result;
-    struct hk_installed_hook *next;    // registry chain (owned by the registry)
+    struct hk_installed_hook *next;
 };
 
-// Allocates a process-lifetime installed record, publishes `original_or_null`
-// into its slot (has_original = original_or_null != NULL), copies `result`,
-// and registers it. Returns the record (never freed in production) or NULL
-// on OOM. `result` must be non-NULL.
-hk_installed_hook_t *hk_installed_record_create(hk_id_t installed_id,
-                                                void *original_or_null,
-                                                const hk_hook_result_t *result);
+hk_installed_hook_t *hk_installed_record_alloc(void);
+void hk_installed_record_retain(hk_installed_hook_t *record,
+                                const hk_hook_result_t *result);
 
 // Test-only: frees every registered record. Not for production use -- these
 // records are meant to outlive everything. Lets host tests assert

@@ -300,7 +300,79 @@ static void test_base_image_is_enforced_for_relative_targets(void) {
     printf("  base-image-is-enforced-for-relative-targets: PASS\n");
 }
 
+// Three mandatory patches; the last one goes stale or gets a new owner after
+// preparation. Nothing in the domain may be written.
+static void test_domain_is_refused_before_its_first_write(void) {
+    for (int owned = 0; owned < 2; owned++) {
+        hk_ownership_reset_for_testing();
+        uint8_t regions[3][REGION];
+        for (int i = 0; i < 3; i++) memcpy(regions[i], ORIGINAL, REGION);
+
+        hk_memory_engine_ctx_t ectx = engine_ctx_for(0);
+        hk_runtime_t *rt = NULL;
+        hk_plan_t *plan = NULL;
+        assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
+        assert(hk_runtime_register_engine_with_context(rt, hk_memory_vtable(), &ectx));
+        assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
+
+        hk_domain_spec_t domain_spec;
+        memset(&domain_spec, 0, sizeof(domain_spec));
+        domain_spec.struct_size = sizeof(domain_spec);
+        domain_spec.struct_version = HK_ABI_VERSION_3_0;
+        domain_spec.stable_domain_id = "domain.patches";
+        domain_spec.require_all_mandatory_prepared = true;
+        hk_domain_t *domain = NULL;
+        assert(hk_plan_define_domain(plan, &domain_spec, &domain) == HK_STATUS_OK);
+
+        const char *ids[] = {"patch.0", "patch.1", "patch.2"};
+        hk_hook_t *hooks[3];
+        for (int i = 0; i < 3; i++) {
+            hk_hook_spec_t spec = memory_spec(ids[i], (uintptr_t)regions[i], false,
+                                              ORIGINAL, REPLACEMENT);
+            spec.domain = domain;
+            assert(hk_plan_add_hook(plan, &spec, &hooks[i]) == HK_STATUS_OK);
+        }
+        assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
+        assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
+
+        if (owned) {
+            hk_plan_t *other = NULL;
+            hk_hook_t *winner = NULL;
+            hk_hook_spec_t spec = memory_spec("patch.other", (uintptr_t)regions[2],
+                                              false, ORIGINAL, SECOND_REPLACEMENT);
+            assert(hk_plan_create(rt, NULL, &other) == HK_STATUS_OK);
+            assert(hk_plan_add_hook(other, &spec, &winner) == HK_STATUS_OK);
+            assert(hk_plan_analyze(other, NULL) == HK_STATUS_OK);
+            assert(hk_plan_prepare(other, NULL) == HK_STATUS_OK);
+            assert(hk_plan_commit(other, NULL) == HK_STATUS_OK);
+            assert(winner->result.outcome == HK_OUTCOME_ACTIVE);
+            hk_plan_release(other);
+            // Same bytes again, so only the ownership check can object.
+            memcpy(regions[2], ORIGINAL, REGION);
+        } else {
+            regions[2][REGION - 1] ^= 1;
+        }
+
+        hk_report_t *report = NULL;
+        assert(hk_plan_commit(plan, &report) == HK_STATUS_OK);
+        assert(hk_plan_state(plan) == HK_PLAN_FAILED);
+        assert(memcmp(regions[0], ORIGINAL, REGION) == 0);
+        assert(memcmp(regions[1], ORIGINAL, REGION) == 0);
+        assert(hooks[0]->result.outcome == HK_OUTCOME_FAILED_SAFE);
+        assert(hooks[1]->result.outcome == HK_OUTCOME_FAILED_SAFE);
+        assert(hooks[2]->result.outcome ==
+               (owned ? HK_OUTCOME_CONFLICT : HK_OUTCOME_STALE_PLAN));
+        assert(report->results[2].outcome == hooks[2]->result.outcome);
+        assert(hk_artifact_ledger_count(report->artifacts) == 0);
+        hk_report_release(report);
+        hk_plan_release(plan);
+        hk_runtime_release(rt);
+    }
+    printf("  domain-is-refused-before-its-first-write: PASS\n");
+}
+
 int main(void) {
+    RUN_TEST(test_domain_is_refused_before_its_first_write);
     RUN_TEST(test_absolute_patch_full_lifecycle);
     RUN_TEST(test_image_relative_patch);
     RUN_TEST(test_precondition_failure_surfaces_at_prepare);

@@ -100,7 +100,7 @@ struct hk_runtime {
     size_t pending_capacity;
 
     // Runtime-level accumulation of every artifact produced by this owner.
-    hk_artifact_ledger_t *artifacts;
+    hk_artifact_history_t artifacts;
 };
 
 // Deferred-hook queue (Milestone 12). Both are implemented in HKPlan.c, which
@@ -114,9 +114,6 @@ bool hk_runtime_adopt_pending_hook(hk_runtime_t *runtime, struct hk_hook *hook);
 // Frees every queued hook. Called from hk_runtime_release, which is where the
 // runtime's ownership of them ends.
 void hk_runtime_free_pending_hooks(hk_runtime_t *runtime);
-
-bool hk_runtime_append_artifacts(hk_runtime_t *runtime,
-                                 const hk_artifact_ledger_t *source);
 
 // True when the runtime's loaded-image catalog has an entry matching the
 // selector. Used by the compatibility facade instead of reaching into the

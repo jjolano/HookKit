@@ -141,7 +141,7 @@ static void test_non_active_hook_gives_no_slot(void) {
     assert(hook->result.outcome == HK_OUTCOME_NO_ROUTE);
 
     assert(hk_hook_installed_handle(hook) == NULL);
-    assert(hk_hook_original_slot(hook) == NULL);
+    assert(hk_original_slot_load(hk_hook_original_slot(hook)) == NULL);
 
     hk_plan_release(plan);
     hk_runtime_release(rt);
@@ -159,8 +159,9 @@ static void test_null_tolerance(void) {
     hk_hook_result_t sample;
     memset(&sample, 0, sizeof(sample));
     sample.outcome = HK_OUTCOME_ACTIVE;
-    hk_installed_hook_t *rec = hk_installed_record_create((hk_id_t){0}, NULL, &sample);
+    hk_installed_hook_t *rec = hk_installed_record_alloc();
     assert(rec != NULL);
+    hk_installed_record_retain(rec, &sample);
     assert(hk_installed_hook_copy_result(rec, NULL) == HK_STATUS_INVALID_ARGUMENT);
 
     hk_installed_reset_for_testing();

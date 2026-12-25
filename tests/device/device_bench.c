@@ -84,8 +84,8 @@ static hk_hook_spec_t memory_spec(const char *id, uint8_t *target){
 }
 
 static void run_memory_plan(int n, char ids[][16], uint64_t *out_total,
-                            uint64_t *out_analyze, uint64_t *out_prepare,
-                            uint64_t *out_commit){
+                            uint64_t *out_create_add, uint64_t *out_analyze,
+                            uint64_t *out_prepare, uint64_t *out_commit){
     // ponytail: keep regions alive until exit; ownership is process-lifetime, so malloc
     // reuse in a later sample would turn a fresh benchmark target into a chain.
     uint8_t *targets=calloc((size_t)n,sizeof(*targets));
@@ -103,16 +103,19 @@ static void run_memory_plan(int n, char ids[][16], uint64_t *out_total,
     }
 
     hk_report_t *r=NULL;
+    uint64_t analyze_start=now_ns();
     SIGNPOST_BEGIN("analyze");
     assert(hk_plan_analyze(plan,&r)==HK_STATUS_OK);
     SIGNPOST_END("analyze");
     uint64_t t1=now_ns();
     hk_report_release(r); r=NULL;
+    uint64_t prepare_start=now_ns();
     SIGNPOST_BEGIN("prepare");
     assert(hk_plan_prepare(plan,&r)==HK_STATUS_OK);
     SIGNPOST_END("prepare");
     uint64_t t2=now_ns();
     hk_report_release(r); r=NULL;
+    uint64_t commit_start=now_ns();
     SIGNPOST_BEGIN("commit");
     assert(hk_plan_commit(plan,&r)==HK_STATUS_OK);
     SIGNPOST_END("commit");
@@ -129,25 +132,28 @@ static void run_memory_plan(int n, char ids[][16], uint64_t *out_total,
     hk_runtime_release(rt);
 
     if(out_total) *out_total=t3-t0;
-    if(out_analyze) *out_analyze=t1-t0;
-    if(out_prepare) *out_prepare=t2-t1;
-    if(out_commit) *out_commit=t3-t2;
+    if(out_create_add) *out_create_add=analyze_start-t0;
+    if(out_analyze) *out_analyze=t1-analyze_start;
+    if(out_prepare) *out_prepare=t2-prepare_start;
+    if(out_commit) *out_commit=t3-commit_start;
 }
 
 static void bench_plan_e2e(int n, int iters, int warmup){
     char ids[1000][16];
     for(int i=0;i<n;i++) snprintf(ids[i],sizeof(ids[i]),"h%d",i);
-    for(int w=0;w<warmup;w++) run_memory_plan(n,ids,NULL,NULL,NULL,NULL);
+    for(int w=0;w<warmup;w++) run_memory_plan(n,ids,NULL,NULL,NULL,NULL,NULL);
     uint64_t *total = malloc((size_t)iters*sizeof(uint64_t));
+    uint64_t *create_add = malloc((size_t)iters*sizeof(uint64_t));
     uint64_t *analyze = malloc((size_t)iters*sizeof(uint64_t));
     uint64_t *prepare = malloc((size_t)iters*sizeof(uint64_t));
     uint64_t *commit = malloc((size_t)iters*sizeof(uint64_t));
-    assert(total && analyze && prepare && commit);
+    assert(total && create_add && analyze && prepare && commit);
     for(int i=0;i<iters;i++){
-        run_memory_plan(n,ids,&total[i],&analyze[i],&prepare[i],&commit[i]);
+        run_memory_plan(n,ids,&total[i],&create_add[i],&analyze[i],&prepare[i],&commit[i]);
     }
     char name[64];
     snprintf(name,sizeof(name),"device_e2e_total/%d",n); print_stats(name,total,(size_t)iters,"ns");
+    snprintf(name,sizeof(name),"device_create_add/%d",n); print_stats(name,create_add,(size_t)iters,"ns");
     snprintf(name,sizeof(name),"device_analyze/%d",n); print_stats(name,analyze,(size_t)iters,"ns");
     snprintf(name,sizeof(name),"device_prepare/%d",n); print_stats(name,prepare,(size_t)iters,"ns");
     snprintf(name,sizeof(name),"device_commit/%d",n); print_stats(name,commit,(size_t)iters,"ns");
@@ -155,7 +161,7 @@ static void bench_plan_e2e(int n, int iters, int warmup){
     for(int i=0;i<iters;i++){ analyze[i]/=(uint64_t)(n?n:1); prepare[i]/=(uint64_t)(n?n:1); commit[i]/=(uint64_t)(n?n:1); }
     snprintf(name,sizeof(name),"device_analyze_per/%d",n); print_stats(name,analyze,(size_t)iters,"ns/op");
     snprintf(name,sizeof(name),"device_prepare_per/%d",n); print_stats(name,prepare,(size_t)iters,"ns/op");
-    free(total); free(analyze); free(prepare); free(commit);
+    free(total); free(create_add); free(analyze); free(prepare); free(commit);
 }
 
 static void bench_runtime_create(int iters){
@@ -221,6 +227,77 @@ static void bench_resolvers_real(void){
 // Live rebind single-symbol (real write via HookKit if we use plan; here just through rebind plan timing)
 // Keep disabled unless device has writable test image — instead bench via plan symbol with existing import
 
+// Keep calls indirect and the target uninlinable so the installed entrypoint is
+// exercised on every iteration rather than optimized into the benchmark loop.
+typedef int (*bench_function_t)(int);
+__attribute__((noinline)) static int call_target(int value){
+    volatile int result=value;
+    return result+7;
+}
+__attribute__((noinline)) static int call_replacement(int value){
+    return value+42;
+}
+static volatile int g_call_sink;
+
+__attribute__((noinline)) static void measure_calls(const char *name, bench_function_t fn,
+                                                     int iters, int warmup){
+    enum { BATCH=256 };
+    uint64_t *samples=malloc((size_t)iters*sizeof(*samples));
+    assert(samples);
+    for(int i=-warmup;i<iters;i++){
+        int sum=0;
+        uint64_t t0=now_ns();
+        for(int j=0;j<BATCH;j++) sum+=fn(j & 31);
+        uint64_t t1=now_ns();
+        g_call_sink=sum;
+        // Whole-batch time: one call is around the 1 ns integer resolution.
+        if(i>=0) samples[i]=t1-t0;
+    }
+    print_stats(name,samples,(size_t)iters,"ns/256calls");
+    free(samples);
+}
+
+static void bench_steady_calls(int iters, int warmup){
+    bench_function_t target=call_target;
+    assert(target(1)==8);
+    measure_calls("device_call_baseline",target,iters,warmup);
+
+    hk_runtime_t *rt=NULL;
+    hk_plan_t *plan=NULL;
+    hk_hook_t *hook=NULL;
+    assert(hk_runtime_create(NULL,&rt)==HK_STATUS_OK);
+    assert(hk_plan_create(rt,NULL,&plan)==HK_STATUS_OK);
+    hk_hook_spec_t spec={0};
+    spec.struct_size=sizeof(spec);
+    spec.struct_version=HK_ABI_VERSION_3_0;
+    spec.stable_hook_id="device.bench.call";
+    spec.target_kind=HK_TARGET_FUNCTION_ADDRESS;
+    spec.target.address.struct_size=sizeof(spec.target.address);
+    spec.target.address.struct_version=HK_ABI_VERSION_3_0;
+    spec.target.address.address=(uintptr_t)target;
+    spec.replacement=(void *)call_replacement;
+    spec.required_reach=HK_REACH_ENTRYPOINT;
+    spec.original_requirement=HK_ORIGINAL_CALLABLE_CONTINUATION;
+    spec.continuation_policy=HK_CONTINUATION_ANY;
+    spec.availability=HK_AVAILABILITY_REQUIRED_NOW;
+    spec.role=HK_OPERATION_MANDATORY;
+    assert(hk_plan_add_hook(plan,&spec,&hook)==HK_STATUS_OK);
+    assert(hk_plan_analyze(plan,NULL)==HK_STATUS_OK);
+    assert(target(1)==8);
+    assert(hk_plan_prepare(plan,NULL)==HK_STATUS_OK);
+    assert(target(1)==8);
+    assert(hk_plan_commit(plan,NULL)==HK_STATUS_OK);
+    hk_hook_result_t result;
+    assert(hk_hook_copy_result(hook,&result)==HK_STATUS_OK);
+    assert(result.outcome==HK_OUTCOME_ACTIVE && result.original_available);
+    bench_function_t original=(bench_function_t)hk_original_slot_load(hk_hook_original_slot(hook));
+    assert(original && target(1)==43 && original(1)==8);
+    measure_calls("device_call_hooked",target,iters,warmup);
+    measure_calls("device_call_original",original,iters,warmup);
+    hk_plan_release(plan);
+    hk_runtime_release(rt);
+}
+
 int main(int argc, char **argv){
 #if defined(__APPLE__)
     g_log = os_log_create("dev.hookkit", "bench");
@@ -241,6 +318,7 @@ int main(int argc, char **argv){
     bench_runtime_create(iters_micro/10);
     bench_enumerate_backends(iters_micro/10);
     bench_resolvers_real();
+    bench_steady_calls(iters_micro,warmup);
     int Ns[]={1,10,100,1000};
     size_t count=include_1000 ? sizeof(Ns)/sizeof(Ns[0]) : 3;
     for(size_t i=0;i<count;i++){

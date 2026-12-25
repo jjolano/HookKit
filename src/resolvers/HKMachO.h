@@ -59,6 +59,7 @@ static inline bool hk_macho_cpusubtype_matches(uint32_t stored, uint32_t wanted)
 }
 
 // Load command types used here; more can be added as resolvers need them.
+#define HK_LC_SEGMENT            0x01u
 #define HK_LC_SYMTAB             0x02u
 #define HK_LC_DYSYMTAB           0x0bu
 #define HK_LC_SEGMENT_64         0x19u
@@ -70,9 +71,11 @@ static inline bool hk_macho_cpusubtype_matches(uint32_t stored, uint32_t wanted)
 
 // On-disk sizes of the structures parsed here. Asserted against the real
 // Apple layouts in tests/host/test_macho.c.
+#define HK_MACHO_HEADER_32_SIZE     28u
 #define HK_MACHO_HEADER_64_SIZE     32u
 #define HK_LOAD_COMMAND_SIZE         8u
 #define HK_SYMTAB_COMMAND_SIZE      24u
+#define HK_SEGMENT_COMMAND_32_SIZE  56u
 #define HK_SEGMENT_COMMAND_64_SIZE  72u
 #define HK_SECTION_64_SIZE          80u
 #define HK_LINKEDIT_DATA_CMD_SIZE   16u
@@ -324,6 +327,25 @@ hk_macho_status_t hk_macho_image_span_for_loaded_image(const void *header,
                                                        uintptr_t slide,
                                                        uintptr_t *out_start,
                                                        uintptr_t *out_end);
+
+// What the image catalog and scope check need from a loaded image. This is the
+// one reader here that also accepts 32-bit images (armv7/armv7s); everything
+// else reports those as HK_MACHO_NOT_64_BIT.
+typedef struct {
+    uint32_t filetype;
+    bool uuid_present;
+    uint8_t uuid[16];
+    bool mapped;        // some segment is mapped; `start`/`end` are valid
+    uintptr_t start;    // same span as hk_macho_image_span_for_loaded_image
+    uintptr_t end;
+} hk_macho_loaded_image_t;
+
+// `header` must be a mapped image header; its own sizeofcmds bounds the read.
+// HK_MACHO_MALFORMED means the header is good but a load command is not:
+// `filetype`, and a UUID found before the bad command, are still filled in.
+hk_macho_status_t hk_macho_describe_loaded_image(const void *header,
+                                                 uintptr_t slide,
+                                                 hk_macho_loaded_image_t *out);
 
 // Locates the export trie's byte range. Modern images carry
 // LC_DYLD_EXPORTS_TRIE; older ones put export_off/export_size inside

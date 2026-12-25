@@ -112,6 +112,17 @@ static hk_prepare_result_t memory_prepare_one_ctx_status(void *engine_ctx,
     return HK_PREPARE_OK;
 }
 
+static bool memory_revalidate_one_ctx(void *engine_ctx,
+                                      const hk_hook_spec_t *spec,
+                                      void *prepared,
+                                      const hk_artifact_sink_t *expected) {
+    (void)engine_ctx;
+    (void)spec;
+    (void)expected;
+    const prepared_patch_t *p = prepared;
+    return p && hk_mempatch_revalidate(p->address, &p->plan);
+}
+
 static hk_mutation_state_t memory_commit_one_ctx(void *engine_ctx,
                                                  const hk_hook_spec_t *spec,
                                                  void *prepared,
@@ -155,6 +166,7 @@ static void memory_release_prepared(void *engine_ctx, void *prepared) {
 static const hk_engine_vtable_t g_memory_vtable = {
     .describe = memory_describe,
     .prepare_one_ctx_status = memory_prepare_one_ctx_status,
+    .revalidate_one_ctx = memory_revalidate_one_ctx,
     .commit_one_ctx = memory_commit_one_ctx,
     .verify_one_ctx = memory_verify_one_ctx,
     .release_prepared = memory_release_prepared,

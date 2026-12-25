@@ -33,30 +33,14 @@ static bool scope_visit(void *vctx, size_t index, const hk_image_entry_t *entry)
     }
     ctx->saw_uuid_match = true;
 
-    if (!entry->header) {
+    hk_macho_loaded_image_t image;
+    if (hk_macho_describe_loaded_image(entry->header, entry->slide, &image) !=
+            HK_MACHO_OK || !image.mapped) {
         ctx->saw_unreadable = true;
         return true;
     }
 
-    // Derive the safe load-command bound from the header itself. This is the
-    // whole reason hk_macho_peek_header exists: the catalog records where the
-    // header is, not how far it may be read, and read_header cannot tell us
-    // because it validates the region against the size we are computing.
-    hk_macho_header_t header;
-    if (hk_macho_peek_header(entry->header, HK_MACHO_HEADER_64_SIZE, &header) != HK_MACHO_OK) {
-        ctx->saw_unreadable = true;
-        return true;
-    }
-    const size_t bound = HK_MACHO_HEADER_64_SIZE + (size_t)header.sizeofcmds;
-
-    uintptr_t start = 0, end = 0;
-    if (hk_macho_image_span_for_loaded_image(entry->header, bound, entry->slide,
-                                             &start, &end) != HK_MACHO_OK) {
-        ctx->saw_unreadable = true;
-        return true;
-    }
-
-    if (ctx->address >= start && ctx->address < end) {
+    if (ctx->address >= image.start && ctx->address < image.end) {
         ctx->contained = true;
         return false;
     }

@@ -35,6 +35,15 @@ typedef struct hk_owned_image_selector {
     size_t child_count;
 } hk_owned_image_selector_t;
 
+// The three ways hk_plan_add_hook looks up earlier hooks: duplicate id,
+// duplicate target, and commit_after membership.
+enum {
+    HK_PLAN_BY_ID,
+    HK_PLAN_BY_TARGET,
+    HK_PLAN_BY_ADDRESS,
+    HK_PLAN_INDEX_COUNT,
+};
+
 // Same individually-heap-allocated reasoning as hk_domain above:
 // hk_hook_t* is returned from hk_plan_add_hook and reused later (e.g. as
 // an element of another hook's commit_after array), so it must survive
@@ -50,11 +59,15 @@ struct hk_hook {
     hk_id_t hook_id;
     char *stable_hook_id_owned;
 
+    // Position in plan->hooks, and links for plan->buckets. Meaningless once
+    // the plan is released, even if the runtime adopted the hook.
+    size_t plan_index;
+    uint32_t index_hash[HK_PLAN_INDEX_COUNT];
+    struct hk_hook *index_next[HK_PLAN_INDEX_COUNT];
+
     hk_hook_spec_t spec;  // deep-copied; target's string/bytes pointers repointed at the owned_* fields below
 
-    // Canonical target identity shared with the ownership ledger. Keeping one
-    // owned key per hook makes duplicate-target admission linear rather than
-    // rebuilding keys for every comparison.
+    // Canonical target identity shared with the ownership ledger.
     uint8_t *target_key;
     size_t target_key_size;
 
@@ -104,12 +117,10 @@ struct hk_hook {
     bool has_prepared_continuation;
     hk_continuation_info_t prepared_continuation;
 
-    // Set by hk_plan_commit when this hook goes ACTIVE and its engine
-    // published an original. NOT owned: points into the process-global
-    // installed registry (HKInstalled.h), which outlives this hook -- that
-    // survival is the whole point (a live replacement loads through the
-    // slot long after the plan/hook are released).
-    hk_installed_hook_t *installed;
+    // Stable from add_hook for an original-taking request. The hook owns it
+    // until a possibly activating commit transfers it to the registry.
+    hk_installed_hook_t *installation;
+    void **legacy_original;  // optional facade output cell, borrowed through commit
 
     hk_hook_result_t result;
 };
@@ -127,7 +138,9 @@ struct hk_plan {
 
     struct hk_hook **hooks;
     size_t hook_count;
-    size_t hook_capacity;
+    size_t hook_capacity;  // zero or a power of two
+    // hook_capacity chains per index, linked through hk_hook.index_next.
+    struct hk_hook *(*buckets)[HK_PLAN_INDEX_COUNT];
 };
 
 #endif // HK_CORE_PLAN_INTERNAL_H

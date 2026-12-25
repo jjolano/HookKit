@@ -309,7 +309,36 @@ static void test_every_status_has_a_description(void) {
     printf("  every-status-has-a-description: PASS\n");
 }
 
+// armv7 images are 32-bit; the same check has to bound them.
+static void test_32_bit_image_is_bounded(void) {
+    uint8_t *img = calloc(1, IMG_SIZE);
+    assert(img);
+    put_u32(img, 0, 0xFEEDFACEu);  // MH_MAGIC
+    put_u32(img, 16, 1);           // ncmds
+    put_u32(img, 20, 56);          // sizeofcmds
+    put_u32(img, 28, 0x1u);        // LC_SEGMENT
+    put_u32(img, 32, 56);
+    memcpy(img + 36, "__TEXT", 6);
+    put_u32(img, 52, 0x4000);      // vmaddr
+    put_u32(img, 56, 0x2000);      // vmsize
+
+    hk_image_catalog_t *cat = hk_image_catalog_create();
+    hk_image_entry_t e = entry_for("/usr/lib/libold.dylib", img, 0x1000, NULL);
+    assert(hk_image_catalog_add_entry(cat, &e));
+    hk_image_selector_t sel = selector_path("/usr/lib/libold.dylib");
+    assert(hk_image_scope_check(cat, &sel, false, NULL, 0x5000) == HK_IMAGE_SCOPE_OK);
+    assert(hk_image_scope_check(cat, &sel, false, NULL, 0x6FFF) == HK_IMAGE_SCOPE_OK);
+    assert(hk_image_scope_check(cat, &sel, false, NULL, 0x4FFF)
+           == HK_IMAGE_SCOPE_ADDRESS_OUTSIDE);
+    assert(hk_image_scope_check(cat, &sel, false, NULL, 0x7000)
+           == HK_IMAGE_SCOPE_ADDRESS_OUTSIDE);
+    hk_image_catalog_destroy(cat);
+    free(img);
+    printf("  32-bit-image-is-bounded: PASS\n");
+}
+
 int main(void) {
+    test_32_bit_image_is_bounded();
     test_address_inside_and_outside();
     test_uuid_distinguishes_builds();
     test_any_matching_image_satisfies();

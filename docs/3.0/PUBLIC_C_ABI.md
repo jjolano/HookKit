@@ -573,10 +573,12 @@ The current deferred ObjC lifecycle is caller-driven: once its host observes
 the relevant class/load event, it calls `hk_runtime_drain_pending()`. No
 current engine claims future-image reach or registers an automatic callback,
 so `submit` is not used for automatic installation yet. A host with its own
-dyld add-image callback can call `hk_runtime_refresh_images()` first; it
-adds only images missing from the catalog, bumps the generation only when
-something was added, and returns the count. Refresh and drain remain
-explicit calls, preserving the no-implicit-work invariant.
+dyld image callbacks can call `hk_runtime_refresh_images()` first; it adds
+newly loaded images, drops unloaded ones, bumps the generation only when the
+image set changed, and returns the number added. An image it cannot read is
+left out and reported as `HK_STATUS_INTERNAL_ERROR`. The caller serializes
+refresh with image loads/unloads and with other use of the runtime. Refresh and
+drain remain explicit calls, preserving the no-implicit-work invariant.
 
 ```c
 HK_INSTALL_CONTEXT_EARLY_PROCESS
@@ -632,6 +634,12 @@ The same header provides inline `hk_cxx_vtable_entry()` and
 `hk_swift_witness_entry()` slot-index helpers, plus
 `hk_resolved_entry_spec_init()` to build the entry address spec. Slot readers
 strip PAC and verify executability; they never write the dispatch table.
+
+For a request that requires an original, `hk_hook_original_slot()` returns the
+slot as soon as the hook is added. Give it to the replacement before commit:
+HookKit fills it before the replacement becomes reachable. The slot loads
+`NULL` until then, and again if the commit changes nothing, so use the hook's
+result, not the slot's presence, to tell whether the hook is installed.
 
 Active installation data and original slots that live replacements still
 use must survive runtime wrapper release — process-lifetime internal
