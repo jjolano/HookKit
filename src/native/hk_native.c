@@ -6,6 +6,7 @@
 
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -106,6 +107,10 @@ bool hk_native_range_readable(const void *address, size_t size) {
 
 bool hk_native_range_executable(const void *address, size_t size) {
     return range_has(address, size, VM_PROT_EXECUTE);
+}
+
+bool hk_native_range_readable_executable(const void *address, size_t size) {
+    return range_has(address, size, VM_PROT_READ | VM_PROT_EXECUTE);
 }
 
 // ---- Other threads ----
@@ -259,7 +264,8 @@ hk_mutation_state_t hk_native_patch_memory(void *target, const void *data, size_
     if (!patchable_range(target, size, &range, &protection)) {
         return HK_MUTATION_NONE;
     }
-    const thread_act_t self = mach_thread_self();
+    // Borrowed from the pthread: no send right to deallocate.
+    const thread_act_t self = pthread_mach_thread_np(pthread_self());
     if (self == MACH_PORT_NULL) {
         return HK_MUTATION_NONE;
     }
@@ -269,7 +275,6 @@ hk_mutation_state_t hk_native_patch_memory(void *target, const void *data, size_
         mutation = write_pages(range, protection, target, data, size);
         resume_threads(paused, self);
     }
-    (void)mach_port_deallocate(mach_task_self(), self);
     return mutation;
 }
 
@@ -377,6 +382,11 @@ bool hk_native_range_readable(const void *address, size_t size) {
 }
 
 bool hk_native_range_executable(const void *address, size_t size) {
+    (void)address; (void)size;
+    return false;
+}
+
+bool hk_native_range_readable_executable(const void *address, size_t size) {
     (void)address; (void)size;
     return false;
 }

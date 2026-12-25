@@ -8,8 +8,7 @@
 #include "../native/hk_native.h"
 
 static bool is_readable_code(uintptr_t address, size_t size) {
-    return hk_native_range_readable((const void *)address, size) &&
-           hk_native_range_executable((const void *)address, size);
+    return hk_native_range_readable_executable((const void *)address, size);
 }
 
 static int check_window(uintptr_t target, uintptr_t replacement, size_t window) {

@@ -22,6 +22,8 @@ HK_INTERNAL bool hk_native_supported(void);
 // kernel instead of touching the range, so any address may be passed.
 HK_INTERNAL bool hk_native_range_readable(const void *address, size_t size);
 HK_INTERNAL bool hk_native_range_executable(const void *address, size_t size);
+// Both permissions from one walk of the kernel VM regions.
+HK_INTERNAL bool hk_native_range_readable_executable(const void *address, size_t size);
 
 // Both patch functions need the caller to hold hk_ownership_lock: two patches to
 // one page would undo each other's protection. NONE means nothing was written;

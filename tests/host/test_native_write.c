@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <mach/mach.h>
 #include <libkern/OSCacheControl.h>
+#include <pthread.h>
+mach_port_t hk_test_pthread_mach_thread_np(pthread_t);
+#define pthread_mach_thread_np hk_test_pthread_mach_thread_np
 #include "../../src/native/hk_native.c"
 #include "../../src/engines/HKRelocInlineEngine.h"
 #include "../../src/engines/HKInlineEngine.h"
@@ -24,6 +27,7 @@ static unsigned restores, remaps, frees;
 static unsigned restore_failure_call = 1;
 static uintptr_t temporary;
 static bool region_submap;
+static vm_prot_t leaf_protection = VM_PROT_READ | VM_PROT_EXECUTE;
 static vm_prot_t last_restore;
 
 // Thread 1 is the caller. The last one only starts once the others have been
@@ -40,9 +44,9 @@ static void assert_all_run(void) {
     for (int i = 1; i <= THREADS; i++) assert(suspended[i] == 0);
     assert(thread_refs == 0 && thread_lists == 0);
 }
-thread_act_t mach_thread_self(void) {
+thread_act_t hk_test_pthread_mach_thread_np(pthread_t thread) {
+    (void)thread;
     if (no_self) return MACH_PORT_NULL;
-    thread_refs++;
     visible_threads = THREADS - 1;
     return SELF;
 }
@@ -81,7 +85,7 @@ kern_return_t vm_region_recurse_64(mach_port_t task, vm_address_t *address,
         *size = (vm_size_t)getpagesize() * 4u;
         return KERN_SUCCESS;
     }
-    region->protection = VM_PROT_READ | VM_PROT_EXECUTE;
+    region->protection = leaf_protection;
     region->is_submap = 0;
     *size = (vm_size_t)getpagesize();
     return KERN_SUCCESS;
@@ -166,6 +170,12 @@ int main(void) {
     uint32_t *target = aligned_alloc((size_t)getpagesize(), (size_t)getpagesize());
     assert(target);
     memset(target, 0, (size_t)getpagesize());
+    region_submap = true;
+    assert(hk_native_range_readable_executable(target, 4));
+    leaf_protection = VM_PROT_READ;
+    assert(!hk_native_range_readable_executable(target, 4));
+    leaf_protection = VM_PROT_READ | VM_PROT_EXECUTE;
+    region_submap = false;
     for (unsigned backing = 0; backing < 2; backing++) {
         bool is_static = backing != 0;
         hk_reloc_engine_ctx_t ctx = {
