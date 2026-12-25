@@ -206,6 +206,16 @@ installed framework has SHA-256
 `8d85aa08a57cfa0d358d86b40b55c2518b178e12fa2f39727b47bd19a8e8ecf9` (`root:wheel
 775`).
 
+The optimized rootless package (`hookkit-rootless.deb` SHA-256
+`06a412d458ca7a5d2516cf1a8bb8f292b637a4e98e84ac1f0bf48d3f761e6484`, framework
+SHA-256
+`8ee041a8b4fee01f4ce8684165b2ea08e86c75ce52793a6fb6b63e0eb68740fd`, `root:wheel
+775`) was installed as `me.jjolano.fmwk.hookkit 3.0.5-1`. On the device, the
+combined shared-cache range check took 5.56 ms versus 10.77 ms for separate
+readable/executable checks; thread-self lookup took 4.4 ns versus 661.9 ns. Code
+writes with 0/5/20/50 other threads were within noise: 22.0/65.2/164.9/303.5 us
+versus 21.9/77.8/176.7/303.3 us.
+
 Never run on a device: arm64e, armv7 and armv7s, and a kernel that refuses or
 fails a write halfway. Hooking a function while another thread executes it is
 covered by `running-code` on the device and the live macOS test in CI; the
