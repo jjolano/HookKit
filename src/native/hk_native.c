@@ -41,23 +41,31 @@ typedef struct {
     vm_prot_t protection;
 } region_t;
 
-// The first region that ends after `address`. False when there is none.
+// The leaf region that ends after `address`. False when there is none. The
+// dyld shared cache is a submap whose parent reports read-only while its leaf
+// pages are executable, so descend to the region holding the pages.
 static bool region_at(vm_address_t address, region_t *out) {
-    vm_size_t size = 0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t object = MACH_PORT_NULL;
-    const kern_return_t result =
-        vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
-                     (vm_region_info_t)&info, &count, &object);
-    if (object != MACH_PORT_NULL) {
-        mach_port_deallocate(mach_task_self(), object);
+    natural_t depth = 0;
+    for (;;) {
+        vm_address_t at = address;
+        vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        const kern_return_t result =
+            vm_region_recurse_64(mach_task_self(), &at, &size, &depth,
+                                 (vm_region_recurse_info_t)&info, &count);
+        if (result != KERN_SUCCESS) {
+            return false;
+        }
+        if (!info.is_submap) {
+            *out = (region_t){ at, at + size, info.protection };
+            return true;
+        }
+        if (depth >= 64) {
+            return false;
+        }
+        depth++;
     }
-    if (result != KERN_SUCCESS) {
-        return false;
-    }
-    *out = (region_t){ address, address + size, info.protection };
-    return true;
 }
 
 // The protections every region in the range has. `out_uniform` is whether the
@@ -294,29 +302,47 @@ hk_mutation_state_t hk_native_patch_pointer(void *slot, void *value) {
 #define PAGE_TAG VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1)
 #endif
 
+static uintptr_t alloc_page_in(vm_address_t at, vm_address_t end, vm_size_t page) {
+    while (at <= end && end - at >= page) {
+        region_t region;
+        if (region_at(at, &region) && region.start < at + page) {
+            if (region.end <= at) {
+                return 0;
+            }
+            at = region.end;
+        } else {
+            vm_address_t candidate = at;
+            if (vm_allocate(mach_task_self(), &candidate, page,
+                            VM_FLAGS_FIXED | PAGE_TAG) == KERN_SUCCESS) {
+                return candidate;
+            }
+            at += page;
+        }
+    }
+    return 0;
+}
+
 uintptr_t hk_native_reloc_alloc(size_t size, uintptr_t near, size_t *mapped_size) {
     const vm_size_t page = (vm_size_t)getpagesize();
     if (size > page) {
         return 0;
     }
     *mapped_size = page;
-    // ponytail: only looks above the target. Images and the shared cache leave
-    // gaps there; search below too if a target ever has 128 MB of solid
-    // mappings above it.
-    const vm_address_t limit = near + HK_A64_BRANCH_REACH_BYTES;
-    vm_address_t at = (near + page - 1) & ~(page - 1);
-    while (at >= near && at < limit && limit - at >= page) {
-        region_t region;
-        if (region_at(at, &region) && region.start < at + page) {
-            at = region.end;
-        } else if (vm_allocate(mach_task_self(), &at, page, VM_FLAGS_FIXED | PAGE_TAG) ==
-                   KERN_SUCCESS) {
-            return at;
-        } else {
-            at += page;
+    const vm_address_t reach = HK_A64_BRANCH_REACH_BYTES;
+    const vm_address_t limit = near + reach;
+    uintptr_t found = alloc_page_in((near + page - 1) & ~(page - 1), limit, page);
+    if (!found && near > reach) {
+        const vm_address_t lowest =
+            (near - reach + page - 1) & ~(page - 1);
+        const vm_address_t below = near & ~(page - 1);
+        if (lowest < below) {
+            found = alloc_page_in(lowest, below, page);
         }
     }
-    at = 0;
+    if (found) {
+        return found;
+    }
+    vm_address_t at = 0;
     return vm_allocate(mach_task_self(), &at, page, VM_FLAGS_ANYWHERE | PAGE_TAG) ==
                    KERN_SUCCESS
                ? at : 0;

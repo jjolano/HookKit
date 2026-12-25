@@ -164,9 +164,12 @@ neighbour and target, and main-thread crashed 10/10 in target and 9/10 in
 neighbour (one run survived). It now tries Gum and ElleKit, then HookKit's own
 engines, and Dobby after them; on this device it picked Gum in all four contexts
 and passed 10/10. `running-code` passed 10/10 in a new process, and once more 5/5
-after the routing change. On the 3700 system functions the probe could resolve,
-HookKit's own engine prepared none (no trampoline in reach), Gum 283, ElleKit
-220 and Dobby accepted 209.
+after the routing change. On the 3700 dlsym-resolved executable functions the
+probe checked, HookKit's own engine prepared none: 3535 refused as error 200
+(no trampoline in branch reach), 138 target too short, 23 trap stubs, 4
+misaligned. Before leaf submap protections were read, provider preflight saw the
+shared-cache parent as read-only; Gum prepared 283, ElleKit 220 and Dobby
+accepted 209.
 
 With Dobby moved after the built-in engines, the final rootless package
 (SHA-256
@@ -186,6 +189,18 @@ same hash and owner. The final rootless package was then installed on the device
 as `me.jjolano.fmwk.hookkit 3.0.5-1`; the installed framework has SHA-256
 `83520390084152c0eb90c6396c6dd39de8364786c8718c9b4c2dcd6ca25f7ed9` (`root:wheel
 775`).
+
+After searching for trampoline holes above and below the target and reading
+leaf submap protections, a temporary run with the next rootless package
+(SHA-256
+`8d85aa08a57cfa0d358d86b40b55c2518b178e12fa2f39727b47bd19a8e8ecf9`) prepared 309
+of the same 3700 functions with HookKit's own engine: error 200 fell from 3535
+to 3226, while 138 target-too-short, 23 trap stubs and 4 misaligned remained.
+Gum prepared 3696, ElleKit 2804 and Dobby 2661. A temporary hook of
+`dispatch_get_current_queue` prepared, committed and verified with
+`inline-relocating`; its entry returned the replacement value and the original
+slot remained callable. The device still carries the `83520390…` framework;
+this package was only run from a temporary directory.
 
 Never run on a device: arm64e, armv7 and armv7s, and a kernel that refuses or
 fails a write halfway. Hooking a function while another thread executes it is

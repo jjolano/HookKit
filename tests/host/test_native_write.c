@@ -23,6 +23,8 @@ static bool writes_code; // as opposed to a pointer, which pauses nobody
 static unsigned restores, remaps, frees;
 static unsigned restore_failure_call = 1;
 static uintptr_t temporary;
+static bool region_submap;
+static vm_prot_t last_restore;
 
 // Thread 1 is the caller. The last one only starts once the others have been
 // listed, as if a thread created it just before being paused.
@@ -67,14 +69,22 @@ kern_return_t thread_resume(thread_act_t thread) {
     return KERN_SUCCESS;
 }
 
-kern_return_t vm_region_64(mach_port_t task, vm_address_t *address,
-    vm_size_t *size, int flavor, vm_region_info_t info,
-    mach_msg_type_number_t *count, mach_port_t *object) {
-    (void)task; (void)address; (void)flavor; (void)count;
-    *object = MACH_PORT_NULL;
-    *size = (size_t)getpagesize();
-    info->protection = VM_PROT_READ | VM_PROT_EXECUTE;
-    return failure == PROBE ? KERN_INVALID_ADDRESS : KERN_SUCCESS;
+kern_return_t vm_region_recurse_64(mach_port_t task, vm_address_t *address,
+    vm_size_t *size, natural_t *depth, vm_region_recurse_info_t info,
+    mach_msg_type_number_t *count) {
+    (void)task; (void)address; (void)count;
+    if (failure == PROBE) return KERN_INVALID_ADDRESS;
+    vm_region_submap_info_data_64_t *region = (void *)info;
+    if (region_submap && *depth == 0) {
+        region->protection = VM_PROT_READ;
+        region->is_submap = 1;
+        *size = (vm_size_t)getpagesize() * 4u;
+        return KERN_SUCCESS;
+    }
+    region->protection = VM_PROT_READ | VM_PROT_EXECUTE;
+    region->is_submap = 0;
+    *size = (vm_size_t)getpagesize();
+    return KERN_SUCCESS;
 }
 kern_return_t mach_port_deallocate(mach_port_t task, mach_port_t port) {
     (void)task;
@@ -85,6 +95,7 @@ kern_return_t vm_protect(mach_port_t task, vm_address_t address, vm_size_t size,
                          int maximum, vm_prot_t protection) {
     (void)task; (void)size; (void)maximum;
     if (writes_code) assert_only_caller_runs();
+    if (!(protection & VM_PROT_WRITE)) last_restore = protection;
     if (protection & VM_PROT_WRITE) {
         if (failure >= ALLOCATE) return KERN_INVALID_ADDRESS;
     } else if (address == temporary) {
@@ -163,6 +174,7 @@ int main(void) {
             .write = native_write};
         const hk_engine_vtable_t *vtable = is_static ? &hk_static_inline_engine : &hk_reloc_inline_engine;
         for (failure = OK; failure <= REMAP_OK; failure++) {
+            region_submap = !is_static && failure == OK;
             memcpy(target, body, sizeof(body)); restores = remaps = frees = 0;
             hk_hook_spec_t spec = {.target_kind = HK_TARGET_FUNCTION_ADDRESS,
                 .replacement = (void *)((uintptr_t)target + 64)};
@@ -177,6 +189,9 @@ int main(void) {
             hk_mutation_state_t expected = failure == OK || failure == REMAP_OK ? HK_MUTATION_COMPLETE :
                 failure == RESTORE || failure == REMAP ? HK_MUTATION_UNKNOWN : HK_MUTATION_NONE;
             assert(vtable->commit(&ctx, &spec, prepared, &sink) == expected);
+            if (region_submap) {
+                assert(last_restore == (VM_PROT_READ | VM_PROT_EXECUTE));
+            }
             assert(temporary == 0);
             assert((target[0] != body[0]) == (failure == OK || failure == RESTORE || failure == REMAP_OK));
             assert(hk_artifact_ledger_count(ledger) == (expected == HK_MUTATION_NONE ? 0u : 2u));
@@ -189,6 +204,7 @@ int main(void) {
     }
     // Threads that cannot all be paused leave the target alone.
     failure = OK; memcpy(target, body, sizeof(body));
+    region_submap = false;
     for (unsigned attempt = 0; attempt < 3; attempt++) {
         failing_list = attempt; no_self = attempt == 0;
         assert(native_write(NULL, (uintptr_t)target, (const uint8_t *)"\1\2\3\4", 4) == HK_MUTATION_NONE);
