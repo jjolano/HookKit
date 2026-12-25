@@ -159,13 +159,17 @@ change, SHA-256
 `eaaa4520755ec6637ed7e5c18409a7ebcbd33c4f08a4f7681ec77eab9e8864f7`.
 Pausing cost 52 us per write against 16 us with no other threads and 278 us
 against 46 us with 50. Before the routing change, automatic routing picked Dobby
-for the early-process and main-thread contexts and crashed 10/10 in neighbour
-and target. It now tries Gum, ElleKit and then Dobby; on this device it picked
-Gum in all four contexts and passed 10/10. `running-code` passed 10/10, and once
-more 5/5 after the routing change. On the 3700 system functions the probe
-could resolve, HookKit's own engine prepared none (no trampoline in reach), Gum
-283, ElleKit 220 and Dobby accepted 209.
+for the early-process and main-thread contexts: early-process crashed 10/10 in
+neighbour and target, and main-thread crashed 10/10 in target and 9/10 in
+neighbour (one run survived). It now tries Gum, ElleKit, then Dobby and its own
+engines; on this device it picked Gum in all four contexts and passed 10/10.
+Without Gum or ElleKit, Dobby is still chosen before HookKit's own engines, so
+only the load-time rule applies there. `running-code` passed 10/10 in a new
+process, and once more 5/5 after the routing change. On the 3700 system
+functions the probe could resolve, HookKit's own engine prepared none (no
+trampoline in reach), Gum 283, ElleKit 220 and Dobby accepted 209.
 
 Never run on a device: arm64e, armv7 and armv7s, and a kernel that refuses or
-fails a write halfway. Hooking a function while another thread executes it has
-been run only as above, not through a committed suite.
+fails a write halfway. Hooking a function while another thread executes it is
+covered by `running-code` on the device and the live macOS test in CI; the
+standalone probe above adds other layouts, engines and write cost.

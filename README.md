@@ -65,12 +65,13 @@ packaged separately on modern lanes.
 
 Inline patching needs the process permissions appropriate for executable page
 writes. HookKit's own engines pause the process's other threads while they write,
-so the target may be running. Automatic routing tries Gum, ElleKit and then
-Dobby. Dobby does not pause other threads and faults one running on the page it
-writes, so without Gum or ElleKit it is only safe at load time, before other
-threads run code near the target. Function-entry engines report a clean
-refusal when they can prove they have not changed a target; inspect the per-hook
-mutation state rather than inferring it from a generic error.
+so the target may be running. Automatic routing tries Gum, ElleKit, then Dobby
+and HookKit's own engines. Dobby does not pause other threads and faults one
+running on the page it writes; without Gum or ElleKit it is still selected before
+the built-in engines, so it is only safe at load time, before other threads run
+code near the target. Function-entry engines report a clean refusal when they
+can prove they have not changed a target; inspect the per-hook mutation state
+rather than inferring it from a generic error.
 
 ## Headers
 
