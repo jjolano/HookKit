@@ -199,8 +199,12 @@ to 3226, while 138 target-too-short, 23 trap stubs and 4 misaligned remained.
 Gum prepared 3696, ElleKit 2804 and Dobby 2661. A temporary hook of
 `dispatch_get_current_queue` prepared, committed and verified with
 `inline-relocating`; its entry returned the replacement value and the original
-slot remained callable. The device still carries the `83520390…` framework;
-this package was only run from a temporary directory.
+slot remained callable. The rootless package was then installed as
+`me.jjolano.fmwk.hookkit 3.0.5-1` (`hookkit-rootless.deb` SHA-256
+`bb3e163fc9d9fb0de9b8057c65247a78bba0e93b73f454b5b6ccafd8ecbcdd0c`); the
+installed framework has SHA-256
+`8d85aa08a57cfa0d358d86b40b55c2518b178e12fa2f39727b47bd19a8e8ecf9` (`root:wheel
+775`).
 
 Never run on a device: arm64e, armv7 and armv7s, and a kernel that refuses or
 fails a write halfway. Hooking a function while another thread executes it is
