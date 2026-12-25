@@ -1,16 +1,12 @@
-// HookKit Objective-C compatibility facade: the Shadow 3.7.6 HKSubstitutor
-// contract translated into HookKit 3 plans/engines.
+// The Objective-C interface HookKit 2.x consumers link against, on top of 3.0.
 
 #import "../../include/HookKit.h"
 #import "HKLegacyFacade.h"
 
-#include "../core/HKRuntimeInternal.h"
+#include "../core/HKCompat.h"
 
 #import <objc/runtime.h>
 
-#include <limits.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,81 +17,48 @@ struct HKImage {
     char *path;
 };
 
-@interface HKLegacyOperation : NSObject {
-@public
-    void *oldPtr;
-    // id_buf holds the unique stable_hook_id and must outlive
-    // hk_plan_add_hook's deep copy.
-    hk_hook_spec_t spec;
-    char id_buf[48];
-}
-@end
-
-@implementation HKLegacyOperation
-@end
-
-static bool hk_legacy_collect_backend_id(void *opaque,
-                                         hk_string_view_t backend_id,
-                                         hk_string_view_t display_name) {
+static bool collect_backend_id(void *opaque, hk_string_view_t backend_id,
+                               hk_string_view_t display_name) {
     (void)display_name;
-    NSMutableArray<NSString *> *ids = (__bridge NSMutableArray *)opaque;
-    NSString *identifier = [[NSString alloc] initWithBytes:backend_id.data
-                                                     length:backend_id.length
-                                                   encoding:NSUTF8StringEncoding];
-    if (identifier) {
-        [ids addObject:identifier];
-    }
+    [(__bridge NSMutableArray *)opaque addObject:
+        [[NSString alloc] initWithBytes:backend_id.data
+                                 length:backend_id.length
+                               encoding:NSUTF8StringEncoding]];
     return true;
 }
 
-static NSArray<NSString *> *hk_legacy_available_backend_ids(void) {
-    hk_runtime_t *runtime = hk_shared_runtime();
-    if (!runtime) {
-        return @[];
-    }
-    NSMutableArray<NSString *> *ids = [NSMutableArray new];
-    (void)hk_runtime_enumerate_backends(runtime,
-                                        hk_legacy_collect_backend_id,
+// A backend's legacy type is the bit at its index here.
+static NSArray<NSString *> *available_backend_ids(void) {
+    NSMutableArray<NSString *> *ids = [NSMutableArray array];
+    (void)hk_runtime_enumerate_backends(hk_shared_runtime(), collect_backend_id,
                                         (__bridge void *)ids);
-    return [ids copy];
+    return ids;
 }
 
-static hookkit_lib_t hk_legacy_type_for_backend_index(NSUInteger index) {
-    // hookkit_lib_t is a signed legacy bitmask, so leave its sign bit unused.
-    if (index >= (sizeof(hookkit_lib_t) * CHAR_BIT) - 1) {
-        return HK_LIB_NONE;
-    }
-    return (hookkit_lib_t)(UINTMAX_C(1) << index);
+static hookkit_lib_t type_at_index(NSUInteger index) {
+    return (hookkit_lib_t)(1u << index);
 }
 
-static NSString *hk_legacy_backend_id_for_types(hookkit_lib_t types) {
+// NULL selects automatically. A type that names no present backend selects none,
+// rather than falling back to automatic.
+static NSString *backend_id_for_types(hookkit_lib_t types) {
     if (types == HK_LIB_NONE) {
         return nil;
     }
-    NSArray<NSString *> *available = hk_legacy_available_backend_ids();
+    NSArray<NSString *> *available = available_backend_ids();
     for (NSUInteger i = 0; i < available.count; i++) {
-        hookkit_lib_t type = hk_legacy_type_for_backend_index(i);
-        if (type == HK_LIB_NONE) {
-            break;
-        }
-        id candidate = [available objectAtIndex:i];
-        if (![candidate isKindOfClass:[NSString class]]) {
-            continue;
-        }
-        if ((types & type) != 0) {
-            return (NSString *)candidate;
+        if ((types & type_at_index(i)) != 0) {
+            return available[i];
         }
     }
-    // A non-NONE type that matches no current engine keeps the strict
-    // selection empty (no route), not automatic.
     return @"";
 }
 
 @implementation HKSubstitutor {
     hookkit_lib_t _types;
-    NSString *_backendIDCSV;
+    NSString *_backendID;
     BOOL _batching;
-    NSMutableArray<HKLegacyOperation *> *_queuedOperations;
+    NSMutableData *_queuedOperations;  // of hk_legacy_operation_t
 }
 
 + (instancetype)defaultSubstitutor {
@@ -109,45 +72,23 @@ static NSString *hk_legacy_backend_id_for_types(hookkit_lib_t types) {
 }
 
 + (hookkit_lib_t)getAvailableSubstitutorTypes {
-    NSArray<NSString *> *backend_ids = hk_legacy_available_backend_ids();
     hookkit_lib_t types = HK_LIB_NONE;
-    for (NSUInteger i = 0; i < backend_ids.count; i++) {
-        hookkit_lib_t type = hk_legacy_type_for_backend_index(i);
-        if (type == HK_LIB_NONE) {
-            break;
-        }
-        id candidate = [backend_ids objectAtIndex:i];
-        if ([candidate isKindOfClass:[NSString class]]) {
-            types = (hookkit_lib_t)(types | type);
-        }
+    const NSUInteger count = available_backend_ids().count;
+    for (NSUInteger i = 0; i < count; i++) {
+        types = (hookkit_lib_t)(types | type_at_index(i));
     }
     return types;
 }
 
 + (NSArray<NSDictionary *> *)getSubstitutorTypeInfo:(hookkit_lib_t)types {
-    if (types == HK_LIB_NONE) {
-        return @[];
-    }
-    NSArray<NSString *> *backend_ids = hk_legacy_available_backend_ids();
+    NSArray<NSString *> *available = available_backend_ids();
     NSMutableArray<NSDictionary *> *info = [NSMutableArray array];
-    for (NSUInteger i = 0; i < backend_ids.count; i++) {
-        hookkit_lib_t type = hk_legacy_type_for_backend_index(i);
-        if (type == HK_LIB_NONE) {
-            break;
-        }
-        id candidate = [backend_ids objectAtIndex:i];
-        if (![candidate isKindOfClass:[NSString class]]) {
-            continue;
-        }
-        if ((types & type) == 0) {
-            continue;
-        }
-        NSString *identifier = (NSString *)candidate;
-        if (identifier.length > 0) {
+    for (NSUInteger i = 0; i < available.count; i++) {
+        if ((types & type_at_index(i)) != 0) {
             [info addObject:@{
-                @"id": identifier,
-                @"name": identifier,
-                @"type": @(type),
+                @"id": available[i],
+                @"name": available[i],
+                @"type": @(type_at_index(i)),
                 @"selectable": @YES,
             }];
         }
@@ -158,7 +99,7 @@ static NSString *hk_legacy_backend_id_for_types(hookkit_lib_t types) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _queuedOperations = [NSMutableArray new];
+        _queuedOperations = [NSMutableData new];
     }
     return self;
 }
@@ -166,83 +107,72 @@ static NSString *hk_legacy_backend_id_for_types(hookkit_lib_t types) {
 - (hookkit_lib_t)types { return _types; }
 - (void)setTypes:(hookkit_lib_t)types {
     _types = types;
-    _backendIDCSV = hk_legacy_backend_id_for_types(types);
+    // Resolved now: another backend appearing later would shift the bits.
+    _backendID = backend_id_for_types(types);
 }
 - (BOOL)batching { return _batching; }
 - (void)setBatching:(BOOL)batching { _batching = batching; }
 
 - (void)initLibraries {
-    // v1 resolved the ID/type pair at setTypes:. Recomputing an opaque type
-    // later could bind a newly discovered engine at a different index.
+    // setTypes: already did the work. 2.x callers still send this.
+}
+
+- (hookkit_status_t)applyOrQueue:(hk_legacy_operation_t)operation {
+    if (!operation.target || !operation.replacement) {
+        return HK_ERR_INVALID_ARGUMENT;
+    }
+    if (!_batching) {
+        return hk_legacy_apply(&operation, 1, _backendID.UTF8String);
+    }
+    @synchronized(self) {
+        [_queuedOperations appendBytes:&operation length:sizeof(operation)];
+    }
+    return HK_OK;
 }
 
 - (hookkit_status_t)hookMessageInClass:(Class)objcClass
                          withSelector:(SEL)selector
                       withReplacement:(void *)replacement
                              outOldPtr:(void **)oldPtr {
-    if (!objcClass || !selector || !replacement) {
+    if (!selector) {
         return HK_ERR_INVALID_ARGUMENT;
     }
     Class dispatchClass = class_getInstanceMethod(objcClass, selector)
         ? objcClass : object_getClass(objcClass);
-    if (_batching) {
-        HKLegacyOperation *operation = [HKLegacyOperation new];
-        operation->oldPtr = oldPtr;
-        hookkit_status_t build = hk_legacy_build_objc_spec(
-            (__bridge void *)dispatchClass, (void *)selector, replacement,
-            oldPtr, operation->id_buf, sizeof(operation->id_buf),
-            &operation->spec);
-        if (build != HK_OK) {
-            return build;
-        }
-        @synchronized(self) { [_queuedOperations addObject:operation]; }
-        return HK_OK;
-    }
-    return hk_legacy_hook_objc((__bridge void *)dispatchClass, (void *)selector,
-                               replacement, oldPtr, _backendIDCSV.UTF8String);
+    return [self applyOrQueue:(hk_legacy_operation_t){
+        .target = (__bridge void *)dispatchClass,
+        .selector = (void *)selector,
+        .replacement = replacement,
+        .out_original = oldPtr,
+    }];
 }
 
 - (hookkit_status_t)hookFunction:(void *)function
                   withReplacement:(void *)replacement
                          outOldPtr:(void **)oldPtr {
-    if (!function || !replacement) {
-        return HK_ERR_INVALID_ARGUMENT;
-    }
-    if (_batching) {
-        HKLegacyOperation *operation = [HKLegacyOperation new];
-        operation->oldPtr = oldPtr;
-        hookkit_status_t build = hk_legacy_build_function_spec(
-            function, replacement, oldPtr,
-            operation->id_buf, sizeof(operation->id_buf), &operation->spec);
-        if (build != HK_OK) {
-            return build;
-        }
-        @synchronized(self) { [_queuedOperations addObject:operation]; }
-        return HK_OK;
-    }
-    return hk_legacy_hook_function(function, replacement, oldPtr,
-                                   _backendIDCSV.UTF8String);
+    return [self applyOrQueue:(hk_legacy_operation_t){
+        .target = function,
+        .replacement = replacement,
+        .out_original = oldPtr,
+    }];
 }
 
 - (HKImageRef)openImage:(NSString *)path {
     if (![path isKindOfClass:[NSString class]] || path.length == 0) {
         return NULL;
     }
+    const hk_image_selector_t selector = {
+        .struct_size = sizeof(selector),
+        .struct_version = HK_ABI_VERSION_3_0,
+        .kind = HK_IMAGE_EXACT_PATH,
+        .path = path.fileSystemRepresentation,
+    };
     hk_runtime_t *runtime = hk_shared_runtime();
-    if (!runtime) {
-        return NULL;
-    }
-    hk_image_selector_t selector;
-    memset(&selector, 0, sizeof(selector));
-    selector.struct_size = sizeof(selector);
-    selector.struct_version = HK_ABI_VERSION_3_0;
-    selector.kind = HK_IMAGE_EXACT_PATH;
-    selector.path = path.fileSystemRepresentation;
-    if (!hk_runtime_image_loaded(runtime, &selector)) {
+    if (!runtime || !hk_runtime_image_loaded(runtime, &selector)) {
         return NULL;
     }
     struct HKImage *image = calloc(1, sizeof(*image));
-    char *copy = strdup(path.fileSystemRepresentation);
+    char *copy = strdup(selector.path);
     if (!image || !copy) {
         free(image);
         free(copy);
@@ -265,72 +195,26 @@ static NSString *hk_legacy_backend_id_for_types(hookkit_lib_t types) {
 
 - (void *)findSymbolInImage:(HKImageRef)opaqueImage
                  symbolName:(NSString *)symbolName {
-    if (![symbolName isKindOfClass:[NSString class]] || symbolName.length == 0) {
-        return NULL;
-    }
     const struct HKImage *image = (const struct HKImage *)opaqueImage;
-    const char *path = NULL;
-    if (image) {
-        if (image->magic != HK_LEGACY_IMAGE_MAGIC) {
-            return NULL;
-        }
-        path = image->path;
-    }
-    hk_runtime_t *runtime = hk_shared_runtime();
-    if (!runtime) {
+    if (![symbolName isKindOfClass:[NSString class]] ||
+        (image && image->magic != HK_LEGACY_IMAGE_MAGIC)) {
         return NULL;
     }
     void *address = NULL;
-    (void)hk_runtime_find_symbol(runtime, path, symbolName.UTF8String,
-                                 &address);
+    (void)hk_runtime_find_symbol(hk_shared_runtime(), image ? image->path : NULL,
+                                 symbolName.UTF8String, &address);
     return address;
 }
 
 - (hookkit_status_t)executeHooks {
-    NSArray<HKLegacyOperation *> *operations;
+    NSMutableData *operations;
     @synchronized(self) {
-        operations = [_queuedOperations copy];
-        [_queuedOperations removeAllObjects];
+        operations = _queuedOperations;
+        _queuedOperations = [NSMutableData new];
     }
-    size_t count = operations.count;
-    if (count == 0) {
-        return HK_OK;
-    }
-
-    hk_hook_spec_t *specs = malloc(count * sizeof(*specs));
-    void ***originals = malloc(count * sizeof(*originals));
-    hookkit_status_t *results = malloc(count * sizeof(*results));
-    if (specs && originals && results) {
-        for (size_t i = 0; i < count; i++) {
-            HKLegacyOperation *operation = [operations objectAtIndex:i];
-            specs[i] = operation->spec;
-            originals[i] = operation->oldPtr;
-        }
-        hookkit_status_t status = hk_legacy_apply_specs(
-            specs, originals, count, results, _backendIDCSV.UTF8String);
-        free(specs);
-        free(originals);
-        free(results);
-        return status;
-    }
-    free(specs);
-    free(originals);
-    free(results);
-
-    // Allocation failure: fall back to per-op plans rather than silently
-    // dropping queued hooks.
-    size_t succeeded = 0;
-    for (HKLegacyOperation *operation in operations) {
-        hookkit_status_t one_result = HK_ERR;
-        void **one[1] = { operation->oldPtr };
-        hookkit_status_t status = hk_legacy_apply_specs(
-            &operation->spec, one, 1, &one_result, _backendIDCSV.UTF8String);
-        succeeded += status == HK_OK;
-    }
-    if (succeeded == count) {
-        return HK_OK;
-    }
-    return succeeded ? HK_ERR_PARTIAL : HK_ERR;
+    return hk_legacy_apply(operations.mutableBytes,
+                           operations.length / sizeof(hk_legacy_operation_t),
+                           _backendID.UTF8String);
 }
 
 @end

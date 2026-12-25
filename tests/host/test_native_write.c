@@ -1,8 +1,6 @@
-// Execute the actual native writer on host buffers, replacing only Mach/VM
-// operations. This is not a bool-writer simulation and executes no A64 code.
-// The fixture <mach/mach.h> below must come FIRST: on macOS the real
-// pthread.h pulls in the real mach headers, whose types would otherwise win
-// and break the stub signatures.
+// Runs the real native writer on host buffers with Mach/VM operations replaced.
+// The fixture <mach/mach.h> must come first: on macOS pthread.h pulls in the
+// real mach headers, whose types would otherwise win and break the stubs.
 #define _DEFAULT_SOURCE 1
 #ifndef __aarch64__
 #define __aarch64__ 1
@@ -10,22 +8,19 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-// Forced first: the fixture <mach/mach.h> / <libkern/OSCacheControl.h> must
-// win over any same-named system headers. -isystem puts the fixture dir
-// before the standard system dirs, and -Werror=missing-include-dirs would
-// have caught a wrong path; the #error in the fixture catches a lost race.
 #include <mach/mach.h>
 #include <libkern/OSCacheControl.h>
 #include "../../src/native/hk_native.c"
-#include "../../src/engines/HKRelocInlineVtable.h"
+#include "../../src/engines/HKRelocInlineEngine.h"
 #include "../../src/engines/HKInlineEngine.h"
 #include "../../src/engines/HKMemoryEngine.h"
 #include "../../src/engines/HKRebindEngine.h"
+#include "../../src/core/HKArtifactLedger.h"
 
 enum failure { OK, PROBE, RESTORE, ALLOCATE, TEMP_SEAL, REMAP, REMAP_OK };
 static enum failure failure;
-static unsigned protects, remaps, frees;
-static unsigned restore_failure_call = 2;
+static unsigned restores, remaps, frees;
+static unsigned restore_failure_call = 1;
 static uintptr_t temporary;
 
 kern_return_t vm_region_64(mach_port_t task, vm_address_t *address,
@@ -42,11 +37,14 @@ kern_return_t mach_port_deallocate(mach_port_t task, mach_port_t port) {
 }
 kern_return_t vm_protect(mach_port_t task, vm_address_t address, vm_size_t size,
                          int maximum, vm_prot_t protection) {
-    (void)task; (void)address; (void)size; (void)maximum; (void)protection;
-    protects++;
-    if ((failure >= ALLOCATE && protects == 1) ||
-        (failure == RESTORE && protects == restore_failure_call) ||
-        (failure == TEMP_SEAL && protects == 2)) return KERN_INVALID_ADDRESS;
+    (void)task; (void)size; (void)maximum;
+    if (protection & VM_PROT_WRITE) {
+        if (failure >= ALLOCATE) return KERN_INVALID_ADDRESS;
+    } else if (address == temporary) {
+        if (failure == TEMP_SEAL) return KERN_INVALID_ADDRESS;
+    } else if (++restores == restore_failure_call && failure == RESTORE) {
+        return KERN_INVALID_ADDRESS;
+    }
     return KERN_SUCCESS;
 }
 kern_return_t vm_allocate(mach_port_t task, vm_address_t *address, vm_size_t size, int flags) {
@@ -106,72 +104,69 @@ int main(void) {
     memset(target, 0, (size_t)getpagesize());
     for (unsigned backing = 0; backing < 2; backing++) {
         bool is_static = backing != 0;
-        hk_reloc_engine_ctx_t ctx = {.alloc = alloc_backing, .seal = seal_backing,
-            .free_page = free_backing, .seam_ctx = &is_static,
-            .write = native_write, .allow_non_atomic_entry_patch = true};
-        const hk_engine_vtable_t *vtable = is_static ? hk_static_inline_vtable() : hk_reloc_inline_vtable();
+        hk_reloc_engine_ctx_t ctx = {
+            .pages = {.alloc = alloc_backing, .seal = seal_backing,
+                      .free_page = free_backing, .ctx = &is_static},
+            .write = native_write};
+        const hk_engine_vtable_t *vtable = is_static ? &hk_static_inline_engine : &hk_reloc_inline_engine;
         for (failure = OK; failure <= REMAP_OK; failure++) {
-            memcpy(target, body, sizeof(body)); protects = remaps = frees = 0;
+            memcpy(target, body, sizeof(body)); restores = remaps = frees = 0;
             hk_hook_spec_t spec = {.target_kind = HK_TARGET_FUNCTION_ADDRESS,
                 .replacement = (void *)((uintptr_t)target + 64)};
             spec.target.address.address = (uintptr_t)target;
             void *prepared = NULL;
             hk_prepare_diag_t diag = {0};
-            assert(vtable->prepare_one_ctx_status(&ctx, &spec, &prepared, &diag) == HK_PREPARE_OK);
-            uintptr_t page = ((hk_reloc_plan_t *)prepared)->trampoline;
+            assert(vtable->prepare(&ctx, &spec, &prepared, &diag) == HK_PREPARE_OK);
             hk_artifact_ledger_t *ledger = hk_artifact_ledger_create();
             hk_artifact_sink_t sink = {.ledger = ledger};
+            assert(vtable->inspect_continuation(&ctx, prepared, &sink.continuation));
+            uintptr_t page = sink.continuation.mapping_base;
             hk_mutation_state_t expected = failure == OK || failure == REMAP_OK ? HK_MUTATION_COMPLETE :
                 failure == RESTORE || failure == REMAP ? HK_MUTATION_UNKNOWN : HK_MUTATION_NONE;
-            assert(vtable->commit_one_ctx(&ctx, &spec, prepared, &sink) == expected);
+            assert(vtable->commit(&ctx, &spec, prepared, &sink) == expected);
             assert(temporary == 0);
             assert((target[0] != body[0]) == (failure == OK || failure == RESTORE || failure == REMAP_OK));
             assert(hk_artifact_ledger_count(ledger) == (expected == HK_MUTATION_NONE ? 0u : 2u));
-            assert(sink.continuation.readable == (expected != HK_MUTATION_NONE));
-            if (expected != HK_MUTATION_NONE) {
-                // A repeated commit must not enable retry or reclaim uncertainty.
-                assert(((hk_reloc_plan_t *)prepared)->activated);
-                assert(hk_reloc_commit(prepared, native_write, NULL, free_backing, NULL, NULL) == HK_MUTATION_UNKNOWN);
-            }
-            vtable->release_prepared(&ctx, prepared);
+            assert(sink.continuation.readable);
+            vtable->release(&ctx, prepared);
             assert(frees == (expected == HK_MUTATION_NONE ? 1u : 0u));
             if (expected != HK_MUTATION_NONE) free((void *)page);
             hk_artifact_ledger_destroy(ledger);
         }
     }
     // The same real post-store failure must not become NONE in sibling engines.
-    failure = RESTORE; protects = 0; memcpy(target, body, sizeof(body));
+    failure = RESTORE; restores = 0; memcpy(target, body, sizeof(body));
     hk_inline_plan_t inline_plan;
     assert(hk_inline_prepare((uintptr_t)target, (uintptr_t)target + 64,
-        HK_ORIGINAL_NONE, NULL, 0, &inline_plan) == HK_INLINE_OK);
+        NULL, 0, &inline_plan) == HK_INLINE_OK);
     assert(hk_inline_commit(&inline_plan, native_write, NULL, NULL) == HK_MUTATION_UNKNOWN);
-    protects = 0; memcpy(target, body, sizeof(body));
+    restores = 0; memcpy(target, body, sizeof(body));
     hk_mempatch_plan_t memory_plan;
-    assert(hk_mempatch_prepare((uintptr_t)target, 4, (hk_bytes_view_t){0},
+    assert(hk_mempatch_prepare((uintptr_t)target, 4, (hk_bytes_view_t){(uint8_t *)body, 4},
         (hk_bytes_view_t){0}, &memory_plan) == HK_MEMPATCH_OK);
     uint32_t replacement = 123;
-    assert(hk_mempatch_commit((uintptr_t)target, &memory_plan,
+    assert(hk_mempatch_commit(&memory_plan,
         (hk_bytes_view_t){(uint8_t *)&replacement, 4}, native_write, NULL, NULL) == HK_MUTATION_UNKNOWN);
     assert(target[0] == replacement);
-    protects = 0;
+    restores = 0;
     void **slot = (void **)target;
     *slot = NULL;
     assert(hk_native_patch_pointer(slot, target) == HK_MUTATION_UNKNOWN && *slot == target);
-    failure = ALLOCATE; protects = 0;
+    failure = ALLOCATE; restores = 0;
     assert(hk_native_patch_pointer(slot, NULL) == HK_MUTATION_NONE && *slot == target);
     // UNKNOWN on either the first or a later rebind slot cannot be flattened
     // to NONE/PARTIAL, and no following slot may be attempted.
     for (unsigned first = 0; first < 2; first++) {
-        failure = RESTORE; protects = 0; restore_failure_call = first ? 2 : 4;
+        failure = RESTORE; restores = 0; restore_failure_call = first ? 1 : 2;
         memset(slot, 0, 3 * sizeof(void *));
-        hk_rebind_plan_t plan = {.count = 3};
-        for (unsigned i = 0; i < 3; i++) plan.sites[i].address = (uintptr_t)&slot[i];
-        hk_rebind_target_t rebind_target = {.write = native_pointer};
+        hk_rebind_plan_t *plan = calloc(1, sizeof(*plan) + 3 * sizeof(plan->sites[0]));
+        assert(plan);
+        plan->count = 3;
+        for (unsigned i = 0; i < 3; i++) plan->sites[i].use.address = (uintptr_t)&slot[i];
         hk_artifact_ledger_t *ledger = hk_artifact_ledger_create();
         hk_artifact_sink_t sink = {.ledger = ledger};
-        uint32_t written = 99;
-        assert(hk_rebind_commit(&rebind_target, &plan, (uintptr_t)target, &sink, &written) == HK_MUTATION_UNKNOWN);
-        assert(written == (first ? 0u : 1u));
+        unsigned written = first ? 0u : 1u;
+        assert(hk_rebind_commit(plan, target, native_pointer, NULL, &sink) == HK_MUTATION_UNKNOWN);
         assert(slot[0] == target && slot[2] == NULL);
         assert(hk_artifact_ledger_count(ledger) == (first ? 1u : 2u));
         hk_artifact_snapshot_t *snapshot = NULL;
@@ -181,6 +176,7 @@ int main(void) {
         assert(artifact.state == HK_ARTIFACT_PARTIALLY_APPLIED && !artifact.verified);
         hk_artifact_snapshot_release(snapshot);
         hk_artifact_ledger_destroy(ledger);
+        free(plan);
     }
     free(target);
     puts("native write: real store/restore failure, remap uncertainty, no-store refusal, retention: PASS");

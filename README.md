@@ -42,7 +42,7 @@ automatic routing.
 
 ```c
 hk_runtime_create_with_backend_override(
-    &config, "provider-ellekit", &runtime);
+    &config, "ellekit", &runtime);
 ```
 
 Strict selection does not fall through to an unselected engine. A caller may
@@ -53,13 +53,15 @@ may have changed.
 ## Engines
 
 The runtime includes built-in Objective-C dispatch, Objective-C entry
-(`objc-entry`, for direct IMP calls), import-rebinding, memory-patch, native
-inline, relocating inline, and Swift-vtable engines, plus certified provider
-adapters where available. C++ vtable and Swift witness slots are resolved to
-their implementation with `hk_resolve_function_slot()` and then hooked
-through the relocating entry engine; HookKit does not write those dispatch
-tables. Dobby is excluded from the iOS 9–13 lane; the optional Frida Gum
-provider is packaged separately on modern lanes.
+(`objc-entry` and `objc-entry-static`, for direct IMP calls), import-rebinding
+(`fishhook`), memory-patch (`memory`), terminal inline (`inline-terminal`),
+relocating inline (`inline-relocating`) and static continuation
+(`inline-static`) engines, plus provider adapters where available. Swift
+vtables use the separate `HookKitSwift.h` API. C++ vtable and Swift witness
+slots are resolved to their implementation with `hk_resolve_function_slot()`
+and hooked as function entries; HookKit does not write those dispatch tables.
+Dobby is excluded from the iOS 9–13 lane; the optional Frida Gum provider is
+packaged separately on modern lanes.
 
 Inline patching needs the process permissions appropriate for executable page
 writes and must normally happen at load time. Function-entry engines report a
@@ -72,7 +74,7 @@ Use `<HookKit/HookKit.h>` for the C 3.0 umbrella. `<HookKit/HookKitObjC.h>`
 is an opt-in typed `Class`/`SEL` convenience header; it is intentionally not
 pulled into the C umbrella. `<HookKit.h>` is the Objective-C compatibility
 umbrella and exposes exactly the `HKSubstitutor` surface Shadow 3.7.6 uses.
-It no longer imports v1 module headers or a compatibility shim. New C code
+It does not import v1 module headers or a compatibility shim. New C code
 wants `<HookKit/HookKit.h>`, not this one.
 
 ## Legacy compatibility
@@ -142,8 +144,8 @@ ADDITIONAL_CFLAGS += -F$(THEOS)/lib
 ADDITIONAL_LDFLAGS += -F$(THEOS)/lib
 ```
 
-Rootful, modern, and rootless binaries use
-`@rpath/HookKit.framework/HookKit`; Roothide uses its required
+Rootful and rootless binaries use `@rpath/HookKit.framework/HookKit`; Roothide
+uses its required
 `@loader_path/.jbroot/Library/Frameworks/HookKit.framework/HookKit` identity.
 
 ## Migrate an existing tweak
@@ -152,7 +154,7 @@ Rootful, modern, and rootless binaries use
 make install-theos                    # installs framework + hookkit Logos generator
 ```
 
-* Pure Logos (`%hook`/`%orig`): add 2 lines to `Tweak.mk` — `Tweak_EXTRA_FRAMEWORKS += HookKit` + `Tweak_LOGOSFLAGS += -c generator=hookkit` — no source change.
+* Pure Logos (`%hook`/`%orig`): add 2 lines to `Tweak.mk`: `Tweak_EXTRA_FRAMEWORKS += HookKit` and `Tweak_LOGOSFLAGS += -c generator=hookkit`. No source change.
 * Raw `MSHookFunction`/`LHHookFunctions`/`substitute_hook_functions`/`LBHookMessage`/`MSHookMemory`/`LHPatchMemory`: port to the C 3.0 plan API (`<HookKit/HookKit.h>`); there is no compatibility shim.
 
 * Legacy `HKSubstitutor` consumer: use the retained surface above, or port to the C 3.0 API.

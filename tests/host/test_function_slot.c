@@ -1,5 +1,4 @@
-// Function-slot resolver. The resolver itself is host-tested with a simulated
-// PAC scheme and fake Mach range probes; no native code is linked.
+// Built with simulated PAC, and with these stand-ins for the kernel's answers.
 
 #include <assert.h>
 #include <stdbool.h>
@@ -21,9 +20,8 @@ bool hk_native_range_readable(const void *addr, size_t len) {
 }
 
 bool hk_native_range_executable(const void *addr, size_t len) {
-    (void)addr;
     (void)len;
-    return g_executable;
+    return addr && g_executable;
 }
 
 static void code_a(void) {}

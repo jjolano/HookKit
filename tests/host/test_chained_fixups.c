@@ -1,12 +1,5 @@
-// Host test for src/resolvers/HKChainedFixups.c -- the metadata half of
-// the modern (iOS 15+) import mechanism, against synthetic payloads.
-//
-// This file does something the other resolver tests could not: it includes
-// Apple's own vendored definitions (vendor/litehook/fixup-chains.h, which
-// needs only <stdint.h> and so builds here) and cross-checks the parser
-// against them -- both the structure sizes/offsets and, more usefully, the
-// BIT LAYOUTS: values are built through Apple's bitfield structs and then
-// decoded with the parser's shifts and masks, which must agree.
+// Payload values are built through Apple's vendored bitfield structs and
+// decoded by the parser's shifts and masks.
 
 #include <assert.h>
 #include "test_fixtures.h"
@@ -19,7 +12,7 @@
 #include "../../src/resolvers/HKMachO.h"
 #include "../../vendor/litehook/fixup-chains.h"
 
-// ---- cross-check against Apple's definitions ----------------------------
+// ---- cross-check against Apple's definitions ----
 
 _Static_assert(sizeof(struct dyld_chained_fixups_header) == HK_CHAINED_HEADER_SIZE,
                "header size must match Apple's struct");
@@ -35,7 +28,7 @@ _Static_assert(DYLD_CHAINED_IMPORT == HK_CHAINED_IMPORT, "");
 _Static_assert(DYLD_CHAINED_IMPORT_ADDEND == HK_CHAINED_IMPORT_ADDEND, "");
 _Static_assert(DYLD_CHAINED_IMPORT_ADDEND64 == HK_CHAINED_IMPORT_ADDEND64, "");
 
-_Static_assert(sizeof(struct dyld_chained_import) == HK_CHAINED_IMPORT_SIZE, "");
+_Static_assert(sizeof(struct dyld_chained_import) == 4, "");
 _Static_assert(offsetof(struct dyld_chained_starts_in_segment, size) == 0, "");
 _Static_assert(offsetof(struct dyld_chained_starts_in_segment, page_size) == 4, "");
 _Static_assert(offsetof(struct dyld_chained_starts_in_segment, pointer_format) == 6, "");
@@ -52,14 +45,11 @@ _Static_assert(DYLD_CHAINED_PTR_ARM64E_USERLAND24 == HK_CHAINED_PTR_ARM64E_USERL
 _Static_assert(DYLD_CHAINED_PTR_START_NONE == HK_CHAINED_PTR_START_NONE, "");
 _Static_assert(DYLD_CHAINED_PTR_START_MULTI == HK_CHAINED_PTR_START_MULTI, "");
 _Static_assert(DYLD_CHAINED_PTR_START_LAST == HK_CHAINED_PTR_START_LAST, "");
-_Static_assert(sizeof(struct dyld_chained_import_addend) == HK_CHAINED_IMPORT_ADDEND_SIZE, "");
-_Static_assert(sizeof(struct dyld_chained_import_addend64) == HK_CHAINED_IMPORT_ADDEND64_SIZE, "");
+_Static_assert(sizeof(struct dyld_chained_import_addend) == 8, "");
+_Static_assert(sizeof(struct dyld_chained_import_addend64) == 16, "");
 
-// ---- payload building ---------------------------------------------------
+// ---- payload building ----
 
-// Encodes a DYLD_CHAINED_IMPORT word the way the linker does, via Apple's own
-// bitfield struct -- so the parser is decoding a value it did not itself lay
-// out. A disagreement between the two is exactly what this catches.
 static uint32_t encode_import(uint8_t lib_ordinal, bool weak, uint32_t name_offset) {
     struct dyld_chained_import imp;
     memset(&imp, 0, sizeof(imp));
@@ -94,40 +84,12 @@ static void write_header(uint8_t *b, uint32_t imports_count, uint32_t imports_fo
 
 static void build_blob(uint8_t *b) {
     memset(b, 0, BLOB_SIZE);
-    write_header(b, 3, HK_CHAINED_IMPORT, SYMBOLS_OFF, 0, HK_CHAINED_SYMBOLS_UNCOMPRESSED);
+    write_header(b, 3, HK_CHAINED_IMPORT, SYMBOLS_OFF, 0, 0);
     put_u32(b, IMPORTS_OFF + 0, encode_import(1, false, NAME_MALLOC));
     put_u32(b, IMPORTS_OFF + 4, encode_import(2, false, NAME_FREE));
     // 0xFE is BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2) once sign-extended.
     put_u32(b, IMPORTS_OFF + 8, encode_import(0xFE, true, NAME_WEAK));
     memcpy(b + SYMBOLS_OFF, "\0_malloc\0_free\0_weak", 21);
-}
-
-static void verify_pool_offsets(void) {
-    static const char pool[] = "\0_malloc\0_free\0_weak";
-    assert(sizeof(pool) == 21);
-    assert(strcmp(pool + NAME_MALLOC, "_malloc") == 0);
-    assert(strcmp(pool + NAME_FREE, "_free") == 0);
-    assert(strcmp(pool + NAME_WEAK, "_weak") == 0);
-    assert(SYMBOLS_OFF + sizeof(pool) == BLOB_SIZE);
-}
-
-// ---- tests --------------------------------------------------------------
-
-static void test_bitfield_layout_agrees_with_apple(void) {
-    // The load-bearing cross-check: build through Apple's bitfields, decode
-    // with the parser. If the shift/mask transcription were wrong, the parsed
-    // ordinal/weak/name would not round-trip.
-    _Alignas(8) uint8_t blob[BLOB_SIZE];
-    build_blob(blob);
-
-    hk_chained_fixups_t fixups;
-    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-
-    hk_chained_import_t imp;
-    assert(hk_chained_import_at(&fixups, 0, &imp) == HK_CHAINED_OK);
-    assert(imp.lib_ordinal == 1 && !imp.weak_import);
-    assert(strcmp(imp.symbol_name, "_malloc") == 0);
-    printf("  bitfield-layout-agrees-with-apple: PASS\n");
 }
 
 static void test_parses_header_and_imports(void) {
@@ -138,35 +100,15 @@ static void test_parses_header_and_imports(void) {
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     assert(fixups.imports_count == 3);
     assert(fixups.imports_format == HK_CHAINED_IMPORT);
-    assert(fixups.import_entry_size == HK_CHAINED_IMPORT_SIZE);
-    assert(fixups.symbols_size == BLOB_SIZE - SYMBOLS_OFF);
 
     hk_chained_import_t imp;
     assert(hk_chained_import_at(&fixups, 1, &imp) == HK_CHAINED_OK);
-    assert(imp.index == 1 && imp.lib_ordinal == 2);
+    assert(!imp.weak_import);
     assert(strcmp(imp.symbol_name, "_free") == 0);
     assert(imp.addend == 0);  // the plain format carries none
 
-    assert(hk_chained_import_at(&fixups, 3, &imp) == HK_CHAINED_NOT_FOUND);
+    assert(hk_chained_import_at(&fixups, 3, &imp) == HK_CHAINED_MALFORMED);
     printf("  parses-header-and-imports: PASS\n");
-}
-
-static void test_lib_ordinal_is_sign_extended(void) {
-    // dyld documents lib_ordinal as "-15 .. 240": the top of the unsigned
-    // range encodes the special BIND_SPECIAL_DYLIB_* ordinals as negatives.
-    // Reading it unsigned would report 254 instead of -2.
-    _Alignas(8) uint8_t blob[BLOB_SIZE];
-    build_blob(blob);
-    hk_chained_fixups_t fixups;
-    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-
-    hk_chained_import_t imp;
-    assert(hk_chained_import_at(&fixups, 2, &imp) == HK_CHAINED_OK);
-    assert(imp.lib_ordinal == -2);
-    assert(imp.lib_ordinal != 254);
-    assert(imp.weak_import);
-    assert(strcmp(imp.symbol_name, "_weak") == 0);
-    printf("  lib-ordinal-is-sign-extended: PASS\n");
 }
 
 static void test_addend_formats(void) {
@@ -181,20 +123,17 @@ static void test_addend_formats(void) {
 
     hk_chained_fixups_t fixups;
     assert(hk_chained_fixups_parse(b8, 42, &fixups) == HK_CHAINED_OK);
-    assert(fixups.import_entry_size == HK_CHAINED_IMPORT_ADDEND_SIZE);
     hk_chained_import_t imp;
     assert(hk_chained_import_at(&fixups, 0, &imp) == HK_CHAINED_OK);
-    assert(imp.lib_ordinal == 3 && imp.addend == -4096);
+    assert(imp.addend == -4096);
     assert(strcmp(imp.symbol_name, "_sym") == 0);
 
-    // DYLD_CHAINED_IMPORT_ADDEND64: 16-bit ordinal, 32-bit name offset,
-    // 64-bit addend. Built through Apple's struct again.
     _Alignas(8) uint8_t b64[80];
     memset(b64, 0, sizeof(b64));
     write_header(b64, 1, HK_CHAINED_IMPORT_ADDEND64, 44, 0, 0);
     struct dyld_chained_import_addend64 e64;
     memset(&e64, 0, sizeof(e64));
-    e64.lib_ordinal = 0xFFF1;  // -15 once sign-extended
+    e64.lib_ordinal = 0xFFF1;
     e64.weak_import = 1;
     e64.name_offset = 1;
     e64.addend = 0x1122334455667788ull;
@@ -202,56 +141,29 @@ static void test_addend_formats(void) {
     memcpy(b64 + 44, "\0_big", 6);
 
     assert(hk_chained_fixups_parse(b64, 50, &fixups) == HK_CHAINED_OK);
-    assert(fixups.import_entry_size == HK_CHAINED_IMPORT_ADDEND64_SIZE);
     assert(hk_chained_import_at(&fixups, 0, &imp) == HK_CHAINED_OK);
-    assert(imp.lib_ordinal == -15);
     assert(imp.weak_import);
     assert((uint64_t)imp.addend == 0x1122334455667788ull);
     assert(strcmp(imp.symbol_name, "_big") == 0);
     printf("  addend-formats: PASS\n");
 }
 
-static void test_find_uses_shared_normalization(void) {
-    _Alignas(8) uint8_t blob[BLOB_SIZE];
-    build_blob(blob);
-    hk_chained_fixups_t fixups;
-    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-
-    hk_chained_import_t imp;
-    // Bare C name finds the stored linker form -- same rule as every other
-    // resolver, from hk_symbol_build_candidates.
-    assert(hk_chained_imports_find(&fixups, "malloc", HK_SYMBOL_NAME_C, &imp) == HK_CHAINED_OK);
-    assert(imp.index == 0);
-    assert(hk_chained_imports_find(&fixups, "_free", HK_SYMBOL_NAME_C, &imp) == HK_CHAINED_OK);
-    assert(imp.index == 1);
-    // Exact mode does not add the underscore.
-    assert(hk_chained_imports_find(&fixups, "malloc", HK_SYMBOL_NAME_MACHO_EXACT, &imp)
-           == HK_CHAINED_NOT_FOUND);
-    assert(hk_chained_imports_find(&fixups, "_nosuch", HK_SYMBOL_NAME_C, &imp)
-           == HK_CHAINED_NOT_FOUND);
-    printf("  find-uses-shared-normalization: PASS\n");
-}
-
 static void test_unsupported_variants_are_distinct(void) {
-    // Each unsupported thing gets its own status rather than a generic
-    // failure, so a caller can tell "I cannot read this" from "this is broken".
     _Alignas(8) uint8_t blob[BLOB_SIZE];
     hk_chained_fixups_t fixups;
 
     build_blob(blob);
     put_u32(blob, 0, 1);  // fixups_version 1
-    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_UNSUPPORTED_VERSION);
+    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_UNSUPPORTED);
 
     build_blob(blob);
     put_u32(blob, 24, 1);  // zlib-compressed symbol pool
-    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_UNSUPPORTED_FORMAT);
+    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_UNSUPPORTED);
 
     build_blob(blob);
     put_u32(blob, 20, 99);  // unknown imports_format
-    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_UNSUPPORTED_FORMAT);
+    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_UNSUPPORTED);
 
-    // An unknown format with ZERO imports is harmless: there is nothing to
-    // decode, so it parses rather than failing on a field nobody will read.
     build_blob(blob);
     put_u32(blob, 20, 99);
     put_u32(blob, 16, 0);
@@ -306,29 +218,8 @@ static void test_name_offsets_are_bounded_and_terminated(void) {
     assert(hk_chained_fixups_parse(blob, BLOB_SIZE, &fixups) == HK_CHAINED_OK);
     assert(hk_chained_import_at(&fixups, 0, &imp) == HK_CHAINED_MALFORMED);
 
-    // find() reports the malformed entry rather than skipping past it.
-    assert(hk_chained_imports_find(&fixups, "malloc", HK_SYMBOL_NAME_C, &imp)
-           == HK_CHAINED_MALFORMED);
-
     free(blob);
     printf("  name-offsets-are-bounded-and-terminated: PASS\n");
-}
-
-static void test_null_arguments(void) {
-    _Alignas(8) uint8_t blob[BLOB_SIZE];
-    build_blob(blob);
-    hk_chained_fixups_t fixups;
-    hk_chained_import_t imp;
-
-    assert(hk_chained_fixups_parse(NULL, BLOB_SIZE, &fixups) == HK_CHAINED_INVALID_ARGUMENT);
-    assert(hk_chained_fixups_parse(blob, BLOB_SIZE, NULL) == HK_CHAINED_INVALID_ARGUMENT);
-    assert(hk_chained_fixups_parse(blob, BLOB_SIZE, &fixups) == HK_CHAINED_OK);
-    assert(hk_chained_import_at(NULL, 0, &imp) == HK_CHAINED_INVALID_ARGUMENT);
-    assert(hk_chained_import_at(&fixups, 0, NULL) == HK_CHAINED_INVALID_ARGUMENT);
-    assert(hk_chained_imports_find(NULL, "x", HK_SYMBOL_NAME_C, &imp) == HK_CHAINED_INVALID_ARGUMENT);
-    assert(hk_chained_imports_find(&fixups, NULL, HK_SYMBOL_NAME_C, &imp) == HK_CHAINED_INVALID_ARGUMENT);
-    assert(hk_chained_imports_find(&fixups, "x", HK_SYMBOL_NAME_C, NULL) == HK_CHAINED_INVALID_ARGUMENT);
-    printf("  null-arguments: PASS\n");
 }
 
 static void test_locates_payload_in_an_image(void) {
@@ -344,35 +235,23 @@ static void test_locates_payload_in_an_image(void) {
     put_u32(img, 44, BLOB_SIZE);     // datasize
     build_blob(img + 64);
 
-    size_t off = 0, len = 0;
-    assert(hk_macho_find_chained_fixups(img, sizeof(img), &off, &len) == HK_MACHO_OK);
-    assert(off == 64 && len == BLOB_SIZE);
+    hk_macho_image_t image;
+    const uint8_t *payload = NULL;
+    size_t len = 0;
+    assert(hk_macho_open_file(img, sizeof(img), &image) == HK_MACHO_OK);
+    assert(hk_macho_chained_fixups(&image, &payload, &len) == HK_MACHO_OK);
+    assert(payload == img + 64 && len == BLOB_SIZE);
 
     hk_chained_fixups_t fixups;
-    assert(hk_chained_fixups_parse(img + off, len, &fixups) == HK_CHAINED_OK);
+    assert(hk_chained_fixups_parse(payload, len, &fixups) == HK_CHAINED_OK);
     hk_chained_import_t imp;
-    assert(hk_chained_imports_find(&fixups, "malloc", HK_SYMBOL_NAME_C, &imp) == HK_CHAINED_OK);
+    assert(hk_chained_import_at(&fixups, 0, &imp) == HK_CHAINED_OK);
     assert(strcmp(imp.symbol_name, "_malloc") == 0);
-
-    // An image without the command reports absence, not failure -- that is
-    // simply an older image using the LC_DYSYMTAB mechanism instead.
-    _Alignas(8) uint8_t bare[64];
-    memset(bare, 0, sizeof(bare));
-    put_u32(bare, 0, HK_MH_MAGIC_64);
-    assert(hk_macho_find_chained_fixups(bare, sizeof(bare), &off, &len) == HK_MACHO_NOT_FOUND);
-
-    // A payload range running past the image is malformed.
-    put_u32(img, 44, 9999);
-    assert(hk_macho_find_chained_fixups(img, sizeof(img), &off, &len) == HK_MACHO_MALFORMED);
     printf("  locates-payload-in-an-image: PASS\n");
 }
 
+// ---- traversal fixtures ----
 
-// ---- traversal fixtures -------------------------------------------------
-
-
-// Encoded through Apple's own bitfield struct, so the parser decodes bits it
-// did not lay out -- the same cross-check the imports table gets.
 static uint64_t arm64e_bind24(uint32_t ordinal, uint32_t next, bool auth) {
     if (auth) {
         struct dyld_chained_ptr_arm64e_auth_bind24 e;
@@ -469,7 +348,15 @@ static bool collect_bind(void *ctx, const hk_chained_bind_t *bind) {
     return !(c->stop_after && c->n >= c->stop_after);
 }
 
-// ---- traversal tests ----------------------------------------------------
+static hk_chained_status_t walk_binds(const hk_chained_fixups_t *fixups,
+                                      const uint8_t *file, size_t size,
+                                      hk_chained_bind_visit_fn visit, void *ctx) {
+    const hk_chained_segment_t segments[] = {
+        {0}, { .image_offset = T_SEGMENT, .file_offset = T_SEGMENT,
+               .file_size = size >= T_SEGMENT ? size - T_SEGMENT : 0 },
+    };
+    return hk_chained_fixups_iterate_binds(fixups, file, size, segments, 2, visit, ctx);
+}
 
 static void test_walks_chain_and_skips_rebases(void) {
     _Alignas(8) uint8_t blob[T_BLOB_SIZE];
@@ -481,48 +368,29 @@ static void test_walks_chain_and_skips_rebases(void) {
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
 
     bind_collect_t c = {{{0}}, 0, 0};
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_OK);
 
     // Three chain entries, but the middle one is a rebase and carries no symbol.
     assert(c.n == 2);
-    assert(c.binds[0].slot_image_offset == 0x110);
-    assert(c.binds[0].import_ordinal == 0);
-    assert(!c.binds[0].is_auth);
-    assert(c.binds[0].segment_index == 1);  // segment 0 had no fixups
-    assert(c.binds[1].slot_image_offset == 0x120);
-    assert(c.binds[1].import_ordinal == 1);
-    assert(c.binds[1].is_auth);
-    printf("  walks-chain-and-skips-rebases: PASS\n");
-}
-
-static void test_binds_join_to_the_imports_table(void) {
-    // The point of the whole feature: a bind's ordinal names an import, which
-    // names a symbol. This is the join the older LC_DYSYMTAB path does via the
-    // indirect symbol table.
-    _Alignas(8) uint8_t blob[T_BLOB_SIZE];
-    _Alignas(8) uint8_t img[T_IMG_SIZE];
-    build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
-    build_traversal_image(img);
-
-    hk_chained_fixups_t fixups;
-    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-    bind_collect_t c = {{{0}}, 0, 0};
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
-           == HK_CHAINED_OK);
-    assert(c.n == 2);
+    assert(c.binds[0].image_offset == 0x110);
+    assert(c.binds[0].import_index == 0);
+    assert(!c.binds[0].schema.authenticated);
+    assert(c.binds[1].image_offset == 0x120);
+    assert(c.binds[1].import_index == 1);
+    assert(c.binds[1].schema.authenticated);
 
     hk_chained_import_t imp;
-    assert(hk_chained_import_at(&fixups, c.binds[0].import_ordinal, &imp) == HK_CHAINED_OK);
+    assert(hk_chained_import_at(&fixups, c.binds[0].import_index, &imp) == HK_CHAINED_OK);
     assert(strcmp(imp.symbol_name, "_alpha") == 0);
-    assert(hk_chained_import_at(&fixups, c.binds[1].import_ordinal, &imp) == HK_CHAINED_OK);
+    assert(hk_chained_import_at(&fixups, c.binds[1].import_index, &imp) == HK_CHAINED_OK);
     assert(strcmp(imp.symbol_name, "_beta") == 0);
-    printf("  binds-join-to-the-imports-table: PASS\n");
+    printf("  walks-chain-and-skips-rebases: PASS\n");
 }
 
 static void test_ptr64_format_has_its_own_bit_layout(void) {
     // DYLD_CHAINED_PTR_64 puts bind at bit 63 and next at 51-62 (12 bits),
-    // with stride 4 -- decoding it with the arm64e layout would misread both.
+    // with stride 4.
     _Alignas(8) uint8_t blob[T_BLOB_SIZE];
     _Alignas(8) uint8_t img[T_IMG_SIZE];
     build_traversal_blob(blob, HK_CHAINED_PTR_64, 0x10, 1);
@@ -533,13 +401,13 @@ static void test_ptr64_format_has_its_own_bit_layout(void) {
     hk_chained_fixups_t fixups;
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     bind_collect_t c = {{{0}}, 0, 0};
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_OK);
     assert(c.n == 2);
-    assert(c.binds[0].slot_image_offset == 0x110 && c.binds[0].import_ordinal == 1);
-    assert(c.binds[1].slot_image_offset == 0x120 && c.binds[1].import_ordinal == 0);
+    assert(c.binds[0].image_offset == 0x110 && c.binds[0].import_index == 1);
+    assert(c.binds[1].image_offset == 0x120 && c.binds[1].import_index == 0);
     assert(c.binds[0].addend == 255); // Apple's PTR_64 addend is unsigned.
-    assert(!c.binds[0].is_auth);  // PTR_64 has no auth bit
+    assert(!c.binds[0].schema.authenticated);  // PTR_64 has no auth bit
     printf("  ptr64-format-has-its-own-bit-layout: PASS\n");
 }
 
@@ -554,7 +422,7 @@ static void test_page_start_none_and_early_stop(void) {
                          HK_CHAINED_PTR_START_NONE, 1);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     bind_collect_t c = {{{0}}, 0, 0};
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_OK);
     assert(c.n == 0);
 
@@ -562,7 +430,7 @@ static void test_page_start_none_and_early_stop(void) {
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     bind_collect_t s = {{{0}}, 0, 1};
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &s)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &s)
            == HK_CHAINED_OK);
     assert(s.n == 1);
     printf("  page-start-none-and-early-stop: PASS\n");
@@ -571,16 +439,12 @@ static void test_page_start_none_and_early_stop(void) {
 static void test_start_multi_overflow_list(void) {
     // A page with several chain starts: page_start holds MULTI|index, and the
     // entries from there on are chain starts, the last flagged with LAST.
-    // page_count 3 gives three uint16 slots: [0] the MULTI marker, [1] and [2]
-    // the overflow list itself.
     _Alignas(8) uint8_t blob[T_BLOB_SIZE];
     _Alignas(8) uint8_t img[T_IMG_SIZE];
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24,
                          (uint16_t)(HK_CHAINED_PTR_START_MULTI | 1u), 1);
-    // ONE real page, with the overflow entries at indices 1 and 2 -- past
-    // page_count, inside the segment struct's declared size. Bounding the
-    // list by page_count instead of `size` would reject this, which is the
-    // bug this test caught.
+    // One page; the entries at 1 and 2 lie past page_count but inside the
+    // declared size.
     put_u32(blob, T_SEG_OFF, HK_CHAINED_STARTS_IN_SEGMENT_HEADER + 3u * 2u);
     put_u16(blob, T_PAGESTART_OFF + 2, 0x10);                                 // chain at 0x110
     put_u16(blob, T_PAGESTART_OFF + 4, (uint16_t)(0x20 | HK_CHAINED_PTR_START_LAST));
@@ -591,17 +455,15 @@ static void test_start_multi_overflow_list(void) {
     hk_chained_fixups_t fixups;
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     bind_collect_t c = {{{0}}, 0, 0};
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_OK);
     assert(c.n == 2);
-    assert(c.binds[0].slot_image_offset == 0x110 && c.binds[0].import_ordinal == 0);
-    assert(c.binds[1].slot_image_offset == 0x120 && c.binds[1].import_ordinal == 1);
+    assert(c.binds[0].image_offset == 0x110 && c.binds[0].import_index == 0);
+    assert(c.binds[1].image_offset == 0x120 && c.binds[1].import_index == 1);
     printf("  start-multi-overflow-list: PASS\n");
 }
 
 static void test_unsupported_pointer_format_is_rejected(void) {
-    // Rejected BEFORE walking: decoding with the wrong bit layout would
-    // silently produce nonsense rather than fail.
     _Alignas(8) uint8_t blob[T_BLOB_SIZE];
     _Alignas(8) uint8_t img[T_IMG_SIZE];
     build_traversal_image(img);
@@ -610,14 +472,93 @@ static void test_unsupported_pointer_format_is_rejected(void) {
 
     build_traversal_blob(blob, 3 /* DYLD_CHAINED_PTR_32 */, 0x10, 1);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
-           == HK_CHAINED_UNSUPPORTED_FORMAT);
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
+           == HK_CHAINED_UNSUPPORTED);
 
     build_traversal_blob(blob, 13 /* ARM64E_SHARED_CACHE */, 0x10, 1);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
-           == HK_CHAINED_UNSUPPORTED_FORMAT);
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
+           == HK_CHAINED_UNSUPPORTED);
     printf("  unsupported-pointer-format-is-rejected: PASS\n");
+}
+
+static void test_every_pointer_format_decodes_its_bind(void) {
+    struct dyld_chained_ptr_arm64e_bind plain = {
+        .ordinal = 1, .zero = 0xAB, .addend = 0x7FFFF, .bind = 1 };
+    struct dyld_chained_ptr_arm64e_auth_bind auth = {
+        .ordinal = 1, .zero = 0xAB, .diversity = 0xBEEF, .addrDiv = 1,
+        .key = 2, .bind = 1, .auth = 1 };
+    struct dyld_chained_ptr_arm64e_bind24 plain24 = {
+        .ordinal = 0x10001, .addend = 0x7FFFF, .bind = 1 };
+    struct dyld_chained_ptr_arm64e_auth_bind24 auth24 = {
+        .ordinal = 0x10001, .diversity = 0xBEEF, .addrDiv = 1, .key = 2,
+        .bind = 1, .auth = 1 };
+    struct dyld_chained_ptr_64_bind ptr64 = {
+        .ordinal = 0x10001, .addend = 200, .bind = 1 };
+    const struct {
+        uint16_t format;
+        const void *raw;
+        uint32_t ordinal;
+        int64_t addend;
+        bool auth;
+    } cases[] = {
+        { HK_CHAINED_PTR_ARM64E, &plain, 1, -1, false },
+        { HK_CHAINED_PTR_ARM64E, &auth, 1, 0, true },
+        { HK_CHAINED_PTR_ARM64E_USERLAND, &plain, 1, -1, false },
+        { HK_CHAINED_PTR_ARM64E_USERLAND, &auth, 1, 0, true },
+        { HK_CHAINED_PTR_ARM64E_USERLAND24, &plain24, 0x10001, -1, false },
+        { HK_CHAINED_PTR_ARM64E_USERLAND24, &auth24, 0x10001, 0, true },
+        { HK_CHAINED_PTR_64, &ptr64, 0x10001, 200, false },
+        { HK_CHAINED_PTR_64_OFFSET, &ptr64, 0x10001, 200, false },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        _Alignas(8) uint8_t blob[T_BLOB_SIZE];
+        _Alignas(8) uint8_t img[T_IMG_SIZE] = {0};
+        build_traversal_blob(blob, cases[i].format, 0x10, 1);
+        memcpy(img + 0x110, cases[i].raw, 8);
+        hk_chained_fixups_t fixups;
+        assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
+        bind_collect_t c = {{{0}}, 0, 0};
+        assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c) == HK_CHAINED_OK);
+        assert(c.n == 1 && c.binds[0].import_index == cases[i].ordinal);
+        assert(c.binds[0].addend == cases[i].addend);
+        assert(c.binds[0].schema.authenticated == cases[i].auth);
+        if (cases[i].auth) {
+            assert(c.binds[0].schema.diversity == 0xBEEF);
+            assert(c.binds[0].schema.address_diversity);
+            assert(c.binds[0].schema.key == HK_PAC_KEY_DA);
+        }
+    }
+    printf("  every-pointer-format-decodes-its-bind: PASS\n");
+}
+
+// The walk reads the file through the caller's segment map, which must agree
+// with the payload and stay inside the file.
+static void test_segment_map_is_checked(void) {
+    _Alignas(8) uint8_t blob[T_BLOB_SIZE];
+    _Alignas(8) uint8_t img[T_IMG_SIZE];
+    build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
+    build_traversal_image(img);
+    hk_chained_fixups_t fixups;
+    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
+
+    const hk_chained_segment_t good = {
+        .image_offset = T_SEGMENT, .file_offset = T_SEGMENT, .file_size = T_PAGE_SIZE };
+    hk_chained_segment_t bad[3] = { good, good, good };
+    bad[0].image_offset += 8;
+    bad[1].file_offset = T_IMG_SIZE + 1;
+    bad[2].file_size = T_IMG_SIZE - T_SEGMENT + 1;
+    bind_collect_t c = {{{0}}, 0, 0};
+    for (size_t i = 0; i < 3; i++) {
+        const hk_chained_segment_t segments[] = { {0}, bad[i] };
+        assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), segments, 2,
+                                               collect_bind, &c) == HK_CHAINED_MALFORMED);
+    }
+    // Fixups for a segment the image does not have.
+    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), &good, 1,
+                                           collect_bind, &c) == HK_CHAINED_MALFORMED);
+    assert(c.n == 0);
+    printf("  segment-map-is-checked: PASS\n");
 }
 
 static void test_chain_bounds_are_enforced(void) {
@@ -633,7 +574,7 @@ static void test_chain_bounds_are_enforced(void) {
     put_u64(img, 0x110, arm64e_bind24(0, 0x7FF, false));
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     c = (bind_collect_t){{{0}}, 0, 0};
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_MALFORMED);
     assert(c.n == 1);  // the first bind was reported before the overrun showed
 
@@ -643,14 +584,14 @@ static void test_chain_bounds_are_enforced(void) {
     put_u64(img, 0x1F0, arm64e_bind24(0, 0, false));
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     c = (bind_collect_t){{{0}}, 0, 0};
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_MALFORMED);
 
     // An image too small to hold the chain, even though the segment allows it.
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
     c = (bind_collect_t){{{0}}, 0, 0};
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, 0x118, collect_bind, &c)
+    assert(walk_binds(&fixups, img, 0x118, collect_bind, &c)
            == HK_CHAINED_MALFORMED);
     printf("  chain-bounds-are-enforced: PASS\n");
 }
@@ -666,78 +607,80 @@ static void test_malformed_starts_structures(void) {
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
     put_u16(blob, T_SEG_OFF + 4, 0);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_MALFORMED);
 
     // A page_start[] array larger than the blob can hold.
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
     put_u16(blob, T_SEG_OFF + 20, 0xFFFF);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_MALFORMED);
 
     // A seg_count claiming more entries than the blob holds.
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
     put_u32(blob, T_STARTS_OFF, 0xFFFFFFFFu);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_MALFORMED);
 
     // starts_offset past the blob.
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
     put_u32(blob, 4, T_BLOB_SIZE);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
+           == HK_CHAINED_MALFORMED);
+
+    // A declared size smaller than the fixed header, or past the payload.
+    const uint32_t sizes[] = { HK_CHAINED_STARTS_IN_SEGMENT_HEADER - 1,
+                               T_BLOB_SIZE - T_SEG_OFF + 1 };
+    for (size_t i = 0; i < 2; i++) {
+        build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
+        put_u32(blob, T_SEG_OFF, sizes[i]);
+        assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
+        assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
+               == HK_CHAINED_MALFORMED);
+    }
+
+    // More pages than the declared size has entries for.
+    build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
+    put_u16(blob, T_SEG_OFF + 20, 2);
+    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
+           == HK_CHAINED_MALFORMED);
+
+    // A multi-start list that begins past the entries.
+    build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24,
+                         HK_CHAINED_PTR_START_MULTI | 1u, 1);
+    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_MALFORMED);
 
     // A seg_info_offset pointing past the blob.
     build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
     put_u32(blob, T_STARTS_OFF + 8, T_BLOB_SIZE);
     assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), collect_bind, &c)
+    assert(walk_binds(&fixups, img, sizeof(img), collect_bind, &c)
            == HK_CHAINED_MALFORMED);
     printf("  malformed-starts-structures: PASS\n");
 }
 
-static void test_traversal_null_arguments(void) {
-    _Alignas(8) uint8_t blob[T_BLOB_SIZE];
-    _Alignas(8) uint8_t img[T_IMG_SIZE];
-    build_traversal_blob(blob, HK_CHAINED_PTR_ARM64E_USERLAND24, 0x10, 1);
-    build_traversal_image(img);
-    hk_chained_fixups_t fixups;
-    assert(hk_chained_fixups_parse(blob, sizeof(blob), &fixups) == HK_CHAINED_OK);
-    bind_collect_t c = {{{0}}, 0, 0};
-
-    assert(hk_chained_fixups_iterate_binds(NULL, img, sizeof(img), collect_bind, &c)
-           == HK_CHAINED_INVALID_ARGUMENT);
-    assert(hk_chained_fixups_iterate_binds(&fixups, NULL, sizeof(img), collect_bind, &c)
-           == HK_CHAINED_INVALID_ARGUMENT);
-    assert(hk_chained_fixups_iterate_binds(&fixups, img, sizeof(img), NULL, &c)
-           == HK_CHAINED_INVALID_ARGUMENT);
-    printf("  traversal-null-arguments: PASS\n");
-}
-
 int main(void) {
-    verify_pool_offsets();
-    test_bitfield_layout_agrees_with_apple();
     test_parses_header_and_imports();
-    test_lib_ordinal_is_sign_extended();
     test_addend_formats();
-    test_find_uses_shared_normalization();
     test_unsupported_variants_are_distinct();
     test_malformed_payloads();
     test_name_offsets_are_bounded_and_terminated();
-    test_null_arguments();
     test_locates_payload_in_an_image();
     test_walks_chain_and_skips_rebases();
-    test_binds_join_to_the_imports_table();
     test_ptr64_format_has_its_own_bit_layout();
     test_page_start_none_and_early_stop();
     test_start_multi_overflow_list();
     test_unsupported_pointer_format_is_rejected();
+    test_every_pointer_format_decodes_its_bind();
+    test_segment_map_is_checked();
     test_chain_bounds_are_enforced();
     test_malformed_starts_structures();
-    test_traversal_null_arguments();
     printf("all chained fixups tests passed\n");
     return 0;
 }

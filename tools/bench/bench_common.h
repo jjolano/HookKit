@@ -1,5 +1,4 @@
-// bench_common.h — minimal timing + stats for HookKit benches.
-// ponytail: stdlib clock_gettime / mach_absolute_time only, no dep.
+// bench_common.h: minimal timing and stats for HookKit benches.
 #ifndef HK_BENCH_COMMON_H
 #define HK_BENCH_COMMON_H
 
@@ -8,9 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(__APPLE__)
-#define _POSIX_C_SOURCE 200809L
-#endif
 #include <time.h>
 #include <math.h>
 
@@ -108,7 +104,6 @@ static inline hk_bench_stats_t hk_bench_compute(hk_bench_series_t *s) {
 
 static inline void hk_bench_print(const char *bench, hk_bench_series_t *s) {
     hk_bench_stats_t st = hk_bench_compute(s);
-    // human + json line
     printf("%-28s %7zu samples  mean %8.0f  median %8.0f  p95 %8.0f  p99 %8.0f  min %8llu  max %8llu  stddev %6.0f  %s\n",
            bench, s->count, st.mean, st.median, st.p95, st.p99,
            (unsigned long long)st.min, (unsigned long long)st.max, st.stddev,
@@ -119,7 +114,6 @@ static inline void hk_bench_print(const char *bench, hk_bench_series_t *s) {
            s->unit);
 }
 
-// Simple warmup + measure helper: fn called iters times, each iteration timed as ns/op if per_op else ns total.
 typedef void (*hk_bench_fn)(void *ctx);
 
 static inline void hk_bench_run(const char *name, hk_bench_fn fn, void *ctx, size_t warmup, size_t iters, int per_op_divisor) {

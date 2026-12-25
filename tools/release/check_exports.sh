@@ -1,30 +1,43 @@
 #!/usr/bin/env bash
-# Release export check: every built binary must export exactly its allowlist —
-# nothing more, nothing less — per arch slice. Run via `make check-exports`,
-# or pass binary paths as arguments (auto-discovers under .theos otherwise).
+# Check that every built binary exports exactly its allowlist per arch slice.
+# Run via `make check-exports`, or pass binary paths (otherwise discovers them
+# under .theos).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT" || exit 1
+. "$ROOT/tools/release/tools.sh"
 
-# Mach-O-aware nm: GNU binutils nm cannot read Mach-O files, so the Theos
-# toolchain's own nm (cctools) is preferred over whatever PATH's `nm` is. The
-# toolchain layout varies per install (darwin/iphone/bin, linux/iphone/bin,
-# and the rootful-legacy lane's hand-installed oldabi/linux/iphone/bin), so
-# glob for the bin directory.
-NM=""
-# shellcheck disable=SC2012 # glob-free lookup of one known llvm-nm path; find would be noisier here
-for cand in "$(command -v llvm-nm 2>/dev/null)" \
-            "$(ls ~/.local/share/mise/installs/swift/*/usr/bin/llvm-nm 2>/dev/null | tail -n 1)" \
-            "${THEOS:-/nonexistent}"/toolchain/*/bin/llvm-nm \
-            "${THEOS:-/nonexistent}"/toolchain/*/*/bin/llvm-nm \
-            "${THEOS:-/nonexistent}"/toolchain/*/*/*/bin/llvm-nm \
-            "${THEOS:-/nonexistent}"/toolchain/*/bin/nm \
-            "${THEOS:-/nonexistent}"/toolchain/*/*/bin/nm \
-            "${THEOS:-/nonexistent}"/toolchain/*/*/*/bin/nm \
-            "$(command -v nm 2>/dev/null)"; do
-	[ -n "$cand" ] && [ -x "$cand" ] && { NM="$cand"; break; }
-done
+python3 - <<'PY' || exit 1
+import pathlib
+import re
+
+root = pathlib.Path(".")
+version = re.search(r"^Version: (.+)$", (root / "packaging/layout/DEBIAN/control").read_text(), re.M).group(1).split("-", 1)[0]
+tbd = (root / "packaging/abi/HookKit.tbd").read_text()
+def field(name):
+    match = re.search(r"^\s*" + re.escape(name) + r":\s*(.*)$", tbd, re.M)
+    if not match:
+        raise ValueError(f"missing {name} in HookKit.tbd")
+    return match.group(1).strip()
+def entries(name):
+    value = field(name)
+    if not value.startswith("[") or not value.endswith("]"):
+        raise ValueError(f"invalid {name} in HookKit.tbd")
+    return [item.strip() for item in value[1:-1].split(",") if item.strip()]
+symbols = entries("symbols")
+for name in entries("objc-classes"):
+    symbols.extend([f"_OBJC_CLASS_$_{name}", f"_OBJC_METACLASS_$_{name}"])
+expected = (root / "packaging/exports/export-HookKit.list").read_text().splitlines()
+if field("current-version") != version or sorted(symbols) != sorted(expected):
+    raise SystemExit("FAIL HookKit.tbd differs from the release version or export list")
+PY
+
+# GNU binutils nm cannot read Mach-O files; prefer llvm-nm, then an Apple or
+# Theos nm before PATH's nm.
+NM=$(find_tool 'path theos' llvm-nm || true)
+[ -n "$NM" ] || NM=$(find_tool 'xcrun theos' nm || true)
+[ -n "$NM" ] || NM=$(find_tool path nm || true)
 if [ -z "$NM" ]; then
 	echo "error: no Mach-O-aware nm found (looked for llvm-nm, nm)" >&2
 	exit 1
@@ -32,7 +45,7 @@ fi
 
 ALLOW_HOOKKIT="$ROOT/packaging/exports/export-HookKit.list"
 ALLOW_HKGUM="$ROOT/packaging/exports/export-HKGum.list"
-ARCHS="arm64 arm64e armv7 armv7s"
+LIPO=$(find_tool 'path xcrun theos' lipo llvm-lipo) || { echo "error: lipo not found" >&2; exit 1; }
 
 status=0
 checked=0
@@ -44,11 +57,18 @@ check_binary() {
 		status=1
 		return
 	fi
-	local arch out exports missing extra narch=0
-	for arch in $ARCHS; do
-		out="$("$NM" -gU -arch "$arch" "$bin" 2>/dev/null)" || continue
-		[ -n "$out" ] || continue
-		narch=$((narch + 1))
+	local archs arch out exports missing extra
+	if ! archs="$("$LIPO" -archs "$bin")" || [ -z "$archs" ]; then
+		echo "error: no slices found in $bin" >&2
+		status=1
+		return
+	fi
+	for arch in $archs; do
+		if ! out="$("$NM" -gU -arch "$arch" "$bin")"; then
+			echo "error: cannot read symbols of $bin [$arch]" >&2
+			status=1
+			continue
+		fi
 		exports="$(printf '%s\n' "$out" | sed '/^$/d' | awk '{print $NF}' | sort -u)"
 		missing="$(comm -23 <(sort -u "$allow") <(printf '%s\n' "$exports"))"
 		extra="$(comm -13 <(sort -u "$allow") <(printf '%s\n' "$exports"))"
@@ -64,10 +84,6 @@ check_binary() {
 			echo "PASS $bin [$arch] ($(printf '%s' "$exports" | tr '\n' ' '))"
 		fi
 	done
-	if [ "$narch" -eq 0 ]; then
-		echo "error: no known slices found in $bin" >&2
-		status=1
-	fi
 }
 
 if [ "$#" -gt 0 ]; then

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# run_device_bench.sh — build + install + run device_bench on jailbroken device.
-# Usage: bash tools/bench/run_device_bench.sh [user@host] [--iters N] [--iters-e2e N]
-# Host arg via $DEVICE_SSH or first positional.
-# ponytail: no new deps, reuses Makefile device-bench pattern.
+# Build and run device_bench on a jailbroken device.
+# Usage: bash tools/bench/run_device_bench.sh [user@host] [device_bench args...]
+# The host may also be given through DEVICE_SSH.
 
 DEVICE_SSH=${DEVICE_SSH:-}
 EXTRA_ARGS=()
@@ -22,7 +21,6 @@ fi
 ROOT=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ROOT"
 
-# Build
 make device-bench
 
 BIN=".theos/obj/device_bench"
@@ -31,12 +29,10 @@ if [[ ! -f "$BIN" ]]; then
   exit 1
 fi
 
-# rm before scp is load-bearing (code sign cache) — see Makefile:539
+# Remove the old binary first; executing an overwritten Mach-O leaves a stale
+# code-signature cache.
 ssh "$DEVICE_SSH" "rm -f /tmp/device_bench" || true
 scp "$BIN" "$DEVICE_SSH:/tmp/device_bench"
-# Run — JSON lines + human lines
 mkdir -p .theos/bench
+# shellcheck disable=SC2029 # remote args are expanded locally on purpose
 ssh "$DEVICE_SSH" "/tmp/device_bench ${EXTRA_ARGS[*]:-}" | tee ".theos/bench/device_bench_$(date +%Y%m%d_%H%M%S).log"
-# Also capture pure JSON for baseline
-# ssh "$DEVICE_SSH" "/tmp/device_bench ${EXTRA_ARGS[*]:-}" | grep '^{' > .theos/bench/device-baseline-candidate.json || true
-# echo "JSON baseline candidate at .theos/bench/device-baseline-candidate.json"

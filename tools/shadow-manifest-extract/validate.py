@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Validate a manifest against metadata/schemas/shadow-hook-manifest.schema.json.
 
-Also runs the cross-checks the schema alone can't express (spec section
-18.2's validate.py requirement): every stable_hook_id is unique.
+Also checks that every stable_hook_id is unique.
 """
 
 import argparse
@@ -55,7 +54,7 @@ def main():
         print(f"FAIL: {len(errors)} problem(s) in {manifest_path}", file=sys.stderr)
         return 1
 
-    print(f"OK: {manifest_path} — {len(manifest.get('targets', []))} targets, "
+    print(f"OK: {manifest_path}: {len(manifest.get('targets', []))} targets, "
           f"schema-valid, no duplicate IDs")
     return 0
 

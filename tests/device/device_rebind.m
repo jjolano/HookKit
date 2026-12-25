@@ -6,8 +6,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <stdio.h>
-#include <string.h>
-#include <unistd.h>
+#include <stdlib.h>
 
 static int (*g_original_puts)(const char *);
 static unsigned g_replacement_hits;
@@ -42,47 +41,45 @@ int main(void) {
     }
 
     intptr_t slide = _dyld_get_image_vmaddr_slide(image_index);
-    size_t commands = sizeof(*header) + header->sizeofcmds;
-    uintptr_t start = 0;
-    uintptr_t end = 0;
-    if (hk_macho_image_span_for_loaded_image(header, commands,
-                                             (uintptr_t)slide, &start, &end) != HK_MACHO_OK ||
-        (uintptr_t)header < start || end <= (uintptr_t)header) {
+    hk_macho_loaded_image_t image;
+    if (hk_macho_describe_loaded_image(header, (uintptr_t)slide, &image) != HK_MACHO_OK ||
+        !image.mapped || (uintptr_t)header < image.start || image.end <= (uintptr_t)header) {
         puts("HookKit rebind: FAIL (image span)");
         return 1;
     }
 
-    hk_rebind_target_t target;
-    memset(&target, 0, sizeof(target));
-    target.image_base = header;
-    target.image_size = end - (uintptr_t)header;
-    target.slide = (uintptr_t)slide;
-    target.image_path = _dyld_get_image_name(image_index);
-    target.write = write_pointer;
-
-    hk_rebind_plan_t plan;
-    hk_rebind_status_t prepare = hk_rebind_prepare(
-        &target, "puts", HK_SYMBOL_NAME_C, &plan);
-    if (prepare != HK_REBIND_OK || plan.count == 0 || !plan.originals_agree) {
-        printf("HookKit rebind: FAIL (prepare=%d sites=%u)\n",
-               prepare, plan.count);
+    hk_rebind_image_t target = {
+        .header = header,
+        .slide = (uintptr_t)slide,
+        .path = _dyld_get_image_name(image_index),
+        .include_shared_cache_got = true,
+    };
+    hk_import_use_list_t uses = {0};
+    hk_rebind_plan_t *plan = NULL;
+    hk_rebind_status_t prepare = hk_rebind_find_uses(
+        &target, "puts", HK_SYMBOL_NAME_C, &uses);
+    if (prepare == HK_REBIND_OK) prepare = hk_rebind_capture(&uses, &plan);
+    free(uses.items);
+    if (prepare != HK_REBIND_OK || !plan->originals_agree) {
+        printf("HookKit rebind: FAIL (prepare=%d)\n", prepare);
+        free(plan);
         return 1;
     }
 
-    g_original_puts = (int (*)(const char *))(uintptr_t)plan.original;
+    g_original_puts = (int (*)(const char *))(uintptr_t)plan->original;
     if (!g_original_puts) {
         puts("HookKit rebind: FAIL (missing original)");
+        free(plan);
         return 1;
     }
 
     puts("HookKit rebind before");
-    uint32_t written = 0;
+    hk_artifact_sink_t sink = {0};
     hk_mutation_state_t state = hk_rebind_commit(
-        &target, &plan, (uint64_t)(uintptr_t)replacement_puts,
-        NULL, &written);
-    if (state != HK_MUTATION_COMPLETE || written != plan.count) {
-        printf("HookKit rebind: FAIL (commit=%d written=%u sites=%u)\n",
-               state, written, plan.count);
+        plan, (void *)(uintptr_t)replacement_puts, write_pointer, NULL, &sink);
+    free(plan);
+    if (state != HK_MUTATION_COMPLETE) {
+        printf("HookKit rebind: FAIL (commit=%d)\n", state);
         return 1;
     }
 

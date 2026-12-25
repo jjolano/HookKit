@@ -1,35 +1,30 @@
-// hk_report_t construction/release. The concrete report owns result and
-// artifact snapshots returned by the plan lifecycle.
-
 #include "HKReportInternal.h"
 
 #include <stdlib.h>
 
-#include "HKArtifactLedger.h"
-
 hk_report_t *hk_report_create(size_t count) {
-    hk_report_t *report = (hk_report_t *)calloc(1, sizeof(hk_report_t));
+    hk_report_t *report = calloc(1, sizeof(*report));
     if (!report) {
         return NULL;
     }
-    if (count > 0) {
-        report->results = (hk_hook_result_t *)malloc(count * sizeof(hk_hook_result_t));
-        if (!report->results) {
-            free(report);
-            return NULL;
-        }
-    }
     report->result_count = count;
-    return report;
-}
-
-hk_report_t *hk_report_create_with_ledger(size_t count) {
-    hk_report_t *report = hk_report_create(count);
-    if (report && !(report->artifacts = hk_artifact_ledger_create())) {
+    report->results = calloc(count ? count : 1, sizeof(*report->results));
+    report->artifacts = hk_artifact_ledger_create();
+    if (!report->results || !report->artifacts) {
         hk_report_release(report);
         return NULL;
     }
     return report;
+}
+
+void hk_report_publish(hk_report_t *report, hk_artifact_history_t *history,
+                       hk_report_t **out_report) {
+    hk_artifact_ledger_publish(report->artifacts, history);
+    if (out_report) {
+        *out_report = report;
+    } else {
+        hk_report_release(report);
+    }
 }
 
 void hk_report_release(hk_report_t *report) {
@@ -41,10 +36,6 @@ void hk_report_release(hk_report_t *report) {
     free(report);
 }
 
-// Public (HookKitArtifacts.h). Deep-copies the report's artifact ledger
-// into an immutable snapshot -- empty until the commit path populates the
-// ledger (see HKReportInternal.h). Independent of the report: releasing the
-// report afterwards does not invalidate a snapshot already taken.
 hk_status_t hk_report_copy_artifacts(const hk_report_t *report,
                                      hk_artifact_snapshot_t **out_snapshot) {
     if (out_snapshot) {

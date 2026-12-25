@@ -1,22 +1,18 @@
-// device_bench.c — on-device end-to-end + resolver + reloc + provider bench.
-// Builds against the installed HookKit.framework; runs with real dyld images.
-// ponytail: one binary, JSON lines to stdout, rm before scp per Makefile:539.
+// On-device end-to-end plan, resolver and call benchmark.
+// Builds against the installed HookKit.framework and runs with real dyld images.
+// Remove the old binary before copying it to avoid stale code signatures.
 
 #include <HookKit/HookKit.h>
-#include <HookKit/HookKitResolver.h>
+#include "../../tools/bench/bench_common.h"
+#include "device_test_support.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <time.h>
-#include <math.h>
 #if defined(__APPLE__)
-#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <objc/runtime.h>
 #include <os/signpost.h>
 static os_log_t g_log;
 static os_signpost_id_t g_spid;
@@ -27,40 +23,20 @@ static os_signpost_id_t g_spid;
 #define SIGNPOST_END(name) do{}while(0)
 #endif
 
-static uint64_t now_ns(void){
-#if defined(__APPLE__)
-    static mach_timebase_info_data_t tb={0,0};
-    static int inited=0;
-    if(!inited){ mach_timebase_info(&tb); inited=1; }
-    uint64_t t=mach_absolute_time();
-    return t * tb.numer / tb.denom;
-#else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts);
-    return (uint64_t)ts.tv_sec*1000000000ull+(uint64_t)ts.tv_nsec;
-#endif
-}
-static int cmp_u64(const void *a,const void *b){
-    uint64_t x=*(const uint64_t*)a,y=*(const uint64_t*)b;
-    return (x>y)-(x<y);
-}
+#define now_ns hk_bench_now_ns
 static void print_stats(const char *name, uint64_t *v, size_t n, const char *unit){
-    qsort(v,n,sizeof(uint64_t),cmp_u64);
-    uint64_t mn=v[0], mx=v[n-1], med=v[n/2];
-    size_t i95=n*95/100; if(i95>=n) i95=n-1;
-    double sum=0; for(size_t i=0;i<n;i++) sum+=(double)v[i];
-    double mean=sum/(double)n;
-    double var=0; for(size_t i=0;i<n;i++){double d=(double)v[i]-mean; var+=d*d;}
-    double sd=sqrt(var/(double)n);
+    hk_bench_series_t series = { .samples = v, .count = n };
+    hk_bench_stats_t stats = hk_bench_compute(&series);
+    uint64_t mn=stats.min, mx=stats.max;
+    double med=stats.median, mean=stats.mean, sd=stats.stddev;
     printf("%-28s %4zu  mean %8.0f median %8.0f p95 %8llu min %8llu max %8llu sd %6.0f %s\n",
-           name,n,mean,(double)med,(unsigned long long)v[i95],
+           name,n,mean,med,(unsigned long long)stats.p95,
            (unsigned long long)mn,(unsigned long long)mx,sd,unit);
     printf("{\"bench\":\"%s\",\"count\":%zu,\"mean\":%.1f,\"median\":%.1f,\"p95\":%.1f,\"min\":%llu,\"max\":%llu,\"stddev\":%.1f,\"unit\":\"%s\"}\n",
-           name,n,mean,(double)med,(double)v[i95],
+           name,n,mean,med,stats.p95,
            (unsigned long long)mn,(unsigned long long)mx,sd,unit);
     fflush(stdout);
 }
-
-// ---- large-scale plan lifecycle uses distinct, writable memory targets ----
 
 static const uint8_t g_expected_byte = 0;
 static const uint8_t g_replacement_byte = 1;
@@ -157,7 +133,6 @@ static void bench_plan_e2e(int n, int iters, int warmup){
     snprintf(name,sizeof(name),"device_analyze/%d",n); print_stats(name,analyze,(size_t)iters,"ns");
     snprintf(name,sizeof(name),"device_prepare/%d",n); print_stats(name,prepare,(size_t)iters,"ns");
     snprintf(name,sizeof(name),"device_commit/%d",n); print_stats(name,commit,(size_t)iters,"ns");
-    // also per-op
     for(int i=0;i<iters;i++){ analyze[i]/=(uint64_t)(n?n:1); prepare[i]/=(uint64_t)(n?n:1); commit[i]/=(uint64_t)(n?n:1); }
     snprintf(name,sizeof(name),"device_analyze_per/%d",n); print_stats(name,analyze,(size_t)iters,"ns/op");
     snprintf(name,sizeof(name),"device_prepare_per/%d",n); print_stats(name,prepare,(size_t)iters,"ns/op");
@@ -177,8 +152,6 @@ static void bench_runtime_create(int iters){
     free(v);
 }
 
-
-
 static bool enumerate_cb(void *ctx, hk_string_view_t id, hk_string_view_t name){
     (void)ctx; (void)id; (void)name; return true;
 }
@@ -195,20 +168,11 @@ static void bench_enumerate_backends(int iters){
     free(v); hk_runtime_release(rt);
 }
 
-// Resolver: real image — main executable + Foundation
 static void bench_resolvers_real(void){
 #if defined(__APPLE__)
-    const struct mach_header *hdr = _dyld_get_image_header(0);
-    if(!hdr) return;
-    // Use HookKitResolver public API if available: just measure dyld image count walk vs catalog
-    // Fallback: time _dyld_image_count loop + catalog match
     int iters=5000;
     uint64_t *v=malloc((size_t)iters*sizeof(uint64_t));
-    hk_runtime_t *rt=NULL; hk_runtime_create(NULL,&rt);
-    hk_image_selector_t sel; memset(&sel,0,sizeof(sel));
-    sel.struct_size=sizeof(sel); sel.struct_version=HK_ABI_VERSION_3_0;
-    sel.kind=HK_IMAGE_ANY_LOADED;
-    // If HKImageCatalog is not public, just measure dyld iteration as proxy
+    assert(v);
     for(int i=0;i<iters;i++){
         uint64_t t0=now_ns();
         volatile uint32_t c = _dyld_image_count();
@@ -218,14 +182,10 @@ static void bench_resolvers_real(void){
     }
     print_stats("device_dyld_image_count",v,(size_t)iters,"ns");
     free(v);
-    hk_runtime_release(rt);
 #else
     (void)0;
 #endif
 }
-
-// Live rebind single-symbol (real write via HookKit if we use plan; here just through rebind plan timing)
-// Keep disabled unless device has writable test image — instead bench via plan symbol with existing import
 
 // Keep calls indirect and the target uninlinable so the installed entrypoint is
 // exercised on every iteration rather than optimized into the benchmark loop.
@@ -267,20 +227,8 @@ static void bench_steady_calls(int iters, int warmup){
     hk_hook_t *hook=NULL;
     assert(hk_runtime_create(NULL,&rt)==HK_STATUS_OK);
     assert(hk_plan_create(rt,NULL,&plan)==HK_STATUS_OK);
-    hk_hook_spec_t spec={0};
-    spec.struct_size=sizeof(spec);
-    spec.struct_version=HK_ABI_VERSION_3_0;
-    spec.stable_hook_id="device.bench.call";
-    spec.target_kind=HK_TARGET_FUNCTION_ADDRESS;
-    spec.target.address.struct_size=sizeof(spec.target.address);
-    spec.target.address.struct_version=HK_ABI_VERSION_3_0;
-    spec.target.address.address=(uintptr_t)target;
-    spec.replacement=(void *)call_replacement;
-    spec.required_reach=HK_REACH_ENTRYPOINT;
-    spec.original_requirement=HK_ORIGINAL_CALLABLE_CONTINUATION;
-    spec.continuation_policy=HK_CONTINUATION_ANY;
-    spec.availability=HK_AVAILABILITY_REQUIRED_NOW;
-    spec.role=HK_OPERATION_MANDATORY;
+    hk_hook_spec_t spec;
+    assert(device_test_address_spec(&spec,"device.bench.call",(void *)target,(void *)call_replacement));
     assert(hk_plan_add_hook(plan,&spec,&hook)==HK_STATUS_OK);
     assert(hk_plan_analyze(plan,NULL)==HK_STATUS_OK);
     assert(target(1)==8);
@@ -327,9 +275,6 @@ int main(int argc, char **argv){
         int plan_warmup = Ns[i] >= 1000 ? 0 : warmup;
         bench_plan_e2e(Ns[i], it, plan_warmup);
     }
-    // stderr, not printf: the bench patches every loaded image's puts slot,
-    // so a final literal printf("...\n") would be optimized to a puts call
-    // and swallowed (or, with a fake replacement, crash) at process exit.
     fprintf(stderr, "device_bench: PASS\n");
     return 0;
 }

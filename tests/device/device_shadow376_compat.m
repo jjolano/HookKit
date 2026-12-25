@@ -28,10 +28,8 @@ __attribute__((noinline)) static int shadow376_function_replacement(void) {
     return 99;
 }
 
-static int fail(const char *message) {
-    fprintf(stderr, "Shadow 3.7.6 profile: FAIL: %s\n", message);
-    return 1;
-}
+#include "device_test_support.h"
+#define fail(message) device_test_fail("Shadow 3.7.6 profile", (message))
 
 int main(void) {
     @autoreleasepool {

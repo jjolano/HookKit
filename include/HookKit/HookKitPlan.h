@@ -1,6 +1,6 @@
-// HookKit 3.0 -- plans, domains, hook requests, and the functions that
-// drive a plan through analyze/prepare/commit. See
-// docs/3.0/PUBLIC_C_ABI.md and docs/3.0/PLAN_LIFECYCLE.md (pending).
+// A plan collects hooks and installs them in three steps: analyze picks an engine
+// for each, prepare readies everything that can be readied without touching a
+// target, and commit writes.
 
 #ifndef HOOKKIT_PLAN_H
 #define HOOKKIT_PLAN_H
@@ -24,16 +24,10 @@ typedef struct hk_hook hk_hook_t;
 typedef struct hk_installed_hook hk_installed_hook_t;
 typedef struct hk_original_slot hk_original_slot_t;
 
-// Real gap in the master spec's text (see HookKitRuntime.h's header
-// comment): hk_plan_config_t is referenced by hk_plan_create but never
-// defined. Minimal, honest fill: nothing a plan strictly needs beyond its
-// owning runtime exists in the spec's own requirements, so this carries
-// only an optional diagnostic label -- extend when a real requirement
-// shows up, not speculatively now.
 typedef struct {
     HK_STRUCT_HEADER;
 
-    const char *debug_label;  // optional; appears in diagnostics/reports naming this plan
+    const char *debug_label;  // optional; not used
 } hk_plan_config_t;
 
 typedef enum {
@@ -47,6 +41,9 @@ typedef enum {
     HK_COMPENSATION_REQUIRE_REVERSIBLE_PREFIX,
 } hk_compensation_policy_t;
 
+// Hooks that belong together. With require_all_mandatory_prepared, none of them
+// is committed unless every mandatory one could be prepared and its target has
+// not changed since. Lower domain_order commits first.
 typedef struct {
     HK_STRUCT_HEADER;
 
@@ -54,16 +51,14 @@ typedef struct {
     uint32_t domain_order;
 
     bool require_all_mandatory_prepared;
+    // HookKit does not act on these two.
     bool prefer_reversible_before_irreversible;
-
     hk_compensation_policy_t compensation_policy;
 } hk_domain_spec_t;
 
-// All request-owned data (target strings/bytes, stable_hook_id) is
-// deep-copied when the hook is added to the plan -- the caller's buffers
-// need not outlive hk_plan_add_hook. stable_hook_id and target identity are
-// each validated unique within the plan at add time. Chain a target through
-// separately committed plans, never sibling hooks in one plan.
+// hk_plan_add_hook copies everything this points at. It refuses a second hook
+// with the same stable_hook_id or the same target: to hook a target twice, commit
+// two plans one after the other.
 typedef struct {
     HK_STRUCT_HEADER;
 
@@ -86,15 +81,14 @@ typedef struct {
     hk_operation_role_t role;
     hk_domain_t *domain;
 
+    // Within the domain, lower first. commit_after names hooks of this plan and
+    // takes precedence over either order.
     uint32_t commit_order;
-
     const hk_hook_t *const *commit_after;
     size_t commit_after_count;
 } hk_hook_spec_t;
 
-// Only HK_PLAN_DRAFT accepts new domains or hooks. Request objects are
-// meant to be treated as immutable once added -- changing one invalidates
-// prior analysis/preparation rather than mutating in place.
+// Only a draft accepts domains and hooks.
 typedef enum {
     HK_PLAN_DRAFT = 0,
     HK_PLAN_ANALYZED,
@@ -125,23 +119,20 @@ hk_status_t hk_plan_add_hook(
     const hk_hook_spec_t *spec,
     hk_hook_t **out_hook);
 
-// Side-effect-free (docs/3.0/ARCHITECTURE.md invariant #1) -- ordinary heap
-// allocation and read-only inspection only.
+// Reads, and allocates heap memory; nothing else in the process changes. Like the
+// two steps after it, it can also return a report, to be released by the caller.
 hk_status_t hk_plan_analyze(
     hk_plan_t *plan,
     hk_report_t **out_report);
 
-// Never mutates a requested target (invariant #2) -- only request-permitted
-// non-target effects (provider activation, continuation allocation, etc.).
+// Does not touch any target, but may have the effects the requests do not forbid,
+// such as loading a provider or allocating a trampoline.
 hk_status_t hk_plan_prepare(
     hk_plan_t *plan,
     hk_report_t **out_report);
 
-// Revalidates before every write (invariant #3); never falls back to
-// another route after HK_MUTATION_PARTIAL or HK_MUTATION_UNKNOWN
-// (invariant #4). If a mandatory domain member's target or owner changed
-// after preparation, the whole domain is refused before its first write.
-// HK_STATUS_OUT_OF_MEMORY means nothing was written.
+// Checks again before every write that the target is as it was prepared.
+// HK_STATUS_OUT_OF_MEMORY means that nothing was written.
 hk_status_t hk_plan_commit(
     hk_plan_t *plan,
     hk_report_t **out_report);
@@ -152,13 +143,12 @@ hk_status_t hk_hook_copy_result(
     const hk_hook_t *hook,
     hk_hook_result_t *out_result);
 
-// For a request that requires an original, the slot is available as soon as
-// hk_plan_add_hook returns: hand it to the replacement before committing.
-// HookKit fills it before the replacement becomes reachable; until then, and
-// again if the commit changes nothing, it loads NULL. So a non-NULL slot does
-// not mean the hook is installed -- check the hook's result for that. Once a
-// commit may have activated the replacement the slot lives for the rest of the
-// process; otherwise it is freed with its hook.
+// Where the original of a hook that asks for one will be stored. Available as
+// soon as the hook is added, so give it to the replacement before committing:
+// it is filled before the replacement can be called. It loads as NULL until then,
+// and again if the commit changed nothing; a non-NULL original does not prove
+// that the hook is installed. A slot whose replacement may be in use is never
+// freed, any other goes with its hook.
 const hk_original_slot_t *hk_hook_original_slot(const hk_hook_t *hook);
 void *hk_original_slot_load(const hk_original_slot_t *slot);
 

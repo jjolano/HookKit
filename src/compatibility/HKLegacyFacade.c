@@ -1,24 +1,17 @@
-// Canonical facade bridge. One legacy call is one 3.0 runtime/plan lifecycle;
-// a batch is the same lifecycle with N specs.
-
 #include "HKLegacyFacade.h"
-#include "../core/HKPlanInternal.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <stdatomic.h>
+
+#include "../core/HKCompat.h"
 
 static hookkit_status_t map_status(hk_status_t status) {
     switch (status) {
-        case HK_STATUS_INVALID_ARGUMENT:
-            return HK_ERR_INVALID_ARGUMENT;
-        case HK_STATUS_UNAVAILABLE:
-            return HK_ERR_NOT_SUPPORTED;
-        case HK_STATUS_OK:
-            return HK_OK;
-        default:
-            return HK_ERR;
+    case HK_STATUS_OK:               return HK_OK;
+    case HK_STATUS_INVALID_ARGUMENT: return HK_ERR_INVALID_ARGUMENT;
+    case HK_STATUS_UNAVAILABLE:      return HK_ERR_NOT_SUPPORTED;
+    default:                         return HK_ERR;
     }
 }
 
@@ -30,221 +23,109 @@ static hookkit_status_t map_result(const hk_hook_t *hook, void **out_original) {
     if (hk_hook_result_refused_cleanly(&result)) {
         return HK_ERR_NOT_SUPPORTED;
     }
-    switch (result.outcome) {
-        case HK_OUTCOME_ACTIVE:
-            return !out_original || (result.original_available && *out_original)
-                ? HK_OK : HK_ERR;
-        case HK_OUTCOME_FAILED_PARTIAL:
-            return HK_ERR_PARTIAL;
-        case HK_OUTCOME_FAILED_UNKNOWN:
-            return HK_ERR;
-        default:
-            return HK_ERR;
+    if (result.outcome == HK_OUTCOME_FAILED_PARTIAL) {
+        return HK_ERR_PARTIAL;
     }
+    return result.outcome == HK_OUTCOME_ACTIVE &&
+                   (!out_original || (result.original_available && *out_original))
+               ? HK_OK : HK_ERR;
 }
 
-static _Atomic uint64_t hk_legacy_spec_counter = 0;
+static hk_status_t add_operation(hk_plan_t *plan, const hk_legacy_operation_t *operation,
+                                 hk_hook_t **out_hook) {
+    // A plan refuses duplicate ids.
+    static _Atomic uint64_t counter;
+    const bool is_function = operation->selector == NULL;
+    char id[48];
+    snprintf(id, sizeof(id), "legacy-%s-%llu", is_function ? "function" : "objc",
+             (unsigned long long)atomic_fetch_add(&counter, 1) + 1);
 
-static void init_spec(hk_hook_spec_t *spec, const char *stable_id,
-                      hk_target_kind_t kind, void *replacement,
-                      hk_reachability_t reach,
-                      hk_original_requirement_t original) {
-    memset(spec, 0, sizeof(*spec));
-    spec->struct_size = sizeof(*spec);
-    spec->struct_version = HK_ABI_VERSION_3_0;
-    spec->stable_hook_id = stable_id;
-    spec->target_kind = kind;
-    spec->replacement = replacement;
-    spec->required_reach = reach;
-    spec->preferred_reach = reach;
-    spec->original_requirement = original;
-    spec->continuation_policy = HK_CONTINUATION_ANY;
-    spec->availability = HK_AVAILABILITY_REQUIRED_NOW;
-    spec->role = HK_OPERATION_MANDATORY;
-}
-
-// Plans validate stable_hook_id uniqueness, so batched specs need distinct
-// ids; the buffer is caller-owned and must outlive hk_plan_add_hook.
-static void init_spec_id(hk_hook_spec_t *spec, char *id_buf, size_t id_cap,
-                         const char *prefix, hk_target_kind_t kind,
-                         void *replacement, hk_reachability_t reach,
-                         hk_original_requirement_t original) {
-    unsigned long long id = (unsigned long long)atomic_fetch_add_explicit(
-        &hk_legacy_spec_counter, 1, memory_order_relaxed) + 1;
-    snprintf(id_buf, id_cap, "%s-%llu", prefix, id);
-    init_spec(spec, id_buf, kind, replacement, reach, original);
-}
-
-hookkit_status_t hk_legacy_build_objc_spec(void *dispatch_class,
-                                           void *selector,
-                                           void *replacement,
-                                           void **out_original,
-                                           char *id_buf, size_t id_cap,
-                                           hk_hook_spec_t *out_spec) {
-    if (!dispatch_class || !selector || !replacement || !out_spec) {
-        return HK_ERR_INVALID_ARGUMENT;
+    const hk_reachability_t reach =
+        is_function ? HK_REACH_ENTRYPOINT : HK_REACH_OBJC_DISPATCH;
+    hk_hook_spec_t spec = {
+        .struct_size = sizeof(spec),
+        .struct_version = HK_ABI_VERSION_3_0,
+        .stable_hook_id = id,
+        .replacement = operation->replacement,
+        .required_reach = reach,
+        .preferred_reach = reach,
+        .original_requirement =
+            !operation->out_original ? HK_ORIGINAL_NONE
+            : is_function            ? HK_ORIGINAL_CALLABLE_CONTINUATION
+                                     : HK_ORIGINAL_DIRECT_PREDECESSOR,
+        .continuation_policy = HK_CONTINUATION_ANY,
+        .availability = HK_AVAILABILITY_REQUIRED_NOW,
+        .role = HK_OPERATION_MANDATORY,
+    };
+    if (is_function) {
+        spec.target_kind = HK_TARGET_FUNCTION_ADDRESS;
+        spec.target.address = (hk_address_target_t){
+            .struct_size = sizeof(spec.target.address),
+            .struct_version = HK_ABI_VERSION_3_0,
+            .address = (uintptr_t)operation->target,
+        };
+    } else {
+        spec.target_kind = HK_TARGET_OBJC_METHOD;
+        spec.target.objc = (hk_objc_target_t){
+            .struct_size = sizeof(spec.target.objc),
+            .struct_version = HK_ABI_VERSION_3_0,
+            .cls = operation->target,
+            .sel = operation->selector,
+            .method_kind = HK_OBJC_INSTANCE_METHOD,
+            .inheritance_policy = HK_OBJC_ALLOW_INHERITED_OVERRIDE,
+            .availability = HK_AVAILABILITY_REQUIRED_NOW,
+        };
     }
-    init_spec_id(out_spec, id_buf, id_cap, "legacy-objc",
-                 HK_TARGET_OBJC_METHOD, replacement, HK_REACH_OBJC_DISPATCH,
-                 out_original ? HK_ORIGINAL_DIRECT_PREDECESSOR
-                              : HK_ORIGINAL_NONE);
-    out_spec->target.objc.struct_size = sizeof(out_spec->target.objc);
-    out_spec->target.objc.struct_version = HK_ABI_VERSION_3_0;
-    out_spec->target.objc.cls = dispatch_class;
-    out_spec->target.objc.sel = selector;
-    out_spec->target.objc.method_kind = HK_OBJC_INSTANCE_METHOD;
-    out_spec->target.objc.inheritance_policy = HK_OBJC_ALLOW_INHERITED_OVERRIDE;
-    out_spec->target.objc.availability = HK_AVAILABILITY_REQUIRED_NOW;
-    return HK_OK;
-}
-
-hookkit_status_t hk_legacy_build_function_spec(void *function,
-                                               void *replacement,
-                                               void **out_original,
-                                               char *id_buf, size_t id_cap,
-                                               hk_hook_spec_t *out_spec) {
-    if (!function || !replacement || !out_spec) {
-        return HK_ERR_INVALID_ARGUMENT;
+    const hk_status_t status = hk_plan_add_hook(plan, &spec, out_hook);
+    if (status == HK_STATUS_OK) {
+        hk_hook_publish_original_to(*out_hook, operation->out_original);
     }
-    init_spec_id(out_spec, id_buf, id_cap, "legacy-function",
-                 HK_TARGET_FUNCTION_ADDRESS, replacement, HK_REACH_ENTRYPOINT,
-                 out_original ? HK_ORIGINAL_CALLABLE_CONTINUATION
-                              : HK_ORIGINAL_NONE);
-    out_spec->target.address.struct_size = sizeof(out_spec->target.address);
-    out_spec->target.address.struct_version = HK_ABI_VERSION_3_0;
-    out_spec->target.address.address = (uintptr_t)function;
-    return HK_OK;
+    return status;
 }
 
-hookkit_status_t hk_legacy_apply_specs(const hk_hook_spec_t *specs,
-                                       void **const *originals,
-                                       size_t count,
-                                       hookkit_status_t *out_results,
-                                       const char *backend_ids) {
+hookkit_status_t hk_legacy_apply(hk_legacy_operation_t *operations, size_t count,
+                                 const char *backend_ids) {
     if (count == 0) {
         return HK_OK;
     }
-    if (!specs || !out_results) {
-        return HK_ERR_INVALID_ARGUMENT;
-    }
-
     for (size_t i = 0; i < count; i++) {
-        out_results[i] = HK_ERR;
-        if (originals && originals[i]) {
-            *originals[i] = NULL;
+        if (operations[i].out_original) {
+            *operations[i].out_original = NULL;
         }
     }
 
     hk_runtime_t *runtime = NULL;
     hk_plan_t *plan = NULL;
-    hk_report_t *report = NULL;
     hk_hook_t **hooks = calloc(count, sizeof(*hooks));
-    if (!hooks) {
-        return HK_ERR;
+    hk_status_t setup = hooks
+        ? hk_runtime_create_with_backend_override(NULL, backend_ids, &runtime)
+        : HK_STATUS_OUT_OF_MEMORY;
+    if (setup == HK_STATUS_OK) {
+        setup = hk_plan_create(runtime, NULL, &plan);
     }
-
-    hk_runtime_config_t runtime_config;
-    memset(&runtime_config, 0, sizeof(runtime_config));
-    runtime_config.struct_size = sizeof(runtime_config);
-    runtime_config.struct_version = HK_ABI_VERSION_3_0;
-    runtime_config.install_context = HK_INSTALL_CONTEXT_EARLY_PROCESS;
-    hk_status_t runtime_status = hk_runtime_create_with_backend_override(
-        &runtime_config, backend_ids, &runtime);
-    if (runtime_status != HK_STATUS_OK || !runtime) {
-        hookkit_status_t mapped = map_status(runtime_status);
-        free(hooks);
-        for (size_t i = 0; i < count; i++) {
-            out_results[i] = mapped;
-        }
-        return mapped;
-    }
-    if (hk_plan_create(runtime, NULL, &plan) != HK_STATUS_OK || !plan) {
-        hk_runtime_release(runtime);
-        free(hooks);
-        return HK_ERR;
-    }
-
-    size_t added = 0;
     for (size_t i = 0; i < count; i++) {
-        hk_status_t status = hk_plan_add_hook(plan, &specs[i], &hooks[i]);
-        out_results[i] = map_status(status);
-        if (hooks[i]) {
-            // A 2.x replacement reads the caller's cell, not the 3.0 slot, so
-            // commit publishes to that cell before activation (and clears it
-            // again only when nothing was mutated).
-            hooks[i]->legacy_original = originals ? originals[i] : NULL;
-            added++;
-        }
+        operations[i].status = map_status(
+            setup == HK_STATUS_OK ? add_operation(plan, &operations[i], &hooks[i])
+                                  : setup);
     }
-
-    if (added > 0) {
-        if (hk_plan_analyze(plan, &report) == HK_STATUS_OK) {
-            hk_report_release(report);
-            report = NULL;
-            if (hk_plan_prepare(plan, &report) == HK_STATUS_OK) {
-                hk_report_release(report);
-                report = NULL;
-                (void)hk_plan_commit(plan, &report);
-            }
-        }
+    if (setup == HK_STATUS_OK && hk_plan_analyze(plan, NULL) == HK_STATUS_OK &&
+        hk_plan_prepare(plan, NULL) == HK_STATUS_OK) {
+        (void)hk_plan_commit(plan, NULL);
     }
-    hk_report_release(report);
 
     size_t succeeded = 0;
     for (size_t i = 0; i < count; i++) {
-        if (!hooks[i]) {
-            continue;  // hk_plan_add_hook already wrote the per-op status
+        if (setup == HK_STATUS_OK && hooks[i]) {
+            operations[i].status = map_result(hooks[i], operations[i].out_original);
         }
-        out_results[i] = map_result(hooks[i], originals ? originals[i] : NULL);
-        succeeded += out_results[i] == HK_OK;
+        succeeded += operations[i].status == HK_OK;
     }
-
     hk_plan_release(plan);
     hk_runtime_release(runtime);
     free(hooks);
 
     if (count == 1) {
-        return out_results[0];
+        return operations[0].status;
     }
-    if (succeeded == count) {
-        return HK_OK;
-    }
-    return succeeded ? HK_ERR_PARTIAL : HK_ERR;
-}
-
-hookkit_status_t hk_legacy_hook_objc(void *dispatch_class, void *selector,
-                                     void *replacement, void **out_original,
-                                     const char *backend_ids) {
-    if (out_original) {
-        *out_original = NULL;
-    }
-    hk_hook_spec_t spec;
-    char id_buf[48];
-    hookkit_status_t build = hk_legacy_build_objc_spec(
-        dispatch_class, selector, replacement, out_original, id_buf,
-        sizeof(id_buf), &spec);
-    if (build != HK_OK) {
-        return build;
-    }
-    hookkit_status_t result = HK_ERR;
-    void **originals[1] = { out_original };
-    return hk_legacy_apply_specs(&spec, originals, 1, &result, backend_ids);
-}
-
-hookkit_status_t hk_legacy_hook_function(void *function, void *replacement,
-                                         void **out_original,
-                                         const char *backend_ids) {
-    if (out_original) {
-        *out_original = NULL;
-    }
-    hk_hook_spec_t spec;
-    char id_buf[48];
-    hookkit_status_t build = hk_legacy_build_function_spec(
-        function, replacement, out_original, id_buf, sizeof(id_buf), &spec);
-    if (build != HK_OK) {
-        return build;
-    }
-    hookkit_status_t result = HK_ERR;
-    void **originals[1] = { out_original };
-    return hk_legacy_apply_specs(&spec, originals, 1, &result, backend_ids);
+    return succeeded == count ? HK_OK : succeeded ? HK_ERR_PARTIAL : HK_ERR;
 }

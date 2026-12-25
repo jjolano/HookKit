@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Self-check for extract.py's parser. Run directly: python3 test_extract.py
-
-Covers the failure mode this session actually hit once already: a naive
-text match finding directive-looking substrings inside comments. Also
-covers NULL vs identifier prefKey, line-number accuracy, and the
-malformed-row-count error path.
-"""
+"""Self-check for extract.py's parser. Run directly: python3 test_extract.py."""
 
 import os
 import tempfile
@@ -69,14 +63,6 @@ def test_basic_parse():
     assert units[1]["source_line"] == 11, units[1]["source_line"]
 
 
-def test_comment_does_not_leak_into_parse():
-    # The fixture's leading comments mention "kSHDWInstallUnits[]" and
-    # "%hook" specifically to catch a comment-blind matcher -- exactly the
-    # bug this session's grep -l hit for real against DeviceCheck.x.
-    units = parse_install_units_from_text(FIXTURE, source_label="fixture")
-    assert len(units) == 2  # not 0, not confused by the comment mentions
-
-
 def test_target_mapping_reasoned_not_fabricated():
     units = parse_install_units_from_text(FIXTURE, source_label="fixture")
     t0 = unit_to_manifest_target(units[0], "fixture.m")
@@ -106,11 +92,7 @@ void shadowhook_mach(SHDWHookSession* hooks) {
 
 
 def test_reused_variable_resolves_to_nearest_preceding_assignment():
-    # Regression test: mach.x reuses `sym` for 7 consecutive
-    # resolve-then-hook steps. resolve_symbol_variable() used to take the
-    # FIRST assignment anywhere in the function, which resolved every one
-    # of those 7 calls to the same first symbol -- validate.py caught it as
-    # duplicate stable_hook_ids against the real repo.
+    # A reused variable must resolve to its nearest preceding assignment.
     clean = strip_comments_preserve_lines(REUSED_VAR_FIXTURE)
     calls = find_hook_function_calls(clean, 1)
     assert len(calls) == 3, calls

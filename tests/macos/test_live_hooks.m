@@ -2,21 +2,18 @@
 
 #include <assert.h>
 #include <dlfcn.h>
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "../../src/internal/HKPointerAuth.h"
 #include "../../src/engines/HKInlineEngine.h"
 #include "../../src/engines/HKMemoryEngine.h"
 #include "../../src/engines/HKObjCEngine.h"
+#include "../../src/platform/HKPlatformObjC.h"
 #include "../../src/engines/HKRebindEngine.h"
-#include "../../src/resolvers/HKMachO.h"
 #include "../../src/native/hk_native.h"
 
 __attribute__((noinline))
@@ -39,9 +36,9 @@ static void test_inline_hooks(void *targets) {
     hk_inline_plan_t plan;
     uintptr_t target = hk_pac_strip_code((uintptr_t)terminal_target);
     uintptr_t replacement = hk_pac_strip_code((uintptr_t)terminal_replacement);
-    assert(hk_inline_prepare(target, replacement, HK_ORIGINAL_NONE,
-                             NULL, 0, &plan) == HK_INLINE_OK);
-    assert(hk_inline_commit(&plan, native_write, NULL, NULL) ==
+    assert(hk_inline_prepare(target, replacement, NULL, 0, &plan) == HK_INLINE_OK);
+    hk_artifact_sink_t sink = {0};
+    assert(hk_inline_commit(&plan, native_write, NULL, &sink) ==
            HK_MUTATION_COMPLETE);
     assert(terminal_target(1) == 201);
 }
@@ -62,9 +59,9 @@ static void test_memory_hook(void) {
                                sizeof(g_memory_value),
                                bytes(&original, sizeof(original)), no_mask,
                                &plan) == HK_MEMPATCH_OK);
-    assert(hk_mempatch_commit((uintptr_t)&g_memory_value, &plan,
-                              bytes(&replacement, sizeof(replacement)),
-                              native_write, NULL, NULL) ==
+    hk_artifact_sink_t sink = {0};
+    assert(hk_mempatch_commit(&plan, bytes(&replacement, sizeof(replacement)),
+                              native_write, NULL, &sink) ==
            HK_MUTATION_COMPLETE);
     assert(g_memory_value == replacement);
 }
@@ -77,47 +74,6 @@ static void test_memory_hook(void) {
 - (int)value { return 7; }
 @end
 
-static void *live_get_class(void *ctx, const char *name) {
-    (void)ctx;
-    return (void *)objc_getClass(name);
-}
-
-static void *live_get_metaclass(void *ctx, void *cls) {
-    (void)ctx;
-    return (void *)object_getClass((id)cls);
-}
-
-static void *live_get_superclass(void *ctx, void *cls) {
-    (void)ctx;
-    return (void *)class_getSuperclass((Class)cls);
-}
-
-static void *live_register_selector(void *ctx, const char *name) {
-    (void)ctx;
-    return (void *)sel_registerName(name);
-}
-
-static void *live_get_instance_method(void *ctx, void *cls, void *sel) {
-    (void)ctx;
-    return cls ? (void *)class_getInstanceMethod((Class)cls, (SEL)sel) : NULL;
-}
-
-static void *live_method_get_imp(void *ctx, void *method) {
-    (void)ctx;
-    return (void *)method_getImplementation((Method)method);
-}
-
-static const char *live_method_get_types(void *ctx, void *method) {
-    (void)ctx;
-    return method_getTypeEncoding((Method)method);
-}
-
-static void *live_replace_method(void *ctx, void *cls, void *sel,
-                                 void *imp, const char *types) {
-    (void)ctx;
-    return (void *)class_replaceMethod((Class)cls, (SEL)sel, (IMP)imp, types);
-}
-
 static int objc_replacement(id self, SEL selector) {
     (void)self;
     (void)selector;
@@ -125,16 +81,6 @@ static int objc_replacement(id self, SEL selector) {
 }
 
 static void test_objc_hook(void) {
-    hk_objc_runtime_t runtime = {
-        .get_class = live_get_class,
-        .get_metaclass = live_get_metaclass,
-        .get_superclass = live_get_superclass,
-        .register_selector = live_register_selector,
-        .get_instance_method = live_get_instance_method,
-        .method_get_imp = live_method_get_imp,
-        .method_get_types = live_method_get_types,
-        .replace_method = live_replace_method,
-    };
     SEL selector = @selector(value);
     hk_objc_target_t target;
     memset(&target, 0, sizeof(target));
@@ -151,10 +97,11 @@ static void test_objc_hook(void) {
     assert(send_value(probe, selector) == 7);
 
     hk_objc_plan_t plan;
-    assert(hk_objc_prepare(&runtime, &target, &plan) == HK_OBJC_OK);
+    assert(hk_objc_prepare(&hk_platform_objc, &target, &plan) == HK_OBJC_OK);
     void *original = NULL;
-    assert(hk_objc_commit(&runtime, &plan, (void *)objc_replacement,
-                          &original, NULL) == HK_MUTATION_COMPLETE);
+    hk_artifact_sink_t sink = {.original_cell = &original};
+    assert(hk_objc_commit(&hk_platform_objc, &plan, (void *)objc_replacement,
+                          &sink) == HK_MUTATION_COMPLETE);
     assert(original && send_value(probe, selector) == 42);
     assert(((int (*)(id, SEL))original)(probe, selector) == 7);
 
@@ -176,52 +123,26 @@ static hk_mutation_state_t write_pointer(void *ctx, uintptr_t address, uint64_t 
 }
 
 static void test_rebind_hook(void) {
-    uint32_t image_index = UINT32_MAX;
-    const struct mach_header_64 *header = NULL;
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const struct mach_header_64 *candidate =
-            (const struct mach_header_64 *)_dyld_get_image_header(i);
-        if (candidate && candidate->magic == MH_MAGIC_64 &&
-            candidate->filetype == MH_EXECUTE) {
-            image_index = i;
-            header = candidate;
-            break;
-        }
-    }
-    assert(header && image_index != UINT32_MAX);
-
-    intptr_t slide = _dyld_get_image_vmaddr_slide(image_index);
-    size_t commands = sizeof(*header) + header->sizeofcmds;
-    uintptr_t start = 0;
-    uintptr_t end = 0;
-    assert(hk_macho_image_span_for_loaded_image(
-               header, commands, (uintptr_t)slide, &start, &end) == HK_MACHO_OK);
-
-    hk_rebind_target_t target;
-    memset(&target, 0, sizeof(target));
-    target.image_base = header;
-    target.image_size = end - (uintptr_t)header;
-    target.slide = (uintptr_t)slide;
-    target.image_path = _dyld_get_image_name(image_index);
-    target.write = write_pointer;
-
-    hk_rebind_plan_t plan;
-    hk_rebind_status_t status =
-        hk_rebind_prepare(&target, "puts", HK_SYMBOL_NAME_C, &plan);
-    if (status != HK_REBIND_OK) {
-        fprintf(stderr, "rebind prepare failed: %d (%s)\n", status,
-                target.image_path);
-        abort();
-    }
-    assert(plan.count > 0 && plan.originals_agree);
-    g_original_puts = (int (*)(const char *))(uintptr_t)plan.original;
+    hk_image_catalog_t *catalog = hk_image_catalog_create();
+    assert(catalog && hk_image_catalog_populate_from_dyld(catalog, NULL));
+    hk_rebind_engine_ctx_t ctx = {.catalog = catalog, .write = write_pointer};
+    hk_hook_spec_t spec = {0};
+    spec.target.symbol.name = "puts";
+    spec.target.symbol.name_convention = HK_SYMBOL_NAME_C;
+    spec.target.symbol.caller_image_scope.kind = HK_IMAGE_MAIN_EXECUTABLE;
+    spec.original_requirement = HK_ORIGINAL_DIRECT_PREDECESSOR;
+    spec.replacement = (void *)replacement_puts;
+    hk_prepare_diag_t diag = {0};
+    void *prepared = NULL;
+    assert(hk_rebind_engine.prepare(&ctx, &spec, &prepared, &diag) == HK_PREPARE_OK);
+    hk_rebind_plan_t *plan = prepared;
+    assert(plan->count > 0 && plan->originals_agree);
+    g_original_puts = (int (*)(const char *))(uintptr_t)plan->original;
     assert(g_original_puts);
-
-    uint32_t written = 0;
-    assert(hk_rebind_commit(&target, &plan,
-                            (uint64_t)(uintptr_t)replacement_puts,
-                            NULL, &written) == HK_MUTATION_COMPLETE);
-    assert(written == plan.count);
+    hk_artifact_sink_t sink = {0};
+    assert(hk_rebind_engine.commit(&ctx, &spec, prepared, &sink) == HK_MUTATION_COMPLETE);
+    hk_rebind_engine.release(&ctx, prepared);
+    hk_image_catalog_destroy(catalog);
     puts("HookKit macOS rebind probe");
     assert(g_puts_hits == 1);
 }

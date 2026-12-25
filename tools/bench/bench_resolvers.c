@@ -1,28 +1,22 @@
-// bench_resolvers.c — synthetic resolver microbenchmarks (host only)
-// ponytail: reuse existing resolver code, no device.
+// bench_resolvers.c: synthetic host resolver microbenchmarks.
 #include "bench_common.h"
 #include "../../src/resolvers/HKMachO.h"
 #include "../../src/resolvers/HKSymbolTable.h"
-#include "../../src/resolvers/HKSymbolResolve.h"
 #include "../../src/resolvers/HKExportTrie.h"
-#include "../../src/resolvers/HKImportSlots.h"
-#include "../../src/resolvers/HKChainedFixups.h"
 #include "../../src/core/HKImageCatalog.h"
 #include "../../src/resolvers/HKDyldCachePatches.h"
 #include <assert.h>
 #include <string.h>
 #include <stdlib.h>
 
-// ---- tiny synthetic trie: root -> 'a' -> 'ab' terminal ----
 static uint8_t g_trie[] = {
-    // node0: terminal 0, 1 child: edge "a" -> offset 7
-    0x00, 0x01, 0x61, 0x00, 0x07,
-    // node at 7: terminal 0, 1 child: edge "b" (+ "a" prefix already consumed => "ab")
-    0x00, 0x01, 0x62, 0x00, 0x0d,
-    // node at 0x0d: terminal 1 (flags=0, addr 0x10), child 0
-    0x01, 0x00, 0x10, 0x00
+    // node at 0: no terminal, 1 child: edge "a" -> 5
+    0x00, 0x01, 0x61, 0x00, 0x05,
+    // node at 5: no terminal, 1 child: edge "b" -> 10
+    0x00, 0x01, 0x62, 0x00, 0x0a,
+    // node at 10: 2 terminal bytes (flags 0, address 0x10), no children
+    0x02, 0x00, 0x10, 0x00
 };
-// Note: the above encodes "ab" as path a->b. Search for "ab" walks a then b.
 
 static void bench_export_hit(void *ctx) {
     (void)ctx;
@@ -41,7 +35,7 @@ static void bench_symbol_candidates(void *ctx) {
     (void)hk_symbol_build_candidates("mySym", HK_SYMBOL_NAME_C, &c);
 }
 
-// Mach-O header peek on tiny buffer
+// Minimal 64-bit Mach-O header for the parser.
 static uint8_t g_fake_macho[HK_MACHO_HEADER_64_SIZE + 32] = {0};
 static void init_fake_macho(void) {
     // magic 64 + ncmds 0 etc.
@@ -52,30 +46,32 @@ static void init_fake_macho(void) {
     g_fake_macho[12]=0x02;
     // sizeofcmds 0
 }
-static void bench_macho_peek(void *ctx) {
+static void bench_macho_open(void *ctx) {
     (void)ctx;
-    hk_macho_header_t h;
-    (void)hk_macho_peek_header(g_fake_macho, sizeof(g_fake_macho), &h);
+    hk_macho_image_t image;
+    (void)hk_macho_open_loaded(g_fake_macho, 0, &image);
 }
 
 
-static bool visit_noop(void *c, size_t i, const hk_image_entry_t *e){ (void)c;(void)i;(void)e; return true; }
+static bool visit_noop(void *c, const hk_image_entry_t *e){ (void)c;(void)e; return true; }
 static void bench_catalog_100(void *ctx){
     hk_image_catalog_t *cat = ctx;
     hk_image_selector_t sel; memset(&sel,0,sizeof(sel));
     sel.struct_size=sizeof(sel); sel.struct_version=HK_ABI_VERSION_3_0;
     sel.kind=HK_IMAGE_ANY_LOADED;
-    (void)hk_image_catalog_match(cat,&sel,visit_noop,NULL);
+    hk_image_catalog_match(cat,&sel,visit_noop,NULL);
 }
 static hk_image_catalog_t *make_catalog(int n){
     hk_image_catalog_t *c = hk_image_catalog_create();
+    hk_image_entry_t *live = calloc((size_t)n, sizeof(*live));
+    char (*paths)[32] = calloc((size_t)n, sizeof(*paths));
     for(int i=0;i<n;i++){
-        hk_image_entry_t e; memset(&e,0,sizeof(e));
-        char path[32]; snprintf(path,sizeof(path),"/a/b/%d.dylib",i);
-        e.path = path;
-        e.header = (void*)(uintptr_t)(0x1000 + i*0x1000);
-        hk_image_catalog_add_entry(c, &e);
+        snprintf(paths[i],sizeof(paths[i]),"/a/b/%d.dylib",i);
+        live[i] = (hk_image_entry_t){.path=paths[i], .header=(void*)(uintptr_t)(0x1000 + i*0x1000)};
     }
+    assert(c && hk_image_catalog_reconcile(c, live, (size_t)n, NULL));
+    free(live);
+    free(paths);
     return c;
 }
 
@@ -198,134 +194,60 @@ static uint8_t *make_patch_cache(void) {
 }
 
 typedef struct { size_t count; uintptr_t address; } cache_result_t;
-static bool cache_collect(void *ctx, const hk_cache_patch_site_t *site) {
+static void cache_collect(void *ctx, const hk_import_use_t *use) {
     cache_result_t *result = ctx;
     result->count++;
-    result->address = site->address;
-    assert(!site->schema.authenticated && !site->weak_import &&
-           !site->shared_got && site->addend == 0);
-    return true;
+    result->address = use->address;
+    assert(!use->schema.authenticated && !use->weak_import && use->addend == 0);
 }
-static hk_cache_patch_target_t cache_target(uint8_t *b, unsigned importer) {
+// One importer's preparation: open its image, then query the cache.
+static void resolve_one(uint8_t *b, unsigned importer, const char *name, bool is_live,
+                        size_t count, size_t location) {
     size_t header = CACHE_HEADERS + (size_t)importer * 0x400;
-    // Synthetic ranges are caller-supplied, so immutable_metadata stays false:
-    // only HKRebindEngine opts a live shared-cache range into the metadata index.
+    hk_macho_image_t image;
+    hk_symbol_candidates_t candidates;
+    cache_result_t result = {0};
+    if (hk_macho_open_loaded(b + header, (uintptr_t)b - (uintptr_t)CACHE_UNSLID,
+                             &image) != HK_MACHO_OK ||
+        !hk_symbol_build_candidates(name, HK_SYMBOL_NAME_C, &candidates)) {
+        abort();
+    }
     hk_cache_patch_target_t target = {
-        .cache_base = b, .cache_size = CACHE_BYTES,
-        .image_header = b + header,
-        .image_header_size = HK_MACHO_HEADER_64_SIZE + HK_SEGMENT_COMMAND_64_SIZE,
-        .image_slide = (uintptr_t)b - (uintptr_t)CACHE_UNSLID,
+        .cache_base = b, .cache_size = CACHE_BYTES, .is_live = is_live,
+        .image = &image,
         .image_path = (char *)b + 0x11000 + importer * 64,
     };
-    return target;
+    hk_cache_patch_status_t status = hk_dyld_cache_iterate_symbol_uses(
+        &target, &candidates, cache_collect, &result);
+    assert(status == HK_CACHE_PATCH_OK);
+    assert(result.count == count &&
+           (count == 0 || result.address == (uintptr_t)b + header + location));
+    (void)status; (void)count; (void)location;
 }
-static void bench_cache_traversal(uint8_t *b, bool cached) {
-    hk_cache_patch_lookup_t *lookup = cached
-        ? hk_cache_patch_lookup_create("bench_target", HK_SYMBOL_NAME_C) : NULL;
-    assert(!cached || lookup);
+static void bench_cache_traversal(uint8_t *b, bool is_live) {
     for (unsigned i = 0; i < CACHE_IMPORTERS; i++) {
-        size_t header = CACHE_HEADERS + i * 0x400;
-        hk_cache_patch_target_t target = cache_target(b, i);
-        cache_result_t result = {0};
-        hk_cache_patch_status_t status = cached
-            ? hk_dyld_cache_iterate_symbol_uses_with_lookup(&target, "bench_target",
-                HK_SYMBOL_NAME_C, cache_collect, &result, lookup)
-            : hk_dyld_cache_iterate_symbol_uses(&target, "bench_target",
-                HK_SYMBOL_NAME_C, cache_collect, &result);
-        assert(status == HK_CACHE_PATCH_OK);
-        assert(result.count == 1 && result.address == (uintptr_t)b + header + 0x200);
+        resolve_one(b, i, "bench_target", is_live, 1, 0x200);
     }
-    hk_cache_patch_lookup_destroy(lookup);
 }
-static void bench_cache_uncached(void *ctx) { bench_cache_traversal(ctx, false); }
+static void bench_cache_per_call(void *ctx) { bench_cache_traversal(ctx, false); }
 static void bench_cache_lookup(void *ctx) { bench_cache_traversal(ctx, true); }
-
-// ---- multi-symbol preparation: per-symbol lookup vs immutable metadata index
-// A sample resolves CACHE_SYMBOLS symbols across CACHE_IMPORTERS importers, one
-// symbol-scoped lookup per symbol (the production shape). The `scan` variant
-// leaves immutable_metadata false and pays one full metadata scan per symbol;
-// the `index` variant opts in and reuses the process-lifetime index, whose
-// build lands in warmup.
-typedef struct {
-    hk_cache_patch_status_t status[CACHE_SYMBOLS][CACHE_IMPORTERS];
-    size_t count[CACHE_SYMBOLS][CACHE_IMPORTERS];
-    uintptr_t address[CACHE_SYMBOLS][CACHE_IMPORTERS];
-} resolve_matrix_t;
-
-static resolve_matrix_t g_scan_results, g_index_results;
 
 typedef struct {
     uint8_t *cache;
     unsigned present_symbols;
-    bool immutable_metadata;
-    resolve_matrix_t *results;
 } resolve_bench_t;
-
-static void resolve_symbols(uint8_t *b, bool immutable_metadata,
-                            unsigned present_symbols, resolve_matrix_t *out) {
-    for (unsigned k = 0; k < CACHE_SYMBOLS; k++) {
-        char name[32];
-        snprintf(name, sizeof(name),
-                 k < present_symbols ? "bench_sym_%02u" : "bench_gone_%02u", k);
-        hk_cache_patch_lookup_t *lookup =
-            hk_cache_patch_lookup_create(name, HK_SYMBOL_NAME_C);
-        assert(lookup);
-        for (unsigned i = 0; i < CACHE_IMPORTERS; i++) {
-            hk_cache_patch_target_t target = cache_target(b, i);
-            target.immutable_metadata = immutable_metadata;
-            cache_result_t result = {0};
-            out->status[k][i] = hk_dyld_cache_iterate_symbol_uses_with_lookup(
-                &target, name, HK_SYMBOL_NAME_C, cache_collect, &result, lookup);
-            out->count[k][i] = result.count;
-            out->address[k][i] = result.address;
-        }
-        hk_cache_patch_lookup_destroy(lookup);
-    }
-}
 
 static void bench_resolve_symbols(void *ctx) {
     const resolve_bench_t *bench = ctx;
-    resolve_symbols(bench->cache, bench->immutable_metadata,
-                    bench->present_symbols, bench->results);
-}
-
-static void verify_matrix(uint8_t *b, const resolve_matrix_t *m,
-                          unsigned present_symbols) {
     for (unsigned k = 0; k < CACHE_SYMBOLS; k++) {
+        const bool present = k < bench->present_symbols;
+        char name[32];
+        snprintf(name, sizeof(name), present ? "bench_sym_%02u" : "bench_gone_%02u", k);
         for (unsigned i = 0; i < CACHE_IMPORTERS; i++) {
-            size_t header = CACHE_HEADERS + (size_t)i * 0x400;
-            if (k < present_symbols) {
-                assert(m->status[k][i] == HK_CACHE_PATCH_OK);
-                assert(m->count[k][i] == 1);
-                assert(m->address[k][i] == (uintptr_t)b + header +
-                       CACHE_SYMBOL_LOCATION_BASE + k * CACHE_SYMBOL_LOCATION_STRIDE);
-            } else {
-                assert(m->status[k][i] == HK_CACHE_PATCH_NOT_FOUND);
-                assert(m->count[k][i] == 0);
-            }
+            resolve_one(bench->cache, i, name, true, present,
+                        CACHE_SYMBOL_LOCATION_BASE + k * CACHE_SYMBOL_LOCATION_STRIDE);
         }
     }
-}
-
-// The indexed path must emit exactly what the per-symbol scan emits.
-static void assert_matching_results(const resolve_matrix_t *scan,
-                                    const resolve_matrix_t *index) {
-    for (unsigned k = 0; k < CACHE_SYMBOLS; k++) {
-        for (unsigned i = 0; i < CACHE_IMPORTERS; i++) {
-            assert(scan->status[k][i] == index->status[k][i]);
-            assert(scan->count[k][i] == index->count[k][i]);
-            assert(scan->address[k][i] == index->address[k][i]);
-        }
-    }
-}
-
-// Fails on any result/count mismatch between the two paths, or between either
-// path and the layout make_patch_cache() wrote.
-static void check_scenario(uint8_t *b, unsigned present_symbols) {
-    resolve_symbols(b, false, present_symbols, &g_scan_results);
-    resolve_symbols(b, true, present_symbols, &g_index_results);
-    assert_matching_results(&g_scan_results, &g_index_results);
-    verify_matrix(b, &g_scan_results, present_symbols);
 }
 
 int main(int argc, char **argv){
@@ -336,55 +258,36 @@ int main(int argc, char **argv){
         if(strcmp(argv[i],"--warmup")==0 && i+1<argc) warmup=(size_t)atoi(argv[++i]);
     }
     init_fake_macho();
+    hk_export_symbol_t found;
+    assert(hk_export_trie_find(g_trie, sizeof(g_trie), "ab", &found) == HK_EXPORT_OK);
     hk_image_catalog_t *cat100 = make_catalog(100);
     hk_image_catalog_t *cat1000 = make_catalog(1000);
 
     hk_bench_run("export_trie_hit", bench_export_hit, NULL, warmup, iters, 1);
     hk_bench_run("export_trie_miss", bench_export_miss, NULL, warmup, iters, 1);
     hk_bench_run("symbol_candidates", bench_symbol_candidates, NULL, warmup, iters, 1);
-    hk_bench_run("macho_peek", bench_macho_peek, NULL, warmup, iters, 1);
+    hk_bench_run("macho_open", bench_macho_open, NULL, warmup, iters, 1);
     hk_bench_run("catalog_match_100", bench_catalog_100, cat100, warmup, iters, 1);
-    hk_bench_run("catalog_match_1000", bench_catalog_100, cat1000, warmup, iters/10, 1);
+    hk_bench_run("catalog_match_1000", bench_catalog_100, cat1000, warmup, (iters+9)/10, 1);
 
     uint8_t *cache = make_patch_cache();
     size_t cache_iters = iters < 30 ? iters : 30;
     size_t cache_warmup = warmup < 2 ? warmup : 2;
-    hk_bench_run("cache_64_importers_uncached", bench_cache_uncached, cache,
+    // A cache that is not live is indexed on every call; the live one once.
+    hk_bench_run("cache_64_importers_per_call", bench_cache_per_call, cache,
                  cache_warmup, cache_iters, 1);
-    hk_bench_run("cache_64_importers_lookup", bench_cache_lookup, cache,
+    hk_bench_run("cache_64_importers_index", bench_cache_lookup, cache,
                  cache_warmup, cache_iters, 1);
 
-    // Two opt-in scenarios over the same cache: fully populated (32 symbols)
-    // and missing-heavy (8 of the 32 queried names exist). Labels are stable;
-    // medians are ns per (symbol, importer) preparation, so
-    // speedup = scan median / index median for the same scenario.
+    // Live index, medians in ns per (symbol, importer) preparation: every
+    // queried name present, and only 8 of the 32.
     int multi_ops = CACHE_SYMBOLS * CACHE_IMPORTERS;
-    static const struct { const char *label; unsigned present; } multi_scenarios[] = {
-        {"cache_32sym_64imp", CACHE_SYMBOLS},
-        {"cache_32sym_64imp_missheavy", CACHE_PRESENT_SYMBOLS},
-    };
-    for (size_t s = 0; s < sizeof(multi_scenarios) / sizeof(multi_scenarios[0]); s++) {
-        unsigned present = multi_scenarios[s].present;
-        printf("# %s: %d preparations/sample, %u of %d symbols present\n",
-               multi_scenarios[s].label, multi_ops, present, (int)CACHE_SYMBOLS);
-        check_scenario(cache, present);
-        resolve_bench_t bench = {
-            .cache = cache, .present_symbols = present, .results = &g_scan_results,
-        };
-        char label[64];
-        snprintf(label, sizeof(label), "%s_scan", multi_scenarios[s].label);
-        hk_bench_run(label, bench_resolve_symbols, &bench, cache_warmup, cache_iters,
-                     multi_ops);
-        bench.immutable_metadata = true;
-        bench.results = &g_index_results;
-        snprintf(label, sizeof(label), "%s_index", multi_scenarios[s].label);
-        hk_bench_run(label, bench_resolve_symbols, &bench, cache_warmup, cache_iters,
-                     multi_ops);
-        // Timed runs must emit exactly what the verified runs emitted, without
-        // re-running resolve_symbols and clobbering the timed matrices.
-        assert_matching_results(&g_scan_results, &g_index_results);
-        verify_matrix(cache, &g_scan_results, present);
-    }
+    resolve_bench_t all = { .cache = cache, .present_symbols = CACHE_SYMBOLS };
+    resolve_bench_t missing = { .cache = cache, .present_symbols = CACHE_PRESENT_SYMBOLS };
+    hk_bench_run("cache_32sym_64imp_index", bench_resolve_symbols, &all,
+                 cache_warmup, cache_iters, multi_ops);
+    hk_bench_run("cache_32sym_64imp_missheavy_index", bench_resolve_symbols, &missing,
+                 cache_warmup, cache_iters, multi_ops);
     free(cache);
 
     hk_image_catalog_destroy(cat100);

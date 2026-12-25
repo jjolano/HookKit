@@ -1,9 +1,3 @@
-// HookKit 3.0 -- original/continuation policy, reachability, effects,
-// constraints, outcome/mutation state, and the per-hook result struct.
-// See docs/3.0/PUBLIC_C_ABI.md and docs/3.0/REACHABILITY_VECTOR.md
-// (pending) for the honesty rules governing achieved_reach/effects, not
-// just their bit layout.
-
 #ifndef HOOKKIT_RESULTS_H
 #define HOOKKIT_RESULTS_H
 
@@ -16,7 +10,7 @@
 extern "C" {
 #endif
 
-// ---- Original requirement and continuation policy (request-side) ------
+// ---- What a request asks of its original ----
 
 typedef enum {
     HK_ORIGINAL_NONE = 0,
@@ -24,17 +18,15 @@ typedef enum {
     HK_ORIGINAL_CALLABLE_CONTINUATION,
 } hk_original_requirement_t;
 
+// FORBIDDEN contradicts HK_ORIGINAL_CALLABLE_CONTINUATION; hk_plan_add_hook
+// refuses the two together.
 typedef enum {
     HK_CONTINUATION_ANY = 0,
     HK_CONTINUATION_NO_DYNAMIC_EXECUTABLE_MEMORY,
     HK_CONTINUATION_FORBIDDEN,
 } hk_continuation_policy_t;
 
-// HK_ORIGINAL_CALLABLE_CONTINUATION + HK_CONTINUATION_FORBIDDEN is
-// contradictory and must be rejected by hk_plan_add_hook before analysis
-// runs -- see docs/3.0/ORIGINAL_AND_CONTINUATION_MODEL.md (pending).
-
-// ---- Continuation kind and mapping kind (result-side) ------------------
+// ---- How the original of a hook can be called ----
 
 typedef enum {
     HK_CONTINUATION_KIND_NONE = 0,
@@ -56,12 +48,7 @@ typedef enum {
     HK_MAPPING_UNKNOWN,
 } hk_mapping_kind_t;
 
-// Every prepared or active function-entry hook returns one of these. A
-// strict terminal-inline success (docs/3.0/TERMINAL_INLINE.md, pending
-// Milestone 7) must report kind=NONE, address=0, mapping_id={0,0},
-// executable_memory_allocated=false, relocated_instruction_count=0,
-// jump_back_destination=0 -- enforced by the terminal-inline engine
-// contract, not by this struct's shape.
+// For a hook without a continuation, `kind` is NONE and the rest is zero.
 typedef struct {
     HK_STRUCT_HEADER;
 
@@ -85,15 +72,10 @@ typedef struct {
     bool fully_inspected;
 } hk_continuation_info_t;
 
-// ---- Reachability capability vector -------------------------------------
+// ---- Reach ----
 //
-// required_reach/preferred_reach on a request; achieved_reach/
-// unmet_preferred_reach on a result. All required bits must be achieved,
-// no exceptions. What may never be claimed (never entrypoint/saved-pointer
-// reach from import rebinding, never future-image reach without an active
-// future-image mechanism, never exact-image-scope when the engine mutates
-// a broader set) is enforced by the engine contract and router, not by
-// this typedef -- see docs/3.0/REACHABILITY_VECTOR.md (pending).
+// Which callers end up in the replacement. A request with a required bit that no
+// engine can achieve has no route.
 
 typedef uint64_t hk_reachability_t;
 
@@ -112,15 +94,10 @@ enum {
     HK_REACH_EXACT_MEMORY          = 1ull << 11,
 };
 
-// ---- Process effects and request constraints ----------------------------
+// ---- Effects on the process, and forbidding them ----
 //
-// Every operation reports 4 masks: declared_prepare_effects,
-// observed_prepare_effects, declared_commit_effects,
-// observed_commit_effects (all on hk_hook_result_t below). An observed
-// effect outside the declared upper bound is an engine contract violation
-// and fails the operation -- this is what makes the analysis/preparation
-// purity rules (docs/3.0/ARCHITECTURE.md, invariants #1-#2) mechanically
-// enforceable rather than just documented.
+// An engine declares the effects a step may have. Observing any other fails the
+// hook.
 
 typedef uint64_t hk_effects_t;
 
@@ -145,6 +122,9 @@ enum {
     HK_EFFECT_UNKNOWN_PROCESS_MUTATION   = 1ull << 63,
 };
 
+// HK_FORBID_LATE_IMAGE_CALLBACK has nothing to forbid, and
+// HK_FORBID_UNKNOWN_PREPARATION_EFFECTS is not enforced: use
+// HK_FORBID_UNKNOWN_COMMIT_EFFECTS, which covers both steps.
 typedef uint64_t hk_constraints_t;
 
 enum {
@@ -167,7 +147,7 @@ enum {
     HK_FORBID_UNKNOWN_COMMIT_EFFECTS      = 1ull << 13,
 };
 
-// ---- Outcome and mutation state ------------------------------------------
+// ---- What became of a hook ----
 
 typedef enum {
     HK_OUTCOME_UNANALYZED = 0,
@@ -186,19 +166,14 @@ typedef enum {
     HK_OUTCOME_INVALIDATED,
 } hk_outcome_t;
 
-// A route may fall back to another candidate only after HK_MUTATION_NONE.
-// Never after PARTIAL or UNKNOWN -- docs/3.0/ARCHITECTURE.md invariant #4.
+// Whether the target was written. Only after NONE is it safe to try again, or to
+// try another way.
 typedef enum {
     HK_MUTATION_NONE = 0,
     HK_MUTATION_COMPLETE,
     HK_MUTATION_PARTIAL,
     HK_MUTATION_UNKNOWN,
 } hk_mutation_state_t;
-
-// ---- Hook result ----------------------------------------------------------
-//
-// Never an aggregate-only result: every hook in a plan gets its own one of
-// these, even inside a batch (docs/3.0/ARCHITECTURE.md's non-negotiables).
 
 typedef struct {
     HK_STRUCT_HEADER;
@@ -240,11 +215,7 @@ typedef struct {
     size_t artifact_count;
 } hk_hook_result_t;
 
-// Clean-refusal predicate for retry correctness. Only retry another route
-// when this returns true — i.e. no mutation occurred and the failure is
-// NO_ROUTE or FAILED_SAFE. PARTIAL/UNKNOWN are terminal. Matches
-// README.md:Backend routing and ARCHITECTURE.md invariant #4.
-// ponytail: static inline, no ABI addition; doc retry pattern inline
+// Whether the hook failed in a way that allows trying another backend.
 static inline bool hk_hook_result_refused_cleanly(const hk_hook_result_t *r) {
     return r && r->mutation == HK_MUTATION_NONE &&
            (r->outcome == HK_OUTCOME_NO_ROUTE || r->outcome == HK_OUTCOME_FAILED_SAFE);

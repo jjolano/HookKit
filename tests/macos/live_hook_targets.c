@@ -13,16 +13,8 @@ int hk_live_terminal_target(int value) {
 }
 
 // Separate target for the relocating engine: its entry patch displaces the
-// prologue into a trampoline, so sharing the terminal target would leave the
-// two tests patching over each other. Deliberately LONG and branch-free:
-// the relocating engine's safety scales with prologue length (a terminator
-// or unrelocatable form anywhere in the patch window is fatal), so a stubby
-// 5-instruction body leaves zero margin -- one load-bearing prologue
-// instruction the relocator refuses (auth, literal, system) and prepare
-// fails. Sixteen volatile adds give the window real content while staying
-// in the verbatim-copy class the relocator never refuses. Distinct
-// constants defeat identical-code folding; the test asserts the computed
-// baseline, not a magic number, so a future fold reads as a value mismatch.
+// prologue into a trampoline. The branch-free adds keep the patch window in
+// the verbatim-copy class the relocator never refuses.
 __attribute__((visibility("default"), noinline))
 int hk_live_reloc_target(int value) {
     volatile int result = value;

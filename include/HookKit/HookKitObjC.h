@@ -1,20 +1,5 @@
-// Typed Objective-C convenience over HookKitTargets.h.
-//
-// `hk_objc_target_t` carries `cls` and `sel` as `void *` on purpose:
-// HookKitTargets.h must stay importable from plain C, and typing those fields
-// as `Class`/`SEL` would drag `<objc/runtime.h>` into every translation unit
-// that touches any target kind. This header is where the typed spelling
-// belongs, and it is a SEPARATE header for exactly that reason -- including it
-// is an opt-in that says "this file already speaks Objective-C".
-//
-// Deliberately NOT included by HookKit.h. The umbrella stays C-only; a C
-// caller that includes it must not acquire an ObjC dependency it never asked
-// for. Import this one directly from a .m/.mm.
-//
-// Everything here is `static inline` and allocates nothing: these are
-// constructors that fill a target struct, not a parallel API. There is no
-// behavior to get wrong, which is the point -- the value is that the compiler
-// checks the Class/SEL types instead of a `void *` accepting anything.
+// Builds Objective-C targets from real Class and SEL values. HookKit.h does not
+// include this: import it where you use it.
 
 #ifndef HOOKKIT_OBJC_H
 #define HOOKKIT_OBJC_H
@@ -35,15 +20,8 @@
 extern "C" {
 #endif
 
-// A target naming the class and selector by POINTER. Use when the caller
-// already holds them -- it reaches a class the name would not (an unregistered
-// or renamed one), and skips a lookup.
-//
-// Defaults chosen to match the enums' zero values, so a caller who wants them
-// need set nothing: HK_OBJC_LOCAL_METHOD_ONLY and HK_AVAILABILITY_REQUIRED_NOW.
-// Both are the conservative choice -- refuse rather than widen the blast
-// radius to an inherited method, and fail now rather than silently defer.
-// Assign over the returned struct's fields to change either.
+// Both constructors choose the strict policies: only a method the class itself
+// implements, and it has to exist now. Change the fields for anything else.
 static inline hk_objc_target_t hk_objc_target_make(Class cls, SEL sel,
                                                    hk_objc_method_kind_t kind) {
     hk_objc_target_t t;
@@ -66,12 +44,8 @@ static inline hk_objc_target_t hk_objc_target_make(Class cls, SEL sel,
     return t;
 }
 
-// A target naming the class and selector by STRING. Use when the class may not
-// be loaded yet, or when the caller does not want to force a lookup at request
-// time. Resolution happens during preparation, not here.
-//
-// The strings are borrowed, not copied -- this constructor allocates nothing.
-// They must outlive the call to hk_plan_add_hook, which deep-copies them.
+// For a class that may not be loaded yet: looked up during preparation. The
+// strings must last until the target has been added to a plan.
 static inline hk_objc_target_t hk_objc_target_make_named(const char *class_name,
                                                          const char *selector_name,
                                                          hk_objc_method_kind_t kind) {
@@ -87,10 +61,6 @@ static inline hk_objc_target_t hk_objc_target_make_named(const char *class_name,
     return t;
 }
 
-// `-[cls sel]` and `+[cls sel]`, spelled the way they are written in source.
-// The method kind is never inferred from anything -- an instance and a class
-// method can share a selector, and guessing which was meant is exactly the
-// kind of hidden decision the target design forbids.
 static inline hk_objc_target_t hk_objc_instance_method(Class cls, SEL sel) {
     return hk_objc_target_make(cls, sel, HK_OBJC_INSTANCE_METHOD);
 }
@@ -98,24 +68,13 @@ static inline hk_objc_target_t hk_objc_class_method(Class cls, SEL sel) {
     return hk_objc_target_make(cls, sel, HK_OBJC_CLASS_METHOD);
 }
 
-// Opt-in to inherited-method hooking. Default is HK_OBJC_LOCAL_METHOD_ONLY
-// (safe — refuse rather than widen). Call this only when blast radius is
-// intended; see docs/MIGRATION.md. Logos `%hook` uses it only when the method
-// carries __attribute__((annotate("hookkit:allow_inherited"))) AND
-// %config hook_inheritance=allow_inherited is set.
-// ponytail: one-line setter, no new struct field, no ABI change
+// Lets an inherited method be hooked, by adding an override to the class. Logos
+// code gets this from %config hook_inheritance=allow_inherited together with
+// __attribute__((annotate("hookkit:allow_inherited"))) on the method.
 static inline void hk_objc_target_allow_inherited(hk_objc_target_t *t) {
     if (t) t->inheritance_policy = HK_OBJC_ALLOW_INHERITED_OVERRIDE;
 }
 
-// Fills a hook spec's ObjC target in one step, since a caller almost always
-// wants the spec rather than a bare target. Sets target_kind for the caller --
-// a spec whose target_kind disagrees with the union member that was filled is
-// a silent misroute, and this is the one place that can be prevented rather
-// than documented.
-//
-// `replacement` is the new implementation. `stable_hook_id` is borrowed, same
-// as the name strings above.
 static inline void hk_objc_spec_init(hk_hook_spec_t *out_spec,
                                      const char *stable_hook_id,
                                      hk_objc_target_t target,
@@ -131,23 +90,14 @@ static inline void hk_objc_spec_init(hk_hook_spec_t *out_spec,
     out_spec->target.objc = target;
     out_spec->replacement = replacement;
     out_spec->required_reach = HK_REACH_OBJC_DISPATCH;
-    // The target's own availability is the one that governs resolution; the
-    // spec-level field mirrors it so the two cannot disagree by omission.
     out_spec->availability = target.availability;
     out_spec->role = HK_OPERATION_MANDATORY;
 }
 
-// Entrypoint variant: resolves the method to its current IMP and hooks that
-// implementation's entry. This covers direct calls that bypass objc_msgSend,
-// at the cost of affecting every selector/class sharing the same IMP. The
-// objc-entry engines claim ENTRYPOINT only -- method metadata and dispatch
-// lookup are unchanged -- so this routes them; the default hk_objc_spec_init
-// still routes the metadata-only engine.
-//
-// Entry mode refuses inherited methods even when the target says
-// ALLOW_INHERITED_OVERRIDE: that policy means "add an override here" for the
-// dispatch engine, while an entry patch would mutate the ancestor's shared
-// IMP for every subclass. Target the ancestor explicitly if that is intended.
+// Hooks the implementation instead of the method, which also covers calls that do
+// not go through objc_msgSend, but affects every method sharing the
+// implementation. Inherited methods are always refused, since the ancestor's other
+// subclasses would be hooked too: target the ancestor if that is what you want.
 static inline void hk_objc_spec_init_entrypoint(hk_hook_spec_t *out_spec,
                                                 const char *stable_hook_id,
                                                 hk_objc_target_t target,

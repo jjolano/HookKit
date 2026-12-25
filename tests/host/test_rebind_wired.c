@@ -1,499 +1,204 @@
-// End-to-end: the Milestone 4 plan lifecycle driving the real Milestone 6
-// rebind engine through its runtime adapter (HKRebindVtable.h), against a
-// synthetic image with a buffer-backed writer. This is the join the whole
-// stack was built toward -- analyze/prepare/commit on a real plan, real
-// resolvers finding real slots, real writes, and real artifacts in the report.
-// Nothing here is a fake engine.
-
 #include <assert.h>
-#include "domain_recheck.h"
-#include "test_harness.h"
-#include "test_fixtures.h"
-#include "rebind_fixture.h"
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "domain_recheck.h"
+#include "test_harness.h"
+#include "rebind_fixture.h"
+#include "../../src/engines/HKRebindEngine.h"
 
-#include "../../src/core/HKPlanInternal.h"
-#include "../../src/core/HKOwnership.h"
-#include "../../src/core/HKReportInternal.h"
-#include "../../src/core/HKRuntimeInternal.h"
-#include "../../src/engines/HKRebindVtable.h"
-#include "../../src/engines/HKEngineScope.h"
-
-// Same loaded-layout image as test_rebind_engine.c: __got with two slots both
-// binding "_malloc", tables in __LINKEDIT at translated offsets.
-#define REPLACEMENT 0xBBBB2222ull
+#define REPLACEMENT UINT64_C(0xBBBB2222)
 
 static hk_mutation_state_t buffer_write(void *ctx, uintptr_t address, uint64_t value) {
-    // A test may pass its hook's slot, which must be filled before the store.
-    if (ctx) {
-        assert(hk_original_slot_load(ctx) == (void *)(uintptr_t)ORIGINAL);
-    }
+    if (ctx) assert(hk_original_slot_load(ctx) == (void *)(uintptr_t)ORIGINAL);
     memcpy((void *)address, &value, sizeof(value));
     return HK_MUTATION_COMPLETE;
 }
 
 static uint64_t slot(const uint8_t *img, size_t off) {
-    uint64_t v; memcpy(&v, img + off, sizeof(v)); return v;
+    uint64_t value;
+    memcpy(&value, img + off, sizeof(value));
+    return value;
 }
 
-static hk_hook_spec_t symbol_spec(const char *id, const char *symbol, void *replacement) {
-    hk_hook_spec_t spec;
-    memset(&spec, 0, sizeof(spec));
-    spec.struct_size = sizeof(spec);
-    spec.struct_version = HK_ABI_VERSION_3_0;
-    spec.stable_hook_id = id;
-    spec.target_kind = HK_TARGET_FUNCTION_SYMBOL;
-    spec.target.symbol.name = symbol;
-    spec.target.symbol.name_convention = HK_SYMBOL_NAME_C;
-    spec.replacement = replacement;
-    spec.required_reach = HK_REACH_EXISTING_IMPORTS;
-    spec.original_requirement = HK_ORIGINAL_NONE;
-    spec.continuation_policy = HK_CONTINUATION_ANY;
-    spec.availability = HK_AVAILABILITY_REQUIRED_NOW;
-    spec.role = HK_OPERATION_MANDATORY;
+static hk_hook_spec_t symbol_spec(const char *id, const char *symbol) {
+    hk_hook_spec_t spec = test_symbol_spec(id, symbol);
+    spec.replacement = (void *)(uintptr_t)REPLACEMENT;
     return spec;
 }
 
-// The engine context is an ordinary caller-owned struct now -- no file-scoped
-// environment, so each test owns its own.
-static hk_rebind_engine_ctx_t engine_ctx_for(uint8_t *img) {
-    hk_rebind_engine_ctx_t c;
-    memset(&c, 0, sizeof(c));  // a later field must default to "not supplied", not to stack garbage
-    c.image_base = img;
-    c.image_size = IMG_SIZE;
-    c.slide = (uintptr_t)img - (uintptr_t)V_BASE;
-    c.write = buffer_write;
-    c.write_ctx = NULL;
-    return c;
+static void add_image(hk_image_catalog_t *catalog, uint8_t *image, const char *path) {
+    hk_image_entry_t entry = { .header = image, .path = path,
+                               .slide = (uintptr_t)image - V_BASE };
+    test_catalog_add(catalog, &entry);
 }
 
-static hk_rebind_engine_ctx_t engine_ctx_for_catalog(const hk_image_catalog_t *catalog) {
-    hk_rebind_engine_ctx_t c;
-    memset(&c, 0, sizeof(c));
-    c.write = buffer_write;
-    c.catalog = catalog;
-    return c;
-}
-
-// ---- tests --------------------------------------------------------------
-
-static void test_full_lifecycle_rebinds_and_reports(void) {
-    uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
+static void test_full_lifecycle(void) {
+    uint8_t *img = aligned_alloc(64, IMG_SIZE);
     assert(img);
     hk_test_build_rebind_image(img);
-
-    hk_rebind_engine_ctx_t ectx = engine_ctx_for(img);
-    hk_runtime_t *rt = NULL;
-    hk_plan_t *plan = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), &ectx));
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-
-    hk_hook_spec_t spec = symbol_spec("hook.malloc", "malloc", (void *)(uintptr_t)REPLACEMENT);
+    hk_image_catalog_t *catalog = hk_image_catalog_create();
+    assert(catalog);
+    add_image(catalog, img, "/usr/lib/importer.dylib");
+    hk_rebind_engine_ctx_t ctx = { .catalog = catalog, .write = buffer_write };
+    hk_runtime_t *rt = test_runtime();
+    assert(hk_runtime_register_engine(rt, &hk_rebind_engine, &ctx));
+    hk_plan_t *plan = test_plan(rt);
+    hk_hook_spec_t spec = symbol_spec("hook.malloc", "malloc");
     spec.original_requirement = HK_ORIGINAL_DIRECT_PREDECESSOR;
-    hk_hook_t *hook = NULL;
-    assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
-    ectx.write_ctx = (void *)hk_hook_original_slot(hook);
-    assert(ectx.write_ctx);
-
-    // The real router matches the rebind engine on target kind + reach.
+    hk_hook_t *hook = test_add(plan, spec);
+    ctx.write_ctx = (void *)hk_hook_original_slot(hook);
     assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hook->result.outcome == HK_OUTCOME_ANALYZED);
-    assert(hook->matched_engine == hk_rebind_vtable());
-
-    // Prepare runs the engine's prepare: captures originals, mutates nothing.
+    assert(test_result(hook).outcome == HK_OUTCOME_ANALYZED);
+    assert(test_routed_to(hook, "fishhook"));
     assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-    assert(hook->result.outcome == HK_OUTCOME_PREPARED);
+    assert(test_result(hook).outcome == HK_OUTCOME_PREPARED);
     assert(slot(img, GOT_OFF) == ORIGINAL && slot(img, GOT_OFF + 8) == ORIGINAL);
-
-    // Commit writes. Both slots bind _malloc, so both are rewritten.
     hk_report_t *report = NULL;
     assert(hk_plan_commit(plan, &report) == HK_STATUS_OK);
     assert(hk_plan_state(plan) == HK_PLAN_COMMITTED);
-    assert(hook->result.outcome == HK_OUTCOME_ACTIVE);
-    assert(hook->result.mutation == HK_MUTATION_COMPLETE);
-    assert(slot(img, GOT_OFF) == REPLACEMENT);
-    assert(slot(img, GOT_OFF + 8) == REPLACEMENT);
-
-    // The report carries the engine's real artifacts (two slots).
-    hk_artifact_snapshot_t *snap = NULL;
-    assert(hk_report_copy_artifacts(report, &snap) == HK_STATUS_OK);
-    assert(hk_artifact_snapshot_count(snap) == 2);
-    hk_artifact_t a;
-    assert(hk_artifact_snapshot_copy_at(snap, 0, &a) == HK_STATUS_OK);
-    assert(a.kind == HK_ARTIFACT_IMPORT_SLOT);
-    assert(a.effects == HK_EFFECT_IMPORT_MUTATION);
-    assert((uint64_t)(uintptr_t)a.replacement_pointer == REPLACEMENT);
-    assert((uint64_t)(uintptr_t)a.original_pointer == ORIGINAL);
-    // The sink stamped the contextual id (request_id == the hook's id).
-    assert(a.request_id.high == hook->hook_id.high && a.request_id.low == hook->hook_id.low);
-
-    hk_artifact_snapshot_release(snap);
-    hk_report_release(report);
-    hk_plan_release(plan);
-    hk_runtime_release(rt);
-    free(img);
-    printf("  full-lifecycle-rebinds-and-reports: PASS\n");
-}
-
-static void test_absent_symbol_fails_at_prepare(void) {
-    // The router still routes it (describe() eligibility is target-kind + reach,
-    // it does not know the symbol), so the honest failure surfaces at prepare.
-    uint8_t *img = (uint8_t *)aligned_alloc(64, IMG_SIZE);
-    assert(img);
-    hk_test_build_rebind_image(img);
-
-    hk_rebind_engine_ctx_t ectx = engine_ctx_for(img);
-    hk_runtime_t *rt = NULL;
-    hk_plan_t *plan = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), &ectx));
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-
-    hk_hook_spec_t spec = symbol_spec("hook.absent", "not_imported", (void *)0x1);
-    hk_hook_t *hook = NULL;
-    assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hook->matched_engine == hk_rebind_vtable());  // routed...
-
-    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-    assert(hook->result.outcome == HK_OUTCOME_FAILED_SAFE);  // ...but preparation refused
-    assert(hk_plan_state(plan) == HK_PLAN_FAILED);
-
-    // Nothing was written, and committing a non-prepared plan-with-no-prepared
-    // -hooks leaves the image untouched.
-    assert(slot(img, GOT_OFF) == ORIGINAL);
-
-    hk_plan_release(plan);
-    hk_runtime_release(rt);
-    free(img);
-    printf("  absent-symbol-fails-at-prepare: PASS\n");
-}
-
-static void test_no_environment_fails_cleanly(void) {
-    // Registered with NO context, prepare has no image to work on and must
-    // fail cleanly rather than crash -- the router routed on capability alone.
-    hk_runtime_t *rt = NULL;
-    hk_plan_t *plan = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), NULL));
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-
-    hk_hook_spec_t spec = symbol_spec("hook.x", "malloc", (void *)0x1);
-    hk_hook_t *hook = NULL;
-    assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-    assert(hook->result.outcome == HK_OUTCOME_FAILED_SAFE);
-
-    hk_plan_release(plan);
-    hk_runtime_release(rt);
-    printf("  no-environment-fails-cleanly: PASS\n");
-}
-
-// The image-scope gap, closed for the rebind adapter. The engine rewrites the
-// IMPORTER's slots, so caller_image_scope is the selector that applies -- a
-// request that names a different importer must be refused before any slot is
-// read.
-static void test_caller_image_scope_is_enforced(void) {
-    uint8_t *img = aligned_alloc(64, IMG_SIZE);
-    assert(img);
-    hk_test_build_rebind_image(img);
-
-    // The catalog describes the very image the context points at.
-    hk_image_catalog_t *cat = hk_image_catalog_create();
-    hk_image_entry_t e;
-    memset(&e, 0, sizeof(e));
-    e.path = "/usr/lib/libimporter.dylib";
-    e.header = img;
-    e.slide = (uintptr_t)img - (uintptr_t)V_BASE;
-    assert(hk_image_catalog_add_entry(cat, &e));
-
-    hk_rebind_engine_ctx_t ectx = engine_ctx_for(img);
-    ectx.catalog = cat;
-
-    hk_runtime_t *rt = NULL;
-    hk_plan_t *plan = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), &ectx));
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-
-    hk_hook_spec_t right = symbol_spec("h.right", "malloc", (void *)(uintptr_t)REPLACEMENT);
-    right.target.symbol.caller_image_scope.struct_size = sizeof(right.target.symbol.caller_image_scope);
-    right.target.symbol.caller_image_scope.struct_version = HK_ABI_VERSION_3_0;
-    right.target.symbol.caller_image_scope.kind = HK_IMAGE_EXACT_PATH;
-    right.target.symbol.caller_image_scope.path = "/usr/lib/libimporter.dylib";
-
-    hk_hook_spec_t wrong = right;
-    wrong.stable_hook_id = "h.wrong";
-    wrong.target.symbol.caller_image_scope.path = "/usr/lib/libsomeoneelse.dylib";
-
-    hk_hook_t *hr = NULL, *hw = NULL;
-    assert(hk_plan_add_hook(plan, &right, &hr) == HK_STATUS_OK);
-    assert(hk_plan_add_hook(plan, &wrong, &hw) == HK_STATUS_OK);
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-
-    assert(hr->result.outcome == HK_OUTCOME_PREPARED);
-    assert(hw->result.outcome == HK_OUTCOME_FAILED_SAFE);
-    // The refusal identifies itself as an image-scope one, not a rebind-engine
-    // one -- that is what the diag-base offset buys.
-    assert(hw->result.error_code ==
-           HK_ENGINE_DIAG_IMAGE_SCOPE_BASE + (int64_t)HK_IMAGE_SCOPE_NO_MATCH);
-    assert(hw->result.error_message.data &&
-           strcmp(hw->result.error_message.data,
-                  hk_image_scope_describe(HK_IMAGE_SCOPE_NO_MATCH)) == 0);
-
-    hk_plan_release(plan);
-    hk_runtime_release(rt);
-
-    // Same wrong-scope request with NO catalog: skipped, so it prepares. This
-    // is the device path today and the reason the policy is a skip.
-    hk_rebind_engine_ctx_t noctx = engine_ctx_for(img);  // catalog stays NULL
-    hk_runtime_t *rt2 = NULL;
-    hk_plan_t *p2 = NULL;
-    assert(hk_runtime_create(NULL, &rt2) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt2, hk_rebind_vtable(), &noctx));
-    assert(hk_plan_create(rt2, NULL, &p2) == HK_STATUS_OK);
-    hk_hook_t *h2 = NULL;
-    assert(hk_plan_add_hook(p2, &wrong, &h2) == HK_STATUS_OK);
-    assert(hk_plan_analyze(p2, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(p2, NULL) == HK_STATUS_OK);
-    assert(h2->result.outcome == HK_OUTCOME_PREPARED);
-
-    hk_plan_release(p2);
-    hk_runtime_release(rt2);
-    hk_image_catalog_destroy(cat);
-    free(img);
-    printf("  caller-image-scope-is-enforced: PASS\n");
-}
-
-// An absent symbol and a wrong image are different diagnoses now, not one
-// undifferentiated prepare failure.
-static void test_rebind_refusals_are_distinguishable(void) {
-    uint8_t *img = aligned_alloc(64, IMG_SIZE);
-    assert(img);
-    hk_test_build_rebind_image(img);
-
-    hk_rebind_engine_ctx_t ectx = engine_ctx_for(img);  // no catalog: scope skipped
-    hk_runtime_t *rt = NULL;
-    hk_plan_t *plan = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), &ectx));
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-
-    hk_hook_spec_t absent = symbol_spec("h.absent", "not_imported", (void *)0x1);
-    hk_hook_t *ha = NULL;
-    assert(hk_plan_add_hook(plan, &absent, &ha) == HK_STATUS_OK);
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-    assert(ha->result.outcome == HK_OUTCOME_FAILED_SAFE);
-    assert(ha->result.error_code == (int64_t)HK_REBIND_NOT_FOUND);
-    assert(ha->result.error_message.data &&
-           strcmp(ha->result.error_message.data, "the image imports no such symbol") == 0);
-    assert(ha->result.error_domain.data &&
-           strcmp(ha->result.error_domain.data, "fishhook") == 0);
-    // Distinct from the image-scope band, which is what the offset guarantees.
-    assert(ha->result.error_code < HK_ENGINE_DIAG_IMAGE_SCOPE_BASE);
-
-    hk_plan_release(plan);
-    hk_runtime_release(rt);
-    free(img);
-    printf("  rebind-refusals-are-distinguishable: PASS\n");
-}
-
-static void test_catalog_context_rebinds_every_matching_image(void) {
-    uint8_t *first = aligned_alloc(64, IMG_SIZE);
-    uint8_t *second = aligned_alloc(64, IMG_SIZE);
-    assert(first && second);
-    hk_test_build_rebind_image(first);
-    hk_test_build_rebind_image(second);
-
-    hk_image_catalog_t *catalog = hk_image_catalog_create();
-    assert(catalog);
-    hk_image_entry_t entry;
-    memset(&entry, 0, sizeof(entry));
-    entry.header = first;
-    entry.slide = (uintptr_t)first - (uintptr_t)V_BASE;
-    assert(hk_image_catalog_add_entry(catalog, &entry));
-    entry.header = second;
-    entry.slide = (uintptr_t)second - (uintptr_t)V_BASE;
-    assert(hk_image_catalog_add_entry(catalog, &entry));
-
-    hk_rebind_engine_ctx_t ectx = engine_ctx_for_catalog(catalog);
-    hk_runtime_t *rt = NULL;
-    hk_plan_t *plan = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), &ectx));
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-
-    hk_hook_spec_t spec = symbol_spec("hook.all-importers", "malloc",
-                                      (void *)(uintptr_t)REPLACEMENT);
-    hk_hook_t *hook = NULL;
-    assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_commit(plan, NULL) == HK_STATUS_OK);
-    assert(hook->result.outcome == HK_OUTCOME_ACTIVE);
-    assert(slot(first, GOT_OFF) == REPLACEMENT);
-    assert(slot(first, GOT_OFF + 8) == REPLACEMENT);
-    assert(slot(second, GOT_OFF) == REPLACEMENT);
-    assert(slot(second, GOT_OFF + 8) == REPLACEMENT);
-
-    hk_plan_release(plan);
-    hk_runtime_release(rt);
-    hk_image_catalog_destroy(catalog);
-    free(first);
-    free(second);
-    printf("  catalog-context-rebinds-every-matching-image: PASS\n");
-}
-
-static void test_catalog_fresh_plan_recaptures_changed_slots(void) {
-    uint8_t *img = aligned_alloc(64, IMG_SIZE);
-    assert(img);
-    hk_test_build_rebind_image(img);
-
-    hk_image_catalog_t *catalog = hk_image_catalog_create();
-    assert(catalog);
-    hk_image_entry_t entry;
-    memset(&entry, 0, sizeof(entry));
-    entry.header = img;
-    entry.slide = (uintptr_t)img - (uintptr_t)V_BASE;
-    assert(hk_image_catalog_add_entry(catalog, &entry));
-
-    hk_rebind_engine_ctx_t ectx = engine_ctx_for_catalog(catalog);
-    hk_runtime_t *rt = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), &ectx));
-
-    // The first catalog plan captures the original values, then releases its
-    // prepared state without writing either slot.
-    hk_plan_t *first_plan = NULL;
-    hk_hook_t *first_hook = NULL;
-    hk_hook_spec_t first_spec = symbol_spec("hook.fresh.first", "malloc",
-                                            (void *)(uintptr_t)REPLACEMENT);
-    assert(hk_plan_create(rt, NULL, &first_plan) == HK_STATUS_OK);
-    assert(hk_plan_add_hook(first_plan, &first_spec, &first_hook) == HK_STATUS_OK);
-    assert(hk_plan_analyze(first_plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(first_plan, NULL) == HK_STATUS_OK);
-    assert(first_hook->result.outcome == HK_OUTCOME_PREPARED);
-    assert(slot(img, GOT_OFF) == ORIGINAL && slot(img, GOT_OFF + 8) == ORIGINAL);
-    hk_plan_release(first_plan);
-
-    // A second plan must recapture the live values after another writer
-    // changed both slots.
-    put_u64(img, GOT_OFF, ORIGINAL + 1);
-    put_u64(img, GOT_OFF + 8, ORIGINAL + 1);
-    hk_plan_t *second_plan = NULL;
-    hk_hook_t *second_hook = NULL;
-    hk_hook_spec_t second_spec = symbol_spec("hook.fresh.second", "malloc",
-                                             (void *)(uintptr_t)REPLACEMENT);
-    assert(hk_plan_create(rt, NULL, &second_plan) == HK_STATUS_OK);
-    assert(hk_plan_add_hook(second_plan, &second_spec, &second_hook) == HK_STATUS_OK);
-    assert(hk_plan_analyze(second_plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(second_plan, NULL) == HK_STATUS_OK);
-    assert(second_hook->result.outcome == HK_OUTCOME_PREPARED);
-    hk_report_t *report = NULL;
-    assert(hk_plan_commit(second_plan, &report) == HK_STATUS_OK);
-    assert(second_hook->result.outcome == HK_OUTCOME_ACTIVE);
-    assert(slot(img, GOT_OFF) == REPLACEMENT);
-    assert(slot(img, GOT_OFF + 8) == REPLACEMENT);
-
+    hk_hook_result_t result = test_result(hook);
+    assert(result.outcome == HK_OUTCOME_ACTIVE && result.mutation == HK_MUTATION_COMPLETE);
+    assert(slot(img, GOT_OFF) == REPLACEMENT && slot(img, GOT_OFF + 8) == REPLACEMENT);
     hk_artifact_snapshot_t *snap = NULL;
     assert(hk_report_copy_artifacts(report, &snap) == HK_STATUS_OK);
     assert(hk_artifact_snapshot_count(snap) == 2);
     hk_artifact_t artifact;
     assert(hk_artifact_snapshot_copy_at(snap, 0, &artifact) == HK_STATUS_OK);
-    assert((uint64_t)(uintptr_t)artifact.original_pointer == ORIGINAL + 1);
-    assert(hk_artifact_snapshot_copy_at(snap, 1, &artifact) == HK_STATUS_OK);
-    assert((uint64_t)(uintptr_t)artifact.original_pointer == ORIGINAL + 1);
-
+    assert(artifact.kind == HK_ARTIFACT_IMPORT_SLOT && artifact.effects == HK_EFFECT_IMPORT_MUTATION);
+    assert((uintptr_t)artifact.original_pointer == ORIGINAL && (uintptr_t)artifact.replacement_pointer == REPLACEMENT);
+    assert(artifact.import_slot_address == (uintptr_t)img + GOT_OFF && artifact.mechanically_reversible);
+    assert(artifact.request_id.high == result.request_id.high && artifact.request_id.low == result.request_id.low);
     hk_artifact_snapshot_release(snap);
     hk_report_release(report);
-    hk_plan_release(second_plan);
+    hk_plan_release(plan);
     hk_runtime_release(rt);
     hk_image_catalog_destroy(catalog);
     free(img);
-    printf("  catalog-fresh-plan-recaptures-changed-slots: PASS\n");
 }
 
-static void test_required_original_rejects_ambiguous_catalog(void) {
-    uint8_t *first = aligned_alloc(64, IMG_SIZE);
-    uint8_t *second = aligned_alloc(64, IMG_SIZE);
+static void test_scope_and_missing_symbol(void) {
+    uint8_t *img = aligned_alloc(64, IMG_SIZE);
+    assert(img);
+    hk_test_build_rebind_image(img);
+    hk_image_catalog_t *catalog = hk_image_catalog_create();
+    assert(catalog);
+    add_image(catalog, img, "/usr/lib/importer.dylib");
+    hk_rebind_engine_ctx_t ctx = { .catalog = catalog, .write = buffer_write };
+    hk_runtime_t *rt = test_runtime();
+    assert(hk_runtime_register_engine(rt, &hk_rebind_engine, &ctx));
+    hk_plan_t *plan = test_plan(rt);
+    hk_hook_spec_t right = symbol_spec("right", "malloc");
+    right.target.symbol.caller_image_scope.struct_size = sizeof(right.target.symbol.caller_image_scope);
+    right.target.symbol.caller_image_scope.struct_version = HK_ABI_VERSION_3_0;
+    right.target.symbol.caller_image_scope.kind = HK_IMAGE_EXACT_PATH;
+    right.target.symbol.caller_image_scope.path = "/usr/lib/importer.dylib";
+    hk_hook_spec_t wrong = right;
+    wrong.stable_hook_id = "wrong";
+    wrong.target.symbol.caller_image_scope.path = "/usr/lib/other.dylib";
+    hk_hook_t *hr = test_add(plan, right);
+    hk_hook_t *hw = test_add(plan, wrong);
+    hk_hook_t *ha = test_add(plan, symbol_spec("absent", "not_imported"));
+    test_analyze_and_prepare(plan);
+    assert(test_result(hr).outcome == HK_OUTCOME_PREPARED);
+    assert(test_result(hw).outcome == HK_OUTCOME_FAILED_SAFE);
+    assert(test_result(hw).error_code == HK_REBIND_NOT_FOUND);
+    assert(test_result(ha).outcome == HK_OUTCOME_FAILED_SAFE);
+    assert(test_result(ha).error_code == HK_REBIND_NOT_FOUND);
+    assert(test_view_is(test_result(ha).error_message, "the image imports no such symbol"));
+    assert(test_view_is(test_result(ha).error_domain, "fishhook"));
+    assert(slot(img, GOT_OFF) == ORIGINAL);
+    hk_plan_release(plan);
+    plan = test_plan(rt);
+    ha = test_add(plan, symbol_spec("absent.only", "not_imported"));
+    test_analyze_and_prepare(plan);
+    assert(test_result(ha).outcome == HK_OUTCOME_FAILED_SAFE);
+    assert(hk_plan_state(plan) == HK_PLAN_FAILED);
+    hk_plan_release(plan);
+    hk_runtime_release(rt);
+    hk_image_catalog_destroy(catalog);
+    free(img);
+}
+
+static void test_catalog_images_and_recapture(void) {
+    uint8_t *first = aligned_alloc(64, IMG_SIZE), *second = aligned_alloc(64, IMG_SIZE);
     assert(first && second);
     hk_test_build_rebind_image(first);
     hk_test_build_rebind_image(second);
-    put_u64(second, GOT_OFF, ORIGINAL + 1);
-    put_u64(second, GOT_OFF + 8, ORIGINAL + 1);
-
     hk_image_catalog_t *catalog = hk_image_catalog_create();
     assert(catalog);
-    hk_image_entry_t entry;
-    memset(&entry, 0, sizeof(entry));
-    entry.header = first;
-    entry.slide = (uintptr_t)first - (uintptr_t)V_BASE;
-    assert(hk_image_catalog_add_entry(catalog, &entry));
-    entry.header = second;
-    entry.slide = (uintptr_t)second - (uintptr_t)V_BASE;
-    assert(hk_image_catalog_add_entry(catalog, &entry));
-
-    hk_rebind_engine_ctx_t ectx = engine_ctx_for_catalog(catalog);
-    hk_runtime_t *rt = NULL;
-    hk_plan_t *plan = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), &ectx));
-    assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
-
-    hk_hook_spec_t spec = symbol_spec("hook.ambiguous-original", "malloc",
-                                      (void *)(uintptr_t)REPLACEMENT);
-    spec.original_requirement = HK_ORIGINAL_DIRECT_PREDECESSOR;
-    hk_hook_t *hook = NULL;
-    assert(hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
-    assert(hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
-    assert(hk_plan_prepare(plan, NULL) == HK_STATUS_OK);
-    assert(hook->result.outcome == HK_OUTCOME_FAILED_SAFE);
-    assert(slot(first, GOT_OFF) == ORIGINAL);
-    assert(slot(second, GOT_OFF) == ORIGINAL + 1);
-
+    add_image(catalog, first, "/first");
+    add_image(catalog, second, "/second");
+    hk_rebind_engine_ctx_t ctx = { .catalog = catalog, .write = buffer_write };
+    hk_runtime_t *rt = test_runtime();
+    assert(hk_runtime_register_engine(rt, &hk_rebind_engine, &ctx));
+    hk_plan_t *plan = test_plan(rt);
+    hk_hook_t *hook = test_add(plan, symbol_spec("first", "malloc"));
+    test_analyze_and_prepare(plan);
+    assert(test_result(hook).outcome == HK_OUTCOME_PREPARED);
+    hk_plan_release(plan);
+    put_u64(first, GOT_OFF, ORIGINAL + 1);
+    put_u64(first, GOT_OFF + 8, ORIGINAL + 1);
+    put_u64(second, GOT_OFF, ORIGINAL + 1);
+    put_u64(second, GOT_OFF + 8, ORIGINAL + 1);
+    plan = test_plan(rt);
+    hook = test_add(plan, symbol_spec("second", "malloc"));
+    test_analyze_and_prepare(plan);
+    hk_report_t *report = NULL;
+    assert(hk_plan_commit(plan, &report) == HK_STATUS_OK);
+    assert(test_result(hook).outcome == HK_OUTCOME_ACTIVE);
+    assert(slot(first, GOT_OFF) == REPLACEMENT && slot(first, GOT_OFF + 8) == REPLACEMENT);
+    assert(slot(second, GOT_OFF) == REPLACEMENT && slot(second, GOT_OFF + 8) == REPLACEMENT);
+    hk_artifact_snapshot_t *snap = NULL;
+    assert(hk_report_copy_artifacts(report, &snap) == HK_STATUS_OK);
+    assert(hk_artifact_snapshot_count(snap) == 4);
+    for (size_t i = 0; i < 4; i++) {
+        hk_artifact_t artifact;
+        assert(hk_artifact_snapshot_copy_at(snap, i, &artifact) == HK_STATUS_OK);
+        assert((uintptr_t)artifact.original_pointer == ORIGINAL + 1);
+    }
+    hk_artifact_snapshot_release(snap);
+    hk_report_release(report);
     hk_plan_release(plan);
     hk_runtime_release(rt);
     hk_image_catalog_destroy(catalog);
     free(first);
     free(second);
-    printf("  required-original-rejects-ambiguous-catalog: PASS\n");
 }
 
-static void test_changed_slot_stops_its_domain(void) {
-    uint8_t *img = aligned_alloc(64, IMG_SIZE);
-    assert(img);
-    hk_test_build_rebind_image(img);
-    hk_rebind_engine_ctx_t ectx = engine_ctx_for(img);
-    hk_runtime_t *rt = NULL;
-    assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-    assert(hk_runtime_register_engine_with_context(rt, hk_rebind_vtable(), &ectx));
-    // The LAST slot: every site is rechecked, not just the first.
-    check_domain_recheck(rt, symbol_spec("hook.domain", "malloc",
-                                         (void *)(uintptr_t)REPLACEMENT),
-                         img + GOT_OFF + 8);
+static void test_ambiguous_original_and_domain(void) {
+    uint8_t *first = aligned_alloc(64, IMG_SIZE), *second = aligned_alloc(64, IMG_SIZE);
+    assert(first && second);
+    hk_test_build_rebind_image(first);
+    hk_test_build_rebind_image(second);
+    put_u64(second, GOT_OFF, ORIGINAL + 1);
+    put_u64(second, GOT_OFF + 8, ORIGINAL + 1);
+    hk_image_catalog_t *catalog = hk_image_catalog_create();
+    assert(catalog);
+    add_image(catalog, first, "/first");
+    add_image(catalog, second, "/second");
+    hk_rebind_engine_ctx_t ctx = { .catalog = catalog, .write = buffer_write };
+    hk_runtime_t *rt = test_runtime();
+    assert(hk_runtime_register_engine(rt, &hk_rebind_engine, &ctx));
+    hk_plan_t *plan = test_plan(rt);
+    hk_hook_spec_t spec = symbol_spec("ambiguous", "malloc");
+    spec.original_requirement = HK_ORIGINAL_DIRECT_PREDECESSOR;
+    hk_hook_t *hook = test_add(plan, spec);
+    test_analyze_and_prepare(plan);
+    assert(test_result(hook).outcome == HK_OUTCOME_FAILED_SAFE);
+    assert(slot(first, GOT_OFF) == ORIGINAL && slot(second, GOT_OFF) == ORIGINAL + 1);
+    hk_plan_release(plan);
+    check_domain_recheck(rt, symbol_spec("domain", "malloc"), first + GOT_OFF + 8);
     hk_runtime_release(rt);
-    free(img);
-    printf("  changed-slot-stops-its-domain: PASS\n");
+    hk_image_catalog_destroy(catalog);
+    free(first);
+    free(second);
 }
 
 int main(void) {
-    RUN_TEST(test_changed_slot_stops_its_domain);
-    RUN_TEST(test_full_lifecycle_rebinds_and_reports);
-    RUN_TEST(test_absent_symbol_fails_at_prepare);
-    RUN_TEST(test_no_environment_fails_cleanly);
-    RUN_TEST(test_caller_image_scope_is_enforced);
-    RUN_TEST(test_rebind_refusals_are_distinguishable);
-    RUN_TEST(test_catalog_context_rebinds_every_matching_image);
-    RUN_TEST(test_catalog_fresh_plan_recaptures_changed_slots);
-    RUN_TEST(test_required_original_rejects_ambiguous_catalog);
-    #undef RUN_TEST
-    hk_ownership_reset_for_testing();
-    printf("all rebind wired tests passed\n");
+    RUN_TEST(test_full_lifecycle);
+    RUN_TEST(test_scope_and_missing_symbol);
+    RUN_TEST(test_catalog_images_and_recapture);
+    RUN_TEST(test_ambiguous_original_and_domain);
+    puts("all rebind wired tests passed");
     return 0;
 }

@@ -1,1081 +1,272 @@
-// Rebind engine. See HKRebindEngine.h for why prepare and commit are separate
-// phases and why the write is the only part behind a device seam.
-
 #include "HKRebindEngine.h"
 
-#include <string.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 
-#include "../resolvers/HKChainedFixups.h"
-#include "../resolvers/HKDyldCachePatches.h"
-#include "../resolvers/HKMachO.h"
-#include "../resolvers/HKSymbolResolve.h"
+#include "HKEngineCommon.h"
 
-uint64_t hk_rebind_read_slot(uintptr_t address) {
-    uint64_t v;
-    memcpy(&v, (const void *)address, sizeof(v));
-    return v;
+static uint64_t read_slot(uintptr_t address) {
+    uint64_t value;
+    memcpy(&value, (const void *)address, sizeof(value));
+    return value;
 }
 
-// ---- phase 1: prepare (mutates nothing) ---------------------------------
-
-typedef enum {
-    ADD_SITE_OK,
-    ADD_SITE_OVERFLOW,
-    ADD_SITE_MALFORMED,
-    ADD_SITE_PAC_MISMATCH,
-} add_site_status_t;
-
-typedef struct {
-    const hk_symbol_candidates_t *candidates;
-    uintptr_t slide;
-    hk_rebind_plan_t *plan;
-    add_site_status_t error;
-} collect_ctx_t;
-
-static bool checked_adjust(uintptr_t value, int64_t addend, bool add,
-                           uintptr_t *out) {
-    uint64_t magnitude = addend < 0
-        ? (uint64_t)(-(addend + 1)) + 1
-        : (uint64_t)addend;
-    bool increase = (addend >= 0) == add;
-    if (increase) {
-        if (magnitude > (uint64_t)UINTPTR_MAX - value) return false;
-        *out = value + (uintptr_t)magnitude;
-    } else {
-        if (magnitude > value) return false;
-        *out = value - (uintptr_t)magnitude;
-    }
-    return true;
-}
-
-static add_site_status_t add_site(hk_rebind_plan_t *plan, uintptr_t address,
-                                  const hk_pac_schema_t *schema, int64_t addend,
-                                  bool weak_import, bool from_cache) {
-    for (uint32_t i = 0; i < plan->count; i++) {
-        hk_rebind_site_t *existing = &plan->sites[i];
-        if (existing->address != address) {
-            continue;
-        }
-        return existing->schema.authenticated == schema->authenticated &&
-                       existing->schema.key == schema->key &&
-                       existing->schema.diversity == schema->diversity &&
-                       existing->schema.address_diversity == schema->address_diversity &&
-                       existing->addend == addend
-            ? ADD_SITE_OK : ADD_SITE_MALFORMED;
-    }
-    if (plan->count >= HK_REBIND_MAX_SITES) {
-        return ADD_SITE_OVERFLOW;
-    }
-    uint64_t old = hk_rebind_read_slot(address);
-    if (old == 0) {
-        if (!weak_import || addend != 0) {
-            return ADD_SITE_MALFORMED;
-        }
-    } else if (!hk_pac_slot_matches((uintptr_t)old, schema, address)) {
-        return ADD_SITE_PAC_MISMATCH;
-    }
-    uintptr_t base = 0;
-    if (!checked_adjust(old == 0 ? 0 : hk_pac_strip_slot((uintptr_t)old, schema), addend,
-                        false, &base)) {
-        return ADD_SITE_MALFORMED;
-    }
-    hk_rebind_site_t *s = &plan->sites[plan->count++];
-    memset(s, 0, sizeof(*s));
-    s->address = address;
-    s->original = old;
-    s->callable_original = hk_pac_make_callable(base);
-    s->addend = addend;
-    s->schema = *schema;
-    s->weak_import = weak_import;
-    s->from_cache = from_cache;
-    return ADD_SITE_OK;
-}
-
-// LC_DYSYMTAB path: slot_vmaddr is an UNSLID VM address, so the slide applies.
-static bool dysymtab_slot_cb(void *ctx, const hk_import_slot_t *slot) {
-    collect_ctx_t *c = (collect_ctx_t *)ctx;
-    if (hk_symbol_candidates_contain(c->candidates, slot->symbol_name)) {
-            hk_pac_schema_t schema;
-            memset(&schema, 0, sizeof(schema));
-            if (strcmp(slot->sectname, "__auth_got") == 0) {
-                schema.authenticated = true;
-                schema.key = HK_PAC_KEY_IA;
-                schema.address_diversity = true;
-            }
-            add_site_status_t status = add_site(
-                c->plan, (uintptr_t)slot->slot_vmaddr + c->slide,
-                &schema, 0, false, false);
-            if (status != ADD_SITE_OK) {
-                c->error = status;
-                return false;
-            }
-    }
-    return true;
-}
-
-typedef struct {
-    const hk_chained_fixups_t *fixups;
-    const hk_symbol_candidates_t *candidates;
-    uintptr_t image_base;
-    size_t image_size;
-    hk_rebind_plan_t *plan;
-    bool overflow;
-    bool malformed;
-    bool pac_mismatch;
-} chained_ctx_t;
-
-// Chained-fixups path: slot_image_offset is an offset FROM THE IMAGE BASE, a
-// different coordinate system from the LC_DYSYMTAB path's unslid vmaddr.
-// Conflating them would put every write at the wrong address.
-static bool chained_bind_cb(void *ctx, const hk_chained_bind_t *bind) {
-    chained_ctx_t *c = (chained_ctx_t *)ctx;
-    hk_chained_import_t import;
-    if (hk_chained_import_at(c->fixups, bind->import_ordinal, &import) != HK_CHAINED_OK) {
-        c->malformed = true;
-        return false;
-    }
-    if (hk_symbol_candidates_contain(c->candidates, import.symbol_name)) {
-            if (bind->slot_image_offset > c->image_size ||
-                sizeof(uint64_t) > c->image_size - bind->slot_image_offset) {
-                c->malformed = true;
-                return false;
-            }
-            if ((bind->addend > 0 && import.addend > INT64_MAX - bind->addend) ||
-                (bind->addend < 0 && import.addend < INT64_MIN - bind->addend)) {
-                c->malformed = true;
-                return false;
-            }
-            int64_t combined = import.addend + bind->addend;
-            hk_pac_schema_t schema = {
-                .authenticated = bind->is_auth,
-                .key = (hk_pac_key_t)bind->key,
-                .diversity = bind->diversity,
-                .address_diversity = bind->address_diversity,
-            };
-            add_site_status_t status = add_site(
-                c->plan, c->image_base + (uintptr_t)bind->slot_image_offset,
-                &schema, combined, import.weak_import, false);
-            if (status == ADD_SITE_OVERFLOW) c->overflow = true;
-            if (status == ADD_SITE_MALFORMED) c->malformed = true;
-            if (status == ADD_SITE_PAC_MISMATCH) c->pac_mismatch = true;
-            if (status != ADD_SITE_OK) return false;
-    }
-    return true;
-}
-
-typedef struct {
-    hk_rebind_plan_t *plan;
-    bool overflow;
-    bool malformed;
-    bool pac_mismatch;
-} cache_collect_ctx_t;
-
-static bool cache_patch_cb(void *opaque, const hk_cache_patch_site_t *site) {
-    cache_collect_ctx_t *ctx = opaque;
-    add_site_status_t status = add_site(
-        ctx->plan, site->address, &site->schema, site->addend,
-        site->weak_import, true);
-    if (status == ADD_SITE_OVERFLOW) ctx->overflow = true;
-    if (status == ADD_SITE_MALFORMED) ctx->malformed = true;
-    if (status == ADD_SITE_PAC_MISMATCH) ctx->pac_mismatch = true;
-    return status == ADD_SITE_OK;
-}
-
-typedef struct {
-    const uint8_t *base;
-    size_t size;
-    bool mapped;
-} file_view_t;
-
-static bool open_file_view(const hk_rebind_target_t *target, file_view_t *out) {
-    memset(out, 0, sizeof(*out));
-    if (target->file_image && target->file_image_size) {
-        out->base = target->file_image;
-        out->size = target->file_image_size;
-        return true;
-    }
-    if (!target->image_path) {
-        return false;
-    }
-    int fd = open(target->image_path, O_RDONLY);
-    if (fd < 0) {
-        return false;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0 ||
-        (uint64_t)st.st_size > SIZE_MAX) {
-        close(fd);
-        return false;
-    }
-    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) {
-        return false;
-    }
-    out->base = map;
-    out->size = (size_t)st.st_size;
-    out->mapped = true;
-    return true;
-}
-
-static void close_file_view(file_view_t *view) {
-    if (view->mapped) {
-        munmap((void *)view->base, view->size);
-    }
-    view->base = NULL;
-    view->size = 0;
-    view->mapped = false;
-}
-
-#define HK_REBIND_MAX_SEGMENTS 64u
-typedef struct {
-    hk_macho_segment_t segments[HK_REBIND_MAX_SEGMENTS];
-    uint32_t count;
-    bool overflow;
-} segment_collect_t;
-
-// ponytail: 4-entry file cache for chained-fixup images. Per-image map if throughput matters.
-#define HK_REBIND_FILE_CACHE_SIZE 4
-static pthread_mutex_t g_rebind_file_cache_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct {
-    bool valid;
-    char *path;
-    const void *image_base;
-    uint32_t cputype;
-    uint32_t cpusubtype;
-    file_view_t file;
-    const void *slice;
-    size_t slice_size;
-    hk_chained_fixups_t fixups;
-    segment_collect_t collected;
-    hk_chained_segment_mapping_t mappings[HK_REBIND_MAX_SEGMENTS];
-    uint64_t preferred;
-} g_rebind_file_cache[HK_REBIND_FILE_CACHE_SIZE] = {0};
-static uint32_t g_rebind_file_cache_next = 0;
-
-// Second level: per-(image,symbol) site list cache. 8-entry, per-image.
-#define HK_REBIND_SYMBOL_CACHE_SIZE 8
-static pthread_mutex_t g_rebind_symbol_cache_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct {
-    bool valid;
-    char *path;
-    const void *image_base;
-    char *symbol;
-    hk_symbol_name_convention_t convention;
-    uint32_t count;
-    struct {
-        uintptr_t address;
-        int64_t addend;
-        hk_pac_schema_t schema;
-        bool weak;
-    } sites[HK_REBIND_MAX_SITES];
-} g_rebind_symbol_cache[HK_REBIND_SYMBOL_CACHE_SIZE] = {0};
-static uint32_t g_rebind_symbol_cache_next = 0;
-
-#ifdef HK_REBIND_TEST
-// Test-only introspection for the file-cache lifetime rule. Compiled only
-// into host test binaries (never the shipped framework): lets a test observe
-// cache state in the middle of a parse, deterministically, without timing
-// luck. The hook fires on the file-cache hit path and the miss path
-// immediately before the binds parse, with (hit, image_path, image_base).
-void (*hk_rebind_parse_hook_for_testing)(bool hit, const char *path,
-                                         const void *base) = NULL;
-
-// True while the file-cache lock is held by the calling thread: the hit-path
-// parse must hold it (it borrows the entry's mapping).
-bool hk_rebind_file_cache_locked_for_testing(void) {
-    if (pthread_mutex_trylock(&g_rebind_file_cache_lock) != 0) {
-        return true;
-    }
-    pthread_mutex_unlock(&g_rebind_file_cache_lock);
-    return false;
-}
-
-// True when an entry for (path, base) is currently cached: a miss-path parse
-// must run before its entry is published, so this is false mid-parse.
-bool hk_rebind_file_cache_contains_for_testing(const char *path,
-                                               const void *base) {
-    bool found = false;
-    pthread_mutex_lock(&g_rebind_file_cache_lock);
-    for (int i = 0; i < HK_REBIND_FILE_CACHE_SIZE; i++) {
-        if (g_rebind_file_cache[i].valid && path &&
-            g_rebind_file_cache[i].path &&
-            strcmp(path, g_rebind_file_cache[i].path) == 0 &&
-            base == g_rebind_file_cache[i].image_base) {
-            found = true;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_rebind_file_cache_lock);
-    return found;
-}
-
-// Drops every symbol-cache entry: lets a test arrange a file-cache hit with
-// a symbol-cache miss (otherwise the larger symbol cache always hits first).
-void hk_rebind_symbol_cache_clear_for_testing(void) {
-    pthread_mutex_lock(&g_rebind_symbol_cache_lock);
-    for (int i = 0; i < HK_REBIND_SYMBOL_CACHE_SIZE; i++) {
-        if (g_rebind_symbol_cache[i].valid) {
-            free(g_rebind_symbol_cache[i].path);
-            free(g_rebind_symbol_cache[i].symbol);
-            memset(&g_rebind_symbol_cache[i], 0,
-                   sizeof(g_rebind_symbol_cache[i]));
-        }
-    }
-    pthread_mutex_unlock(&g_rebind_symbol_cache_lock);
-}
-#endif
-
-static bool collect_segment(void *opaque, uint32_t index,
-                            const hk_macho_segment_t *segment) {
-    segment_collect_t *ctx = opaque;
-    if (index >= HK_REBIND_MAX_SEGMENTS) {
-        ctx->overflow = true;
-        return false;
-    }
-    ctx->segments[index] = *segment;
-    ctx->count = index + 1;
-    return true;
-}
-
-static hk_rebind_status_t prepare_file_chains(
-    const hk_rebind_target_t *target, const char *symbol_name,
-    hk_symbol_name_convention_t convention,
-    const hk_symbol_candidates_t *candidates,
-    const hk_macho_header_t *loaded_header, hk_rebind_plan_t *plan) {
-    // Fast path: file_image seam (host tests) bypasses cache — no file on disk.
-    if (target->file_image && target->file_image_size) {
-        file_view_t file;
-        if (!open_file_view(target, &file)) {
-            return HK_REBIND_METADATA_UNAVAILABLE;
-        }
-        const void *slice = NULL;
-        size_t slice_size = 0;
-        hk_macho_status_t macho = hk_macho_select_slice(
-            file.base, file.size, loaded_header->cputype, loaded_header->cpusubtype,
-            &slice, &slice_size);
-        if (macho != HK_MACHO_OK) {
-            close_file_view(&file);
-            return macho == HK_MACHO_NOT_FOUND ? HK_REBIND_UNSUPPORTED_FORMAT
-                                                : HK_REBIND_MALFORMED_IMAGE;
-        }
-        uint8_t live_uuid[16], file_uuid[16];
-        size_t live_size = HK_MACHO_HEADER_64_SIZE + loaded_header->sizeofcmds;
-        if (hk_macho_copy_uuid(target->image_base, live_size, live_uuid) != HK_MACHO_OK ||
-            hk_macho_copy_uuid(slice, slice_size, file_uuid) != HK_MACHO_OK ||
-            memcmp(live_uuid, file_uuid, sizeof(live_uuid)) != 0) {
-            close_file_view(&file);
+static hk_rebind_status_t capture_site(const hk_import_use_t *use,
+                                       hk_rebind_site_t *out_site) {
+    const uint64_t value = read_slot(use->address);
+    uintptr_t target = 0;
+    if (value == 0) {
+        if (!use->weak_import || use->addend != 0) {
             return HK_REBIND_MALFORMED_IMAGE;
         }
-        size_t fixup_offset = 0, fixup_size = 0;
-        if (hk_macho_find_chained_fixups(slice, slice_size, &fixup_offset,
-                                         &fixup_size) != HK_MACHO_OK) {
-            close_file_view(&file);
-            return HK_REBIND_MALFORMED_IMAGE;
-        }
-        hk_chained_fixups_t fixups;
-        hk_chained_status_t chained = hk_chained_fixups_parse(
-            (const uint8_t *)slice + fixup_offset, fixup_size, &fixups);
-        if (chained != HK_CHAINED_OK) {
-            close_file_view(&file);
-            return chained == HK_CHAINED_UNSUPPORTED_FORMAT ||
-                           chained == HK_CHAINED_UNSUPPORTED_VERSION
-                ? HK_REBIND_UNSUPPORTED_FORMAT : HK_REBIND_MALFORMED_IMAGE;
-        }
-        segment_collect_t collected;
-        memset(&collected, 0, sizeof(collected));
-        if (hk_macho_iterate_segments(slice, slice_size, collect_segment,
-                                       &collected) != HK_MACHO_OK ||
-            collected.overflow || collected.count == 0) {
-            close_file_view(&file);
-            return collected.overflow ? HK_REBIND_UNSUPPORTED_FORMAT
-                                      : HK_REBIND_MALFORMED_IMAGE;
-        }
-        uint64_t preferred = UINT64_MAX;
-        for (uint32_t i = 0; i < collected.count; i++) {
-            hk_macho_segment_t *segment = &collected.segments[i];
-            if (strcmp(segment->segname, "__PAGEZERO") != 0 &&
-                segment->vmaddr < preferred) {
-                preferred = segment->vmaddr;
-            }
-        }
-        if (preferred == UINT64_MAX) {
-            close_file_view(&file);
-            return HK_REBIND_MALFORMED_IMAGE;
-        }
-        hk_chained_segment_mapping_t mappings[HK_REBIND_MAX_SEGMENTS];
-        for (uint32_t i = 0; i < collected.count; i++) {
-            hk_macho_segment_t *segment = &collected.segments[i];
-            if (strcmp(segment->segname, "__PAGEZERO") == 0) {
-                memset(&mappings[i], 0, sizeof(mappings[i]));
-                continue;
-            }
-            if (segment->vmaddr < preferred || segment->fileoff > slice_size ||
-                segment->filesize > slice_size - segment->fileoff) {
-                close_file_view(&file);
-                return HK_REBIND_MALFORMED_IMAGE;
-            }
-            mappings[i].image_offset = segment->vmaddr - preferred;
-            mappings[i].file_offset = segment->fileoff;
-            mappings[i].file_size = segment->filesize;
-        }
-        chained_ctx_t ctx = {
-            .fixups = &fixups,
-            .candidates = candidates,
-            .image_base = (uintptr_t)target->image_base,
-            .image_size = target->image_size,
-            .plan = plan,
-        };
-        chained = hk_chained_fixups_iterate_file_binds(
-            &fixups, slice, slice_size, mappings, collected.count,
-            chained_bind_cb, &ctx);
-        close_file_view(&file);
-        if (ctx.overflow) return HK_REBIND_TOO_MANY_SITES;
-        if (ctx.pac_mismatch) return HK_REBIND_PAC_MISMATCH;
-        if (ctx.malformed || chained == HK_CHAINED_MALFORMED)
-            return HK_REBIND_MALFORMED_IMAGE;
-        if (chained != HK_CHAINED_OK) return HK_REBIND_UNSUPPORTED_FORMAT;
-        return plan->count ? HK_REBIND_OK : HK_REBIND_NOT_FOUND;
-    }
-
-    // Cached path for file-backed images (device): 4-entry, per-image.
-    // ponytail: 4-entry, per-image map if throughput matters (was single-entry, thrash on 2 images).
-    //
-    // Lifetime rule: the cached fixups/slice borrow the entry's file mapping,
-    // so the file-cache lock is held from lookup through the binds parse
-    // below. Releasing it first would let a concurrent miss evict and unmap
-    // the entry mid-parse. Lock order is file-cache -> symbol-cache, never
-    // the reverse (no path takes the file lock while holding the symbol lock).
-    bool hit = false;
-    int hit_idx = -1;
-    hk_chained_fixups_t cached_fixups;
-    segment_collect_t cached_collected;
-    hk_chained_segment_mapping_t cached_mappings[HK_REBIND_MAX_SEGMENTS];
-    const void *cached_slice = NULL;
-    size_t cached_slice_size = 0;
-    pthread_mutex_lock(&g_rebind_file_cache_lock);
-    for (int i = 0; i < HK_REBIND_FILE_CACHE_SIZE; i++) {
-        if (g_rebind_file_cache[i].valid
-            && target->image_path && g_rebind_file_cache[i].path
-            && strcmp(target->image_path, g_rebind_file_cache[i].path) == 0
-            && target->image_base == g_rebind_file_cache[i].image_base
-            && loaded_header->cputype == g_rebind_file_cache[i].cputype
-            && loaded_header->cpusubtype == g_rebind_file_cache[i].cpusubtype) {
-            hit = true;
-            hit_idx = i;
-            break;
-        }
-    }
-    if (hit) {
-        cached_fixups = g_rebind_file_cache[hit_idx].fixups;
-        cached_collected = g_rebind_file_cache[hit_idx].collected;
-        memcpy(cached_mappings, g_rebind_file_cache[hit_idx].mappings, sizeof(cached_mappings));
-        cached_slice = g_rebind_file_cache[hit_idx].slice;
-        cached_slice_size = g_rebind_file_cache[hit_idx].slice_size;
-        // Still locked: the parse below borrows this mapping (see above).
-    } else {
-        pthread_mutex_unlock(&g_rebind_file_cache_lock);
-    }
-    if (hit) {
-        // Second level: per-(image,symbol) site list — 8-entry.
-        int sym_idx = -1;
-        pthread_mutex_lock(&g_rebind_symbol_cache_lock);
-        for (int i = 0; i < HK_REBIND_SYMBOL_CACHE_SIZE; i++) {
-            if (!g_rebind_symbol_cache[i].valid) continue;
-            if (g_rebind_symbol_cache[i].image_base != target->image_base) continue;
-            if (g_rebind_symbol_cache[i].convention != convention) continue;
-            if (!g_rebind_symbol_cache[i].path || !g_rebind_symbol_cache[i].symbol) continue;
-            if (strcmp(g_rebind_symbol_cache[i].path, target->image_path) != 0) continue;
-            if (strcmp(g_rebind_symbol_cache[i].symbol, symbol_name) != 0) continue;
-            sym_idx = i;
-            break;
-        }
-        if (sym_idx != -1) {
-            uint32_t cnt = g_rebind_symbol_cache[sym_idx].count;
-            struct { uintptr_t address; int64_t addend; hk_pac_schema_t schema; bool weak; } tmp[HK_REBIND_MAX_SITES];
-            for (uint32_t i = 0; i < cnt; i++) {
-                tmp[i].address = g_rebind_symbol_cache[sym_idx].sites[i].address;
-                tmp[i].addend = g_rebind_symbol_cache[sym_idx].sites[i].addend;
-                tmp[i].schema = g_rebind_symbol_cache[sym_idx].sites[i].schema;
-                tmp[i].weak = g_rebind_symbol_cache[sym_idx].sites[i].weak;
-            }
-            pthread_mutex_unlock(&g_rebind_symbol_cache_lock);
-            // The replay below uses only the copied sites, so the file entry
-            // is no longer needed: release it before touching live slots.
-            pthread_mutex_unlock(&g_rebind_file_cache_lock);
-            for (uint32_t i = 0; i < cnt; i++) {
-                add_site_status_t st = add_site(plan, tmp[i].address, &tmp[i].schema, tmp[i].addend, tmp[i].weak, false);
-                if (st == ADD_SITE_OVERFLOW) return HK_REBIND_TOO_MANY_SITES;
-                if (st == ADD_SITE_MALFORMED) return HK_REBIND_MALFORMED_IMAGE;
-                if (st == ADD_SITE_PAC_MISMATCH) return HK_REBIND_PAC_MISMATCH;
-                if (st != ADD_SITE_OK) return HK_REBIND_MALFORMED_IMAGE;
-            }
-            return plan->count ? HK_REBIND_OK : HK_REBIND_NOT_FOUND;
-        }
-        pthread_mutex_unlock(&g_rebind_symbol_cache_lock);
-        chained_ctx_t ctx = {
-            .fixups = &cached_fixups,
-            .candidates = candidates,
-            .image_base = (uintptr_t)target->image_base,
-            .image_size = target->image_size,
-            .plan = plan,
-        };
-#ifdef HK_REBIND_TEST
-        if (hk_rebind_parse_hook_for_testing) {
-            hk_rebind_parse_hook_for_testing(true, target->image_path,
-                                             target->image_base);
-        }
-#endif
-        hk_chained_status_t chained = hk_chained_fixups_iterate_file_binds(
-            &cached_fixups, cached_slice, cached_slice_size, cached_mappings, cached_collected.count,
-            chained_bind_cb, &ctx);
-        // Parse done: nothing below borrows the cache entry, so release it
-        // before touching the symbol cache (lock order: file -> symbol).
-        pthread_mutex_unlock(&g_rebind_file_cache_lock);
-        if (ctx.overflow) return HK_REBIND_TOO_MANY_SITES;
-        if (ctx.pac_mismatch) return HK_REBIND_PAC_MISMATCH;
-        if (ctx.malformed || chained == HK_CHAINED_MALFORMED)
-            return HK_REBIND_MALFORMED_IMAGE;
-        if (chained != HK_CHAINED_OK) return HK_REBIND_UNSUPPORTED_FORMAT;
-        // Always cache, even for not-found (count 0) — so next hook for same
-        // image+symbol can return NOT_FOUND without re-scanning thousands of binds.
-        {
-            pthread_mutex_lock(&g_rebind_symbol_cache_lock);
-            int victim = -1;
-            for (int i = 0; i < HK_REBIND_SYMBOL_CACHE_SIZE; i++) {
-                if (!g_rebind_symbol_cache[i].valid) { victim = i; break; }
-            }
-            if (victim == -1) {
-                victim = g_rebind_symbol_cache_next % HK_REBIND_SYMBOL_CACHE_SIZE;
-                free(g_rebind_symbol_cache[victim].path);
-                free(g_rebind_symbol_cache[victim].symbol);
-                memset(&g_rebind_symbol_cache[victim], 0, sizeof(g_rebind_symbol_cache[victim]));
-                g_rebind_symbol_cache_next = (victim + 1) % HK_REBIND_SYMBOL_CACHE_SIZE;
-            }
-            size_t plen = strlen(target->image_path) + 1;
-            size_t slen = strlen(symbol_name) + 1;
-            char *p = (char *)malloc(plen);
-            char *s = (char *)malloc(slen);
-            if (p && s) {
-                memcpy(p, target->image_path, plen);
-                memcpy(s, symbol_name, slen);
-                g_rebind_symbol_cache[victim].path = p;
-                g_rebind_symbol_cache[victim].symbol = s;
-                g_rebind_symbol_cache[victim].image_base = target->image_base;
-                g_rebind_symbol_cache[victim].convention = convention;
-                g_rebind_symbol_cache[victim].count = plan->count;
-                for (uint32_t i = 0; i < plan->count; i++) {
-                    g_rebind_symbol_cache[victim].sites[i].address = plan->sites[i].address;
-                    g_rebind_symbol_cache[victim].sites[i].addend = plan->sites[i].addend;
-                    g_rebind_symbol_cache[victim].sites[i].schema = plan->sites[i].schema;
-                    g_rebind_symbol_cache[victim].sites[i].weak = plan->sites[i].weak_import;
-                }
-                g_rebind_symbol_cache[victim].valid = true;
-            } else {
-                free(p); free(s);
-            }
-            pthread_mutex_unlock(&g_rebind_symbol_cache_lock);
-        }
-        return plan->count ? HK_REBIND_OK : HK_REBIND_NOT_FOUND;
-    }
-
-    // Miss: full load then populate cache
-    file_view_t file;
-    if (!open_file_view(target, &file)) {
-        return HK_REBIND_METADATA_UNAVAILABLE;
-    }
-    const void *slice = NULL;
-    size_t slice_size = 0;
-    hk_macho_status_t macho = hk_macho_select_slice(
-        file.base, file.size, loaded_header->cputype, loaded_header->cpusubtype,
-        &slice, &slice_size);
-    if (macho != HK_MACHO_OK) {
-        close_file_view(&file);
-        return macho == HK_MACHO_NOT_FOUND ? HK_REBIND_UNSUPPORTED_FORMAT
-                                            : HK_REBIND_MALFORMED_IMAGE;
-    }
-    uint8_t live_uuid[16], file_uuid[16];
-    size_t live_size = HK_MACHO_HEADER_64_SIZE + loaded_header->sizeofcmds;
-    if (hk_macho_copy_uuid(target->image_base, live_size, live_uuid) != HK_MACHO_OK ||
-        hk_macho_copy_uuid(slice, slice_size, file_uuid) != HK_MACHO_OK ||
-        memcmp(live_uuid, file_uuid, sizeof(live_uuid)) != 0) {
-        close_file_view(&file);
+    } else if (!hk_pac_slot_matches((uintptr_t)value, &use->schema, use->address)) {
+        return HK_REBIND_PAC_MISMATCH;
+    } else if (__builtin_sub_overflow(hk_pac_strip_slot((uintptr_t)value, &use->schema),
+                                      use->addend, &target)) {
         return HK_REBIND_MALFORMED_IMAGE;
     }
-    size_t fixup_offset = 0, fixup_size = 0;
-    if (hk_macho_find_chained_fixups(slice, slice_size, &fixup_offset,
-                                     &fixup_size) != HK_MACHO_OK) {
-        close_file_view(&file);
-        return HK_REBIND_MALFORMED_IMAGE;
-    }
-    hk_chained_fixups_t fixups;
-    hk_chained_status_t chained = hk_chained_fixups_parse(
-        (const uint8_t *)slice + fixup_offset, fixup_size, &fixups);
-    if (chained != HK_CHAINED_OK) {
-        close_file_view(&file);
-        return chained == HK_CHAINED_UNSUPPORTED_FORMAT ||
-                       chained == HK_CHAINED_UNSUPPORTED_VERSION
-            ? HK_REBIND_UNSUPPORTED_FORMAT : HK_REBIND_MALFORMED_IMAGE;
-    }
-    segment_collect_t collected;
-    memset(&collected, 0, sizeof(collected));
-    if (hk_macho_iterate_segments(slice, slice_size, collect_segment,
-                                   &collected) != HK_MACHO_OK ||
-        collected.overflow || collected.count == 0) {
-        close_file_view(&file);
-        return collected.overflow ? HK_REBIND_UNSUPPORTED_FORMAT
-                                  : HK_REBIND_MALFORMED_IMAGE;
-    }
-    uint64_t preferred = UINT64_MAX;
-    for (uint32_t i = 0; i < collected.count; i++) {
-        hk_macho_segment_t *segment = &collected.segments[i];
-        if (strcmp(segment->segname, "__PAGEZERO") != 0 &&
-            segment->vmaddr < preferred) {
-            preferred = segment->vmaddr;
-        }
-    }
-    if (preferred == UINT64_MAX) {
-        close_file_view(&file);
-        return HK_REBIND_MALFORMED_IMAGE;
-    }
-    hk_chained_segment_mapping_t mappings[HK_REBIND_MAX_SEGMENTS];
-    for (uint32_t i = 0; i < collected.count; i++) {
-        hk_macho_segment_t *segment = &collected.segments[i];
-        if (strcmp(segment->segname, "__PAGEZERO") == 0) {
-            memset(&mappings[i], 0, sizeof(mappings[i]));
-            continue;
-        }
-        if (segment->vmaddr < preferred || segment->fileoff > slice_size ||
-            segment->filesize > slice_size - segment->fileoff) {
-            close_file_view(&file);
-            return HK_REBIND_MALFORMED_IMAGE;
-        }
-        mappings[i].image_offset = segment->vmaddr - preferred;
-        mappings[i].file_offset = segment->fileoff;
-        mappings[i].file_size = segment->filesize;
-    }
-    // Parse first against this thread's own mapping; publish to the cache
-    // only after. Publishing first would let a concurrent prepare evict this
-    // entry and unmap the blob while the parse below still reads it.
-    chained_ctx_t ctx = {
-        .fixups = &fixups,
-        .candidates = candidates,
-        .image_base = (uintptr_t)target->image_base,
-        .image_size = target->image_size,
-        .plan = plan,
+    *out_site = (hk_rebind_site_t){
+        .use = *use,
+        .original = value,
+        .callable_original = hk_pac_make_callable(target),
     };
-#ifdef HK_REBIND_TEST
-    if (hk_rebind_parse_hook_for_testing) {
-        hk_rebind_parse_hook_for_testing(false, target->image_path,
-                                         target->image_base);
-    }
-#endif
-    chained = hk_chained_fixups_iterate_file_binds(
-        &fixups, slice, slice_size, mappings, collected.count,
-        chained_bind_cb, &ctx);
-    // Populate cache (keep file mapped) — 4-entry with eviction. Runs for
-    // deterministic parse outcomes too, as before: a cached entry replays the
-    // same verdict without re-reading the file.
-    if (target->image_path) {
-        pthread_mutex_lock(&g_rebind_file_cache_lock);
-        int victim = -1;
-        for (int i = 0; i < HK_REBIND_FILE_CACHE_SIZE; i++) {
-            if (!g_rebind_file_cache[i].valid) { victim = i; break; }
-        }
-        if (victim == -1) {
-            victim = g_rebind_file_cache_next % HK_REBIND_FILE_CACHE_SIZE;
-            if (g_rebind_file_cache[victim].valid) {
-                free(g_rebind_file_cache[victim].path);
-                close_file_view(&g_rebind_file_cache[victim].file);
-                memset(&g_rebind_file_cache[victim], 0, sizeof(g_rebind_file_cache[victim]));
-            }
-            g_rebind_file_cache_next = (victim + 1) % HK_REBIND_FILE_CACHE_SIZE;
-        }
-        size_t _path_len = strlen(target->image_path) + 1;
-        g_rebind_file_cache[victim].path = (char *)malloc(_path_len);
-        if (g_rebind_file_cache[victim].path) memcpy(g_rebind_file_cache[victim].path, target->image_path, _path_len);
-        g_rebind_file_cache[victim].image_base = target->image_base;
-        g_rebind_file_cache[victim].cputype = loaded_header->cputype;
-        g_rebind_file_cache[victim].cpusubtype = loaded_header->cpusubtype;
-        g_rebind_file_cache[victim].file = file;
-        g_rebind_file_cache[victim].slice = slice;
-        g_rebind_file_cache[victim].slice_size = slice_size;
-        g_rebind_file_cache[victim].fixups = fixups;
-        g_rebind_file_cache[victim].collected = collected;
-        memcpy(g_rebind_file_cache[victim].mappings, mappings, sizeof(mappings));
-        g_rebind_file_cache[victim].preferred = preferred;
-        g_rebind_file_cache[victim].valid = (g_rebind_file_cache[victim].path != NULL);
-        if (!g_rebind_file_cache[victim].valid) {
-            close_file_view(&file);
-            memset(&g_rebind_file_cache[victim], 0, sizeof(g_rebind_file_cache[victim]));
-        } else {
-            file.base = NULL;
-            file.size = 0;
-            file.mapped = false;
-        }
-        pthread_mutex_unlock(&g_rebind_file_cache_lock);
-    } else if (file.mapped) {
-        // No image_path: nothing to publish, and the parse above is done, so
-        // release this thread's mapping here. (When published, the entry owns
-        // the mapping instead and file.mapped is already false.)
-        close_file_view(&file);
-    }
-    if (ctx.overflow) return HK_REBIND_TOO_MANY_SITES;
-    if (ctx.pac_mismatch) return HK_REBIND_PAC_MISMATCH;
-    if (ctx.malformed || chained == HK_CHAINED_MALFORMED)
-        return HK_REBIND_MALFORMED_IMAGE;
-    if (chained != HK_CHAINED_OK) return HK_REBIND_UNSUPPORTED_FORMAT;
-    {
-        pthread_mutex_lock(&g_rebind_symbol_cache_lock);
-        int existing = -1;
-        for (int i = 0; i < HK_REBIND_SYMBOL_CACHE_SIZE; i++) {
-            if (!g_rebind_symbol_cache[i].valid) continue;
-            if (g_rebind_symbol_cache[i].image_base != target->image_base) continue;
-            if (g_rebind_symbol_cache[i].convention != convention) continue;
-            if (!g_rebind_symbol_cache[i].path || !g_rebind_symbol_cache[i].symbol) continue;
-            if (strcmp(g_rebind_symbol_cache[i].path, target->image_path) != 0) continue;
-            if (strcmp(g_rebind_symbol_cache[i].symbol, symbol_name) != 0) continue;
-            existing = i;
-            break;
-        }
-        if (existing == -1) {
-            int victim = -1;
-            for (int i = 0; i < HK_REBIND_SYMBOL_CACHE_SIZE; i++) {
-                if (!g_rebind_symbol_cache[i].valid) { victim = i; break; }
-            }
-            if (victim == -1) {
-                victim = g_rebind_symbol_cache_next % HK_REBIND_SYMBOL_CACHE_SIZE;
-                free(g_rebind_symbol_cache[victim].path);
-                free(g_rebind_symbol_cache[victim].symbol);
-                memset(&g_rebind_symbol_cache[victim], 0, sizeof(g_rebind_symbol_cache[victim]));
-                g_rebind_symbol_cache_next = (victim + 1) % HK_REBIND_SYMBOL_CACHE_SIZE;
-            }
-            size_t plen = strlen(target->image_path) + 1;
-            size_t slen = strlen(symbol_name) + 1;
-            char *p = (char *)malloc(plen);
-            char *s = (char *)malloc(slen);
-            if (p && s) {
-                memcpy(p, target->image_path, plen);
-                memcpy(s, symbol_name, slen);
-                g_rebind_symbol_cache[victim].path = p;
-                g_rebind_symbol_cache[victim].symbol = s;
-                g_rebind_symbol_cache[victim].image_base = target->image_base;
-                g_rebind_symbol_cache[victim].convention = convention;
-                g_rebind_symbol_cache[victim].count = plan->count;
-                for (uint32_t i = 0; i < plan->count; i++) {
-                    g_rebind_symbol_cache[victim].sites[i].address = plan->sites[i].address;
-                    g_rebind_symbol_cache[victim].sites[i].addend = plan->sites[i].addend;
-                    g_rebind_symbol_cache[victim].sites[i].schema = plan->sites[i].schema;
-                    g_rebind_symbol_cache[victim].sites[i].weak = plan->sites[i].weak_import;
-                }
-                g_rebind_symbol_cache[victim].valid = true;
-            } else {
-                free(p); free(s);
-            }
-        }
-        pthread_mutex_unlock(&g_rebind_symbol_cache_lock);
-    }
-    return plan->count ? HK_REBIND_OK : HK_REBIND_NOT_FOUND;
-}
-
-static hk_rebind_status_t finalize_plan(hk_rebind_plan_t *plan) {
-    if (plan->count == 0) {
-        return HK_REBIND_NOT_FOUND;
-    }
-    plan->original = plan->sites[0].callable_original;
-    plan->originals_agree = true;
-    for (uint32_t i = 1; i < plan->count; i++) {
-        if (plan->sites[i].callable_original != plan->original) {
-            plan->originals_agree = false;
-            break;
-        }
-    }
     return HK_REBIND_OK;
 }
 
-#if defined(__APPLE__)
-extern const void *_dyld_get_shared_cache_range(size_t *length)
-    __attribute__((weak_import));
-#endif
-
-static void live_cache_range(const hk_rebind_target_t *target,
-                             const void **out_base, size_t *out_size,
-                             bool *out_immutable) {
-    *out_base = target->cache_base;
-    *out_size = target->cache_size;
-    *out_immutable = false;
-#if defined(__APPLE__)
-    if (!*out_base && _dyld_get_shared_cache_range) {
-        *out_base = _dyld_get_shared_cache_range(out_size);
-        // The live shared cache is read-only and mapped for the process
-        // lifetime, so its patch table and name pool cannot change under a
-        // reuse. A caller-supplied range is a test seam over mutable memory
-        // and never earns that claim.
-        *out_immutable = *out_base != NULL && *out_size != 0;
-    }
-#endif
-}
-
-hk_rebind_status_t hk_rebind_prepare_with_lookup(const hk_rebind_target_t *target,
-                                     const char *symbol_name,
-                                     hk_symbol_name_convention_t convention,
-                                     hk_rebind_plan_t *out_plan,
-                                     hk_cache_patch_lookup_t *lookup) {
-    if (!target || !target->image_base || !symbol_name || !out_plan) {
-        return HK_REBIND_INVALID_ARGUMENT;
-    }
-    memset(out_plan, 0, sizeof(*out_plan));
-
-    // The same linker-form expansion every other resolver uses, from the one
-    // place it lives.
-    hk_symbol_candidates_t candidates;
-    if (hk_symbol_build_candidates(symbol_name, convention, &candidates) != HK_RESOLVE_OK) {
-        return HK_REBIND_INVALID_ARGUMENT;
-    }
-
-    const void *image = target->image_base;
-    size_t size = target->image_size;
-
-    hk_macho_header_t loaded_header;
-    if (hk_macho_peek_header(image, HK_MACHO_HEADER_64_SIZE,
-                             &loaded_header) != HK_MACHO_OK ||
-        (size_t)loaded_header.sizeofcmds > SIZE_MAX - HK_MACHO_HEADER_64_SIZE) {
-        return HK_REBIND_MALFORMED_IMAGE;
-    }
-    const size_t header_size = HK_MACHO_HEADER_64_SIZE + loaded_header.sizeofcmds;
-    if (size < header_size) {
-        return HK_REBIND_MALFORMED_IMAGE;
-    }
-
-    // Cached images no longer carry their input bind chains. The live cache
-    // patch table is dyld's authoritative symbol-to-use map.
-    const void *cache_base = NULL;
-    size_t cache_size = 0;
-    bool cache_immutable = false;
-    live_cache_range(target, &cache_base, &cache_size, &cache_immutable);
-    if (cache_base && (uintptr_t)image >= (uintptr_t)cache_base &&
-        (uintptr_t)image - (uintptr_t)cache_base < cache_size) {
-        hk_cache_patch_target_t cache_target;
-        memset(&cache_target, 0, sizeof(cache_target));
-        cache_target.cache_base = cache_base;
-        cache_target.cache_size = cache_size;
-        cache_target.immutable_metadata = cache_immutable;
-        cache_target.image_header = image;
-        cache_target.image_header_size = header_size;
-        cache_target.image_slide = target->slide;
-        cache_target.image_path = target->image_path;
-        cache_target.uuid_present = target->uuid_present;
-        memcpy(cache_target.uuid, target->uuid, sizeof(cache_target.uuid));
-        cache_target.include_shared_got = target->include_shared_cache_got;
-        cache_collect_ctx_t collect = { .plan = out_plan };
-        hk_cache_patch_status_t status = hk_dyld_cache_iterate_symbol_uses_with_lookup(
-            &cache_target, symbol_name, convention, cache_patch_cb, &collect, lookup);
-        if (collect.overflow) return HK_REBIND_TOO_MANY_SITES;
-        if (collect.pac_mismatch) return HK_REBIND_PAC_MISMATCH;
-        if (collect.malformed) return HK_REBIND_MALFORMED_IMAGE;
-        switch (status) {
-        case HK_CACHE_PATCH_OK:
-        case HK_CACHE_PATCH_NOT_FOUND:
-            return status == HK_CACHE_PATCH_OK ? finalize_plan(out_plan) : HK_REBIND_NOT_FOUND;
-        case HK_CACHE_PATCH_SCOPE_UNREPRESENTABLE:
-            return HK_REBIND_SCOPE_UNREPRESENTABLE;
-        case HK_CACHE_PATCH_UNSUPPORTED:
-            return HK_REBIND_UNSUPPORTED_FORMAT;
-        case HK_CACHE_PATCH_NO_METADATA:
-            break; // genuine legacy cache: try LC_DYSYMTAB below
-        case HK_CACHE_PATCH_NOT_CACHE:
-        case HK_CACHE_PATCH_INVALID_ARGUMENT:
-        case HK_CACHE_PATCH_MALFORMED:
-        default:
-            return HK_REBIND_MALFORMED_IMAGE;
-        }
-    }
-
-    // A chained-fixup command is authoritative. Walk the original file words,
-    // never the live slots dyld has already resolved and PAC-signed.
-    size_t chained_command = 0;
-    uint32_t chained_command_size = 0;
-    hk_macho_status_t chain_command_status = hk_macho_find_load_command(
-        image, header_size, HK_LC_DYLD_CHAINED_FIXUPS,
-        &chained_command, &chained_command_size);
-    if (chain_command_status == HK_MACHO_OK) {
-        (void)chained_command;
-        if (chained_command_size < HK_LINKEDIT_DATA_CMD_SIZE) {
-            return HK_REBIND_MALFORMED_IMAGE;
-        }
-        hk_rebind_status_t status = prepare_file_chains(
-            target, symbol_name, convention, &candidates, &loaded_header, out_plan);
-        return status == HK_REBIND_OK ? finalize_plan(out_plan) : status;
-    }
-    if (chain_command_status != HK_MACHO_NOT_FOUND) {
-        return HK_REBIND_MALFORMED_IMAGE;
-    }
-
-    // Legacy image: LC_DYSYMTAB is authoritative.
-    hk_import_tables_t tables;
-    hk_import_status_t import_status = hk_import_tables_from_loaded_image(
-        image, header_size, target->slide, &tables);
-    if (import_status != HK_IMPORT_OK) {
-        return HK_REBIND_MALFORMED_IMAGE;
-    }
-    if (!tables.indirect_symbols) {
+hk_rebind_status_t hk_rebind_capture(const hk_import_use_list_t *uses,
+                                     hk_rebind_plan_t **out_plan) {
+    if (uses->count == 0) {
         return HK_REBIND_NOT_FOUND;
     }
-    collect_ctx_t collect = {
-        .candidates = &candidates,
-        .slide = target->slide,
-        .plan = out_plan,
-        .error = ADD_SITE_OK,
-    };
-    import_status = hk_import_slots_iterate(
-        image, header_size, &tables, dysymtab_slot_cb, &collect);
-    if (collect.error == ADD_SITE_OVERFLOW) return HK_REBIND_TOO_MANY_SITES;
-    if (collect.error == ADD_SITE_PAC_MISMATCH) return HK_REBIND_PAC_MISMATCH;
-    if (collect.error == ADD_SITE_MALFORMED || import_status != HK_IMPORT_OK) {
-        return HK_REBIND_MALFORMED_IMAGE;
+    hk_rebind_plan_t *plan =
+        malloc(sizeof(*plan) + uses->count * sizeof(plan->sites[0]));
+    if (!plan) {
+        return HK_REBIND_OUT_OF_MEMORY;
     }
-    return finalize_plan(out_plan);
-}
-
-// ---- phase 2: commit ----------------------------------------------------
-
-bool hk_rebind_replacement_for_site(const hk_rebind_site_t *site,
-                                    uint64_t replacement,
-                                    uint64_t *out_value) {
-    if (!site || !out_value) {
-        return false;
-    }
-    uintptr_t adjusted = 0;
-    if (!checked_adjust(hk_pac_strip_code((uintptr_t)replacement),
-                        site->addend, true, &adjusted)) {
-        return false;
-    }
-    *out_value = hk_pac_sign_slot(adjusted, &site->schema, site->address);
-    return true;
-}
-
-static void record_artifact(hk_artifact_sink_t *sink, const hk_rebind_site_t *site,
-                            uint64_t replacement, hk_mutation_state_t mutation) {
-    if (!sink) {
-        return;
-    }
-    hk_artifact_t a;
-    memset(&a, 0, sizeof(a));
-    a.struct_size = sizeof(a);
-    a.struct_version = HK_ABI_VERSION_3_0;
-    a.kind = HK_ARTIFACT_IMPORT_SLOT;
-    a.state = hk_artifact_state_for_mutation(mutation);
-    a.effects = HK_EFFECT_IMPORT_MUTATION;
-    a.import_slot_address = site->address;
-    a.address = site->address;
-    a.original_pointer = (void *)(uintptr_t)site->original;
-    a.replacement_pointer = (void *)(uintptr_t)replacement;
-    // Restoring a slot is a plain store of the value we already hold, so this
-    // is genuinely reversible -- unlike a relocated inline patch.
-    a.mechanically_reversible = true;
-    a.safe_to_reverse_after_activation = mutation == HK_MUTATION_COMPLETE;
-    (void)hk_artifact_sink_record(sink, &a);
-}
-
-static bool rebind_predecessor_matches(const hk_rebind_plan_t *plan,
-                                       const hk_artifact_sink_t *expected) {
-    if (!expected || !expected->require_predecessor_match) {
-        return true;
-    }
-    const uint64_t predecessor =
-        (uint64_t)(uintptr_t)expected->required_predecessor;
-    for (uint32_t i = 0; i < plan->count; i++) {
-        if (plan->sites[i].callable_original != predecessor) {
-            return false;
+    plan->count = uses->count;
+    plan->originals_agree = true;
+    for (size_t i = 0; i < uses->count; i++) {
+        const hk_rebind_status_t status = capture_site(&uses->items[i], &plan->sites[i]);
+        if (status != HK_REBIND_OK) {
+            free(plan);
+            return status;
         }
+        plan->originals_agree &=
+            plan->sites[i].callable_original == plan->sites[0].callable_original;
     }
-    return true;
+    plan->original = plan->sites[0].callable_original;
+    *out_plan = plan;
+    return HK_REBIND_OK;
+}
+
+static bool matches_predecessor(const hk_rebind_plan_t *plan,
+                                const hk_predecessor_t *expected) {
+    return !expected->required ||
+           (plan->originals_agree && plan->original == (uintptr_t)expected->head);
 }
 
 bool hk_rebind_revalidate(const hk_rebind_plan_t *plan,
-                          const hk_artifact_sink_t *expected) {
-    if (!plan || !rebind_predecessor_matches(plan, expected)) {
+                          const hk_predecessor_t *expected) {
+    if (!matches_predecessor(plan, expected)) {
         return false;
     }
-    for (uint32_t i = 0; i < plan->count; i++) {
-        if (hk_rebind_read_slot(plan->sites[i].address) !=
-            plan->sites[i].original) {
+    for (size_t i = 0; i < plan->count; i++) {
+        if (read_slot(plan->sites[i].use.address) != plan->sites[i].original) {
             return false;
         }
     }
     return true;
 }
 
-hk_mutation_state_t hk_rebind_commit(const hk_rebind_target_t *target,
-                                     const hk_rebind_plan_t *plan,
-                                     uint64_t replacement,
-                                     hk_artifact_sink_t *sink,
-                                     uint32_t *out_written) {
-    if (out_written) {
-        *out_written = 0;
+// What the slot must hold to reach the replacement.
+static bool slot_value(const hk_rebind_site_t *site, void *replacement,
+                       uint64_t *out_value) {
+    uintptr_t target;
+    if (__builtin_add_overflow(hk_pac_strip_code((uintptr_t)replacement),
+                               site->use.addend, &target)) {
+        return false;
     }
-    if (!target || !plan || !target->write || plan->count == 0) {
-        return HK_MUTATION_NONE;  // nothing attempted, nothing touched
-    }
+    *out_value = hk_pac_sign_slot(target, &site->use.schema, site->use.address);
+    return true;
+}
 
-    uint64_t replacements[HK_REBIND_MAX_SITES];
-    for (uint32_t i = 0; i < plan->count; i++) {
-        if (!hk_rebind_replacement_for_site(&plan->sites[i], replacement,
-                                            &replacements[i])) {
+static void record_site(hk_artifact_sink_t *sink, const hk_rebind_site_t *site,
+                        uint64_t value, hk_mutation_state_t mutation) {
+    hk_artifact_t artifact = hk_artifact_make(
+        HK_ARTIFACT_IMPORT_SLOT, HK_EFFECT_IMPORT_MUTATION, mutation, true);
+    artifact.address = site->use.address;
+    artifact.import_slot_address = site->use.address;
+    artifact.original_pointer = (void *)(uintptr_t)site->original;
+    artifact.replacement_pointer = (void *)(uintptr_t)value;
+    (void)hk_artifact_sink_record(sink, &artifact);
+}
+
+hk_mutation_state_t hk_rebind_commit(const hk_rebind_plan_t *plan, void *replacement,
+                                     hk_rebind_write_fn write, void *write_ctx,
+                                     hk_artifact_sink_t *sink) {
+    if (!matches_predecessor(plan, &sink->predecessor)) {
+        return HK_MUTATION_NONE;
+    }
+    uint64_t value;
+    for (size_t i = 0; i < plan->count; i++) {
+        if (!slot_value(&plan->sites[i], replacement, &value)) {
             return HK_MUTATION_NONE;
         }
     }
-
-    if (!rebind_predecessor_matches(plan, sink)) {
-        return HK_MUTATION_NONE;
-    }
-
-    uint32_t written = 0;
-    for (uint32_t i = 0; i < plan->count; i++) {
+    for (size_t i = 0; i < plan->count; i++) {
         const hk_rebind_site_t *site = &plan->sites[i];
-        uint64_t site_replacement = replacements[i];
-
-        // Invariant #3: revalidate immediately before the write. If the slot
-        // no longer holds what prepare saw, something else changed it since --
-        // possibly another hooking consumer -- and writing would silently
-        // destroy their work.
-        if (hk_rebind_read_slot(site->address) != site->original) {
-            // Refusing on the FIRST site means nothing was touched; refusing
-            // later means the image is already mixed.
-            if (out_written) { *out_written = written; }
-            return (written == 0) ? HK_MUTATION_NONE : HK_MUTATION_PARTIAL;
+        hk_mutation_state_t mutation = HK_MUTATION_NONE;
+        if (read_slot(site->use.address) == site->original) {
+            (void)slot_value(site, replacement, &value);
+            mutation = write(write_ctx, site->use.address, value);
         }
-
-        hk_mutation_state_t mutation = target->write(target->write_ctx, site->address, site_replacement);
-        if (mutation != HK_MUTATION_NONE)
-            record_artifact(sink, site, site_replacement, mutation);
+        if (mutation == HK_MUTATION_NONE) {
+            return i == 0 ? HK_MUTATION_NONE : HK_MUTATION_PARTIAL;
+        }
+        mutation = hk_mutation_normalize(mutation);
+        record_site(sink, site, value, mutation);
         if (mutation != HK_MUTATION_COMPLETE) {
-            if (out_written) { *out_written = written; }
-            // Invariant #4: after a partial mutation no fallback may be
-            // attempted, so this must be reported as PARTIAL, never as a
-            // clean failure the router could retry elsewhere.
-            if (mutation == HK_MUTATION_NONE)
-                return (written == 0) ? HK_MUTATION_NONE : HK_MUTATION_PARTIAL;
-            return mutation == HK_MUTATION_PARTIAL ? HK_MUTATION_PARTIAL : HK_MUTATION_UNKNOWN;
+            return mutation;
         }
-        written++;
-    }
-
-    if (out_written) {
-        *out_written = written;
     }
     return HK_MUTATION_COMPLETE;
 }
 
-hk_rebind_status_t hk_rebind_prepare(const hk_rebind_target_t *target,
-                                     const char *symbol_name,
-                                     hk_symbol_name_convention_t convention,
-                                     hk_rebind_plan_t *out_plan) {
-    return hk_rebind_prepare_with_lookup(target, symbol_name, convention, out_plan, NULL);
+bool hk_rebind_verify(const hk_rebind_plan_t *plan, void *replacement) {
+    for (size_t i = 0; i < plan->count; i++) {
+        uint64_t value;
+        if (!slot_value(&plan->sites[i], replacement, &value) ||
+            read_slot(plan->sites[i].use.address) != value) {
+            return false;
+        }
+    }
+    return true;
 }
+
+static hk_prepare_result_t refuse(hk_rebind_status_t status, hk_prepare_diag_t *diag) {
+    switch (status) {
+    case HK_REBIND_NOT_FOUND:
+        return hk_engine_refuse(diag, status, "the image imports no such symbol");
+    case HK_REBIND_MALFORMED_IMAGE:
+        return hk_engine_refuse(diag, status,
+            "the image's import metadata is structurally invalid");
+    case HK_REBIND_METADATA_UNAVAILABLE:
+        return hk_engine_refuse(diag, status,
+            "authoritative on-disk import metadata is unavailable");
+    case HK_REBIND_PAC_MISMATCH:
+        return hk_engine_refuse(diag, status,
+            "an authenticated import slot does not match its declared PAC schema");
+    case HK_REBIND_UNSUPPORTED_FORMAT:
+        return hk_engine_refuse(diag, status,
+            "the image uses an unsupported chained-fixup or cache-patch format");
+    case HK_REBIND_SCOPE_UNREPRESENTABLE:
+        return hk_engine_refuse(diag, status,
+            "shared-cache GOT uses cannot represent the requested caller scope");
+    case HK_REBIND_OUT_OF_MEMORY:
+        return hk_engine_refuse(diag, 0, "out of memory");
+    case HK_REBIND_INVALID_ARGUMENT:
+    case HK_REBIND_OK:
+        break;
+    }
+    return hk_engine_refuse(diag, status, "invalid rebind target");
+}
+
+typedef struct {
+    const hk_symbol_target_t *target;
+    hk_import_use_list_t uses;
+    hk_rebind_status_t status;
+} catalog_search_t;
+
+static bool find_in_image(void *opaque, const hk_image_entry_t *entry) {
+    catalog_search_t *search = opaque;
+    hk_rebind_image_t image = {
+        .header = entry->header,
+        .slide = entry->slide,
+        .path = entry->path,
+        .uuid_present = entry->uuid_present,
+        .include_shared_cache_got =
+            search->target->caller_image_scope.kind == HK_IMAGE_ANY_LOADED,
+    };
+    memcpy(image.uuid, entry->uuid, sizeof(image.uuid));
+    search->status = hk_rebind_find_uses(&image, search->target->name,
+                                         search->target->name_convention, &search->uses);
+    return search->status == HK_REBIND_OK;
+}
+
+static hk_prepare_result_t rebind_prepare(void *engine_ctx, const hk_hook_spec_t *spec,
+                                          void **out_prepared,
+                                          hk_prepare_diag_t *out_diag) {
+    const hk_rebind_engine_ctx_t *ctx = engine_ctx;
+    // The slots are the importer's, so caller_image_scope is what selects
+    // images. defining_image is not checked: a slot does not say who exports
+    // the symbol.
+    catalog_search_t search = { .target = &spec->target.symbol };
+    hk_image_catalog_match(ctx->catalog, &search.target->caller_image_scope,
+                           find_in_image, &search);
+    hk_rebind_plan_t *plan = NULL;
+    if (search.status == HK_REBIND_OK) {
+        search.status = hk_rebind_capture(&search.uses, &plan);
+    }
+    free(search.uses.items);
+    if (search.status != HK_REBIND_OK) {
+        return refuse(search.status, out_diag);
+    }
+    if (spec->original_requirement != HK_ORIGINAL_NONE &&
+        (!plan->originals_agree || plan->original == 0)) {
+        free(plan);
+        return hk_engine_refuse(out_diag, 0, "rebind sites have no single original");
+    }
+    *out_prepared = plan;
+    return HK_PREPARE_OK;
+}
+
+static bool rebind_revalidate(void *engine_ctx, const hk_hook_spec_t *spec,
+                              void *prepared, const hk_predecessor_t *expected) {
+    (void)engine_ctx;
+    (void)spec;
+    return hk_rebind_revalidate(prepared, expected);
+}
+
+static hk_mutation_state_t rebind_commit(void *engine_ctx, const hk_hook_spec_t *spec,
+                                         void *prepared, hk_artifact_sink_t *sink) {
+    const hk_rebind_engine_ctx_t *ctx = engine_ctx;
+    const hk_rebind_plan_t *plan = prepared;
+    if (plan->originals_agree && plan->original) {
+        hk_artifact_sink_publish_original(sink, (void *)(uintptr_t)plan->original);
+    }
+    return hk_rebind_commit(plan, spec->replacement, ctx->write, ctx->write_ctx, sink);
+}
+
+static hk_verify_result_t rebind_verify(void *engine_ctx, const hk_hook_spec_t *spec,
+                                        void *prepared, hk_verify_diag_t *out_diag) {
+    (void)engine_ctx;
+    if (!hk_rebind_verify(prepared, spec->replacement)) {
+        out_diag->error_message = "rebind slot readback does not match the replacement";
+        return HK_VERIFY_FAILED;
+    }
+    return HK_VERIFY_OK;
+}
+
+static void rebind_release(void *engine_ctx, void *prepared) {
+    (void)engine_ctx;
+    free(prepared);
+}
+
+const hk_engine_vtable_t hk_rebind_engine = {
+    .capabilities = {
+        .engine_id = "fishhook",
+        HK_BUILTIN_BACKEND,
+        HK_CERTIFIED_64_BIT_IOS_15,
+        .target_kinds = HK_TARGET_KIND_BIT(HK_TARGET_FUNCTION_SYMBOL),
+        .original_requirements = HK_ORIGINAL_REQ_BIT(HK_ORIGINAL_NONE) |
+                                 HK_ORIGINAL_REQ_BIT(HK_ORIGINAL_DIRECT_PREDECESSOR),
+        .achievable_reach = HK_REACH_EXISTING_IMPORTS,
+        .commit_effects = HK_EFFECT_IMPORT_MUTATION,
+        .chainable = true,
+    },
+    .prepare = rebind_prepare,
+    .revalidate = rebind_revalidate,
+    .commit = rebind_commit,
+    .verify = rebind_verify,
+    .release = rebind_release,
+};

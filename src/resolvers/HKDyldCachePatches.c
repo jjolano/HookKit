@@ -1,999 +1,523 @@
 #include "HKDyldCachePatches.h"
 
-#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "HKByteOrder.h"
-#include "HKMachO.h"
-#include "HKSymbolResolve.h"
+#include "HKDyldCache.h"
 
-// Stable dyld_cache_header offsets. The header is append-only; mappingOffset
-// is also the version boundary used by dyld before reading newer fields.
-#define DCH_MAPPING_OFFSET       16u
-#define DCH_MAPPING_COUNT        20u
-#define DCH_IMAGES_OFFSET_OLD    24u
-#define DCH_IMAGES_COUNT_OLD     28u
-#define DCH_PATCH_INFO_ADDR     152u
-#define DCH_PATCH_INFO_SIZE     160u
-#define DCH_FORMAT_FLAGS        220u
-#define DCH_SWIFT_OPTS_SIZE     384u
-#define DCH_IMAGES_OFFSET       448u
-#define DCH_IMAGES_COUNT        452u
-#define DCH_IMAGE_INFO_SIZE      32u
-#define DCH_MAPPING_INFO_SIZE    32u
-#define DCH_TEXT_INFO_SIZE       32u
-#define DCH_IMAGES_TEXT_OFFSET  136u
-#define DCH_IMAGES_TEXT_COUNT   144u
+#define MAPPING_INFO_SIZE 32u
+#define IMAGE_INFO_SIZE   32u
+#define TEXT_INFO_SIZE    32u
 
-#define CACHE_IMAGE_PATCH_V1_SIZE     8u
-#define CACHE_EXPORT_V1_SIZE         16u
-#define CACHE_LOCATION_V1_SIZE       16u
-#define CACHE_IMAGE_PATCH_V2_SIZE    16u
-#define CACHE_IMAGE_EXPORT_V2_SIZE    8u
-#define CACHE_CLIENT_V2_SIZE         12u
-#define CACHE_CLIENT_EXPORT_V2_SIZE  12u
-#define CACHE_LOCATION_V2_SIZE        8u
-#define CACHE_GOT_CLIENT_V3_SIZE      8u
-#define CACHE_GOT_EXPORT_V3_SIZE     12u
-#define CACHE_GOT_LOCATION_V3_SIZE   16u
-#define CACHE_GOT_LOCATION_V4_SIZE   16u
+typedef struct {
+    const uint8_t *data;
+    uint64_t count;
+    size_t stride;
+} rows_t;
 
-static bool range_at(const uint8_t *base, size_t size, uint64_t offset,
-                     uint64_t count, size_t stride, const uint8_t **out) {
-    if (offset > size || count > (UINT64_MAX / (stride ? stride : 1u))) {
+// Version 1 only has images, exports, locations and names. Versions 3 and 4 add
+// the got_* tables, whose slots serve every image.
+typedef struct {
+    uint32_t version;
+    rows_t images;
+    rows_t exports;
+    rows_t clients;
+    rows_t client_exports;
+    rows_t locations;
+    rows_t names;
+    rows_t got_clients;
+    rows_t got_exports;
+    rows_t got_locations;
+} patch_table_t;
+
+typedef struct {
+    const hk_cache_patch_target_t *target;
+    const uint8_t *cache;
+    uint64_t unslid_base;
+    const uint8_t *patch;  // the table's extent in the cache
+    uint64_t patch_size;
+    uint32_t importer_index;
+    patch_table_t table;
+    hk_import_use_visit_fn visit;
+    void *ctx;
+} query_t;
+
+static bool rows_at(const query_t *query, uint64_t offset, uint64_t count,
+                    size_t stride, rows_t *out) {
+    const size_t size = query->target->cache_size;
+    if (offset > size || count > (size - offset) / stride) {
         return false;
     }
-    uint64_t bytes = count * stride;
-    if (bytes > size - offset) {
-        return false;
-    }
-    *out = base + (size_t)offset;
+    *out = (rows_t){ query->cache + (size_t)offset, count, stride };
     return true;
 }
 
-typedef struct {
-    const uint8_t *base;
-    size_t size;
-    uint64_t unslid_base;
-    const uint8_t *patch;
-    size_t patch_size;
-} cache_view_t;
-
-// The full identity of one cache view. Two views that differ here may hold
-// unrelated bytes, so nothing derived from one may be reused for the other.
-static bool cache_view_equal(const cache_view_t *a, const cache_view_t *b) {
-    return a->base == b->base && a->size == b->size &&
-           a->unslid_base == b->unslid_base && a->patch == b->patch &&
-           a->patch_size == b->patch_size;
+static const uint8_t *row(const rows_t *rows, uint64_t index) {
+    return rows->data + index * rows->stride;
 }
 
-typedef struct {
-    uint64_t defining_image;
-    uint32_t export_index;
-} cache_export_match_t;
-
-struct hk_cache_patch_lookup {
-    cache_view_t view;
-    uint32_t version;
-    hk_symbol_name_convention_t convention;
-    cache_export_match_t *matches;
-    size_t count, capacity;
-    bool complete, allocation_failed;
-#ifdef HK_CACHE_PATCH_TEST
-    size_t scans;
-#endif
-    char symbol[];
-};
-
-#ifdef HK_CACHE_PATCH_TEST
-static bool lookup_fail_allocations;
-void hk_cache_patch_lookup_fail_allocations_for_testing(bool fail) {
-    lookup_fail_allocations = fail;
-}
-size_t hk_cache_patch_lookup_scan_count(const hk_cache_patch_lookup_t *lookup) {
-    return lookup ? lookup->scans : 0;
-}
-#endif
-
-hk_cache_patch_lookup_t *hk_cache_patch_lookup_create(
-    const char *symbol_name, hk_symbol_name_convention_t convention) {
-    if (!symbol_name) return NULL;
-    size_t length = strlen(symbol_name);
-    if (length >= SIZE_MAX - sizeof(hk_cache_patch_lookup_t)) return NULL;
-#ifdef HK_CACHE_PATCH_TEST
-    if (lookup_fail_allocations) return NULL;
-#endif
-    hk_cache_patch_lookup_t *lookup = calloc(1, sizeof(*lookup) + length + 1);
-    if (lookup) {
-        memcpy(lookup->symbol, symbol_name, length + 1);
-        lookup->convention = convention;
-    }
-    return lookup;
+// A run given as two uint32s, first and count, that must lie in `rows`.
+static bool read_run(const uint8_t *fields, const rows_t *rows,
+                     uint32_t *first, uint32_t *count) {
+    *first = hk_read_u32(fields);
+    *count = hk_read_u32(fields + 4);
+    return (uint64_t)*first + *count <= rows->count;
 }
 
-void hk_cache_patch_lookup_destroy(hk_cache_patch_lookup_t *lookup) {
-    if (!lookup) return;
-    free(lookup->matches);
-    free(lookup);
-}
+// ---- The table ----
 
-static void lookup_begin(hk_cache_patch_lookup_t *lookup,
-                         const cache_view_t *view, uint32_t version) {
-    if (!cache_view_equal(&lookup->view, view) || lookup->version != version) {
-        lookup->complete = false;
-    }
-    if (!lookup->complete) {
-        lookup->count = 0;
-        lookup->view = *view;
-        lookup->version = version;
-#ifdef HK_CACHE_PATCH_TEST
-        lookup->scans++;
-#endif
-    }
-}
-
-static void lookup_append(hk_cache_patch_lookup_t *lookup, uint64_t image,
-                          uint32_t export_index) {
-    if (!lookup || lookup->allocation_failed) return;
-    if (lookup->count == lookup->capacity) {
-        size_t capacity = lookup->capacity ? lookup->capacity * 2 : 4;
-        cache_export_match_t *matches = NULL;
-        if (capacity > lookup->capacity && capacity <= SIZE_MAX / sizeof(*matches)) {
-#ifdef HK_CACHE_PATCH_TEST
-            if (!lookup_fail_allocations)
-#endif
-                matches = realloc(lookup->matches, capacity * sizeof(*matches));
-        }
-        if (!matches) {
-            lookup->allocation_failed = true;
-            return;
-        }
-        lookup->matches = matches;
-        lookup->capacity = capacity;
-    }
-    lookup->matches[lookup->count++] = (cache_export_match_t){image, export_index};
-}
-
-static bool patch_array(const cache_view_t *view, uint64_t address,
-                        uint64_t count, size_t stride, const uint8_t **out) {
-    if (address < view->unslid_base || address - view->unslid_base > view->size) {
+// One of the header's arrays: its unslid address, then its count.
+static bool read_rows(const query_t *query, uint32_t field, size_t stride,
+                      rows_t *out) {
+    if (query->patch_size < field + 16u) {
         return false;
     }
-    uint64_t offset = address - view->unslid_base;
-    if (!range_at(view->base, view->size, offset, count, stride, out)) {
+    const uint64_t offset = hk_read_u64(query->patch + field) - query->unslid_base;
+    if (!rows_at(query, offset, hk_read_u64(query->patch + field + 8), stride, out)) {
         return false;
     }
-    uintptr_t start = (uintptr_t)*out;
-    uintptr_t patch_start = (uintptr_t)view->patch;
-    uint64_t bytes = count * stride;
-    return start >= patch_start && start - patch_start <= view->patch_size &&
-           bytes <= view->patch_size - (start - patch_start);
+    const uint64_t in_patch = offset - (uint64_t)(query->patch - query->cache);
+    return in_patch <= query->patch_size &&
+           out->count <= (query->patch_size - in_patch) / stride;
 }
 
-static hk_pac_schema_t schema_v1_v3(uint32_t bits) {
-    hk_pac_schema_t schema;
-    memset(&schema, 0, sizeof(schema));
-    schema.authenticated = ((bits >> 12) & 1u) != 0;
-    schema.address_diversity = ((bits >> 13) & 1u) != 0;
-    schema.key = (hk_pac_key_t)((bits >> 14) & 3u);
-    schema.diversity = (uint16_t)(bits >> 16);
-    return schema;
-}
-
-static uint64_t addend_v1_v3(uint32_t bits) {
-    return (bits >> 7) & 0x1Fu;
-}
-
-static hk_pac_schema_t schema_v4(uint32_t bits) {
-    hk_pac_schema_t schema;
-    memset(&schema, 0, sizeof(schema));
-    schema.authenticated = (bits & 1u) != 0;
-    if (schema.authenticated) {
-        schema.address_diversity = ((bits >> 14) & 1u) != 0;
-        schema.key = ((bits >> 15) & 1u) ? HK_PAC_KEY_DA : HK_PAC_KEY_IA;
-        schema.diversity = (uint16_t)(bits >> 16);
+static hk_cache_patch_status_t load_table(query_t *query) {
+    patch_table_t *table = &query->table;
+    if (table->version == 1) {
+        return read_rows(query, 0, 8, &table->images) &&
+                       read_rows(query, 16, 16, &table->exports) &&
+                       read_rows(query, 32, 16, &table->locations) &&
+                       read_rows(query, 48, 1, &table->names)
+                   ? HK_CACHE_PATCH_OK : HK_CACHE_PATCH_MALFORMED;
     }
-    return schema;
+    if (table->version > 4) {
+        return HK_CACHE_PATCH_UNSUPPORTED;
+    }
+    if (hk_read_u32(query->patch + 4) != 0 ||
+        !read_rows(query, 8, 16, &table->images) ||
+        !read_rows(query, 24, 8, &table->exports) ||
+        !read_rows(query, 40, 12, &table->clients) ||
+        !read_rows(query, 56, 12, &table->client_exports) ||
+        !read_rows(query, 72, 8, &table->locations) ||
+        !read_rows(query, 88, 1, &table->names)) {
+        return HK_CACHE_PATCH_MALFORMED;
+    }
+    if (table->version >= 3 &&
+        (!read_rows(query, 104, 8, &table->got_clients) ||
+         !read_rows(query, 120, 12, &table->got_exports) ||
+         !read_rows(query, 136, 16, &table->got_locations) ||
+         table->got_clients.count != table->images.count)) {
+        return HK_CACHE_PATCH_MALFORMED;
+    }
+    return HK_CACHE_PATCH_OK;
 }
 
-static uint64_t addend_v4(uint32_t bits) {
-    return (bits & 1u) ? ((bits >> 9) & 0x1Fu) : (bits >> 9);
+// `kind` is non-zero for uses that are not plain pointers.
+static const char *export_name(const patch_table_t *table, uint32_t index,
+                               uint32_t *kind) {
+    const uint32_t name = hk_read_u32(row(&table->exports, index) +
+                                      (table->version == 1 ? 12 : 4));
+    *kind = table->version == 1 ? 0 : name >> 28;
+    return hk_macho_string_in(table->names.data, (size_t)table->names.count,
+                              table->version == 1 ? name : name & 0x0fffffffu);
 }
 
-static bool weak_v4(uint32_t bits) {
-    return ((bits >> 8) & 1u) != 0;
-}
+// ---- The uses of one export ----
 
 typedef struct {
     uintptr_t address;
     uintptr_t slide;
     bool found;
-} segment_contains_ctx_t;
+} segment_search_t;
 
-static bool writable_segment_contains(void *opaque, uint32_t index,
-                                      const hk_macho_segment_t *segment) {
+static bool match_writable_segment(void *opaque, uint32_t index,
+                                   const hk_macho_segment_t *segment) {
     (void)index;
-    segment_contains_ctx_t *ctx = opaque;
-    if (!(segment->initprot & 2u) || segment->vmsize == 0 ||
-        segment->vmsize > UINTPTR_MAX) {
-        return true;
+    segment_search_t *search = opaque;
+    const uintptr_t start = (uintptr_t)segment->vmaddr + search->slide;
+    const uint32_t writable = 2;  // VM_PROT_WRITE
+    search->found = (segment->initprot & writable) != 0 &&
+                    search->address - start < segment->vmsize;
+    return !search->found;
+}
+
+static bool belongs_to_importer(const query_t *query, uint64_t offset) {
+    segment_search_t search = {
+        .address = (uintptr_t)query->cache + (uintptr_t)offset,
+        .slide = query->target->image->slide,
+    };
+    return hk_macho_iterate_segments(query->target->image, match_writable_segment,
+                                     &search) == HK_MACHO_OK && search.found;
+}
+
+static hk_import_use_t decode_use(uint32_t version, uint32_t bits) {
+    if (version < 4) {
+        // addend:5 at 7, authenticated, address diversity, key:2, diversity:16
+        return (hk_import_use_t){
+            .addend = (bits >> 7) & 0x1Fu,
+            .schema = {
+                .authenticated = ((bits >> 12) & 1u) != 0,
+                .address_diversity = ((bits >> 13) & 1u) != 0,
+                .key = (hk_pac_key_t)((bits >> 14) & 3u),
+                .diversity = (uint16_t)(bits >> 16),
+            },
+        };
     }
-    // A dyld slide is signed conceptually, but HookKit's existing ABI stores
-    // it modulo uintptr_t. Unsigned addition performs the required translation
-    // for both positive and negative slides.
-    uintptr_t start = (uintptr_t)segment->vmaddr + ctx->slide;
-    if ((uintptr_t)segment->vmsize > UINTPTR_MAX - start) {
-        return true;
+    // authenticated:1, reserved:7, weak:1, then either addend:23 or
+    // addend:5, address diversity, data key, diversity:16
+    hk_import_use_t use = { .weak_import = ((bits >> 8) & 1u) != 0 };
+    if ((bits & 1u) == 0) {
+        use.addend = bits >> 9;
+        return use;
     }
-    uintptr_t end = start + (uintptr_t)segment->vmsize;
-    if (ctx->address >= start && ctx->address < end) {
-        ctx->found = true;
+    use.addend = (bits >> 9) & 0x1Fu;
+    use.schema = (hk_pac_schema_t){
+        .authenticated = true,
+        .address_diversity = ((bits >> 14) & 1u) != 0,
+        .key = ((bits >> 15) & 1u) ? HK_PAC_KEY_DA : HK_PAC_KEY_IA,
+        .diversity = (uint16_t)(bits >> 16),
+    };
+    return use;
+}
+
+static bool visit_use(const query_t *query, uint64_t offset, uint32_t bits) {
+    if (offset > query->target->cache_size - sizeof(uint64_t)) {
         return false;
     }
+    hk_import_use_t use = decode_use(query->table.version, bits);
+    use.address = (uintptr_t)query->cache + (uintptr_t)offset;
+    query->visit(query->ctx, &use);
     return true;
 }
 
-static bool belongs_to_importer(const hk_cache_patch_target_t *target,
-                                uintptr_t address) {
-    segment_contains_ctx_t ctx = {
-        .address = address,
-        .slide = target->image_slide,
-    };
-    return hk_macho_iterate_segments(target->image_header,
-                                     target->image_header_size,
-                                     writable_segment_contains, &ctx) == HK_MACHO_OK &&
-           ctx.found;
-}
-
-static hk_cache_patch_status_t emit_location(
-    const hk_cache_patch_target_t *target, const cache_view_t *view,
-    uint64_t offset, uint32_t bits, bool v4, bool shared_got,
-    hk_cache_patch_visit_fn visit, void *ctx) {
-    if (offset > view->size - sizeof(uintptr_t)) {
+// Version 1 lists an export's uses without saying whose they are.
+static hk_cache_patch_status_t visit_uses_v1(const query_t *query, uint32_t export) {
+    const rows_t *locations = &query->table.locations;
+    uint32_t first, count;
+    if (!read_run(row(&query->table.exports, export) + 4, locations, &first, &count)) {
         return HK_CACHE_PATCH_MALFORMED;
     }
-    hk_cache_patch_site_t site;
-    memset(&site, 0, sizeof(site));
-    site.address = (uintptr_t)view->base + (uintptr_t)offset;
-    site.schema = v4 ? schema_v4(bits) : schema_v1_v3(bits);
-    site.addend = (int64_t)(v4 ? addend_v4(bits) : addend_v1_v3(bits));
-    site.weak_import = v4 && weak_v4(bits);
-    site.shared_got = shared_got;
-    if (!shared_got && !belongs_to_importer(target, site.address)) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    (void)visit(ctx, &site);
-    return HK_CACHE_PATCH_OK;
-}
-
-static hk_cache_patch_status_t parse_v1(
-    const hk_cache_patch_target_t *target, const cache_view_t *view,
-    uint32_t importer_index, const hk_symbol_candidates_t *candidates,
-    hk_cache_patch_visit_fn visit, void *ctx, bool *found) {
-    (void)importer_index;
-    if (view->patch_size < 64u) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    const uint8_t *p = view->patch;
-    const uint8_t *images, *exports, *locations, *names;
-    uint64_t image_count = hk_read_u64(p + 8);
-    uint64_t export_count = hk_read_u64(p + 24);
-    uint64_t location_count = hk_read_u64(p + 40);
-    uint64_t names_size = hk_read_u64(p + 56);
-    if (!patch_array(view, hk_read_u64(p), image_count, CACHE_IMAGE_PATCH_V1_SIZE, &images) ||
-        !patch_array(view, hk_read_u64(p + 16), export_count, CACHE_EXPORT_V1_SIZE, &exports) ||
-        !patch_array(view, hk_read_u64(p + 32), location_count, CACHE_LOCATION_V1_SIZE, &locations) ||
-        !patch_array(view, hk_read_u64(p + 48), names_size, 1u, &names)) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    for (uint64_t i = 0; i < image_count; i++) {
-        const uint8_t *image = images + i * CACHE_IMAGE_PATCH_V1_SIZE;
-        uint32_t first = hk_read_u32(image);
-        uint32_t count = hk_read_u32(image + 4);
-        if ((uint64_t)first + count > export_count) {
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *location = row(locations, (uint64_t)first + i);
+        const uint32_t offset = hk_read_u32(location);
+        if (belongs_to_importer(query, offset) &&
+            !visit_use(query, offset, hk_read_u32(location + 8))) {
             return HK_CACHE_PATCH_MALFORMED;
         }
-        for (uint32_t j = 0; j < count; j++) {
-            const uint8_t *export = exports + (uint64_t)(first + j) * CACHE_EXPORT_V1_SIZE;
-            const char *name = hk_macho_string_in(names, (size_t)names_size,
-                                              hk_read_u32(export + 12));
-            if (!name) {
-                return HK_CACHE_PATCH_MALFORMED;
-            }
-            if (!hk_symbol_candidates_contain(candidates, name)) {
+    }
+    return HK_CACHE_PATCH_OK;
+}
+
+// Later versions list them per client image, relative to that image.
+static hk_cache_patch_status_t visit_client_uses(const query_t *query,
+                                                 uint32_t definer, uint32_t export) {
+    const patch_table_t *table = &query->table;
+    const uint64_t importer_offset =
+        (uint64_t)(query->target->image->base - query->cache);
+    uint32_t first_client, client_count;
+    if (!read_run(row(&table->images, definer), &table->clients, &first_client,
+                  &client_count)) {
+        return HK_CACHE_PATCH_MALFORMED;
+    }
+    for (uint32_t c = 0; c < client_count; c++) {
+        const uint8_t *client = row(&table->clients, (uint64_t)first_client + c);
+        uint32_t first_export, export_count;
+        if (!read_run(client + 4, &table->client_exports, &first_export, &export_count)) {
+            return HK_CACHE_PATCH_MALFORMED;
+        }
+        if (hk_read_u32(client) != query->importer_index) {
+            continue;
+        }
+        for (uint32_t e = 0; e < export_count; e++) {
+            const uint8_t *used = row(&table->client_exports, (uint64_t)first_export + e);
+            if (hk_read_u32(used) != export) {
                 continue;
             }
-            uint32_t loc_first = hk_read_u32(export + 4);
-            uint32_t loc_count = hk_read_u32(export + 8);
-            if ((uint64_t)loc_first + loc_count > location_count) {
+            uint32_t first, count;
+            if (!read_run(used + 4, &table->locations, &first, &count)) {
                 return HK_CACHE_PATCH_MALFORMED;
             }
-            for (uint32_t k = 0; k < loc_count; k++) {
-                const uint8_t *loc = locations +
-                    (uint64_t)(loc_first + k) * CACHE_LOCATION_V1_SIZE;
-                uint64_t offset = hk_read_u32(loc);
-                uintptr_t address = (uintptr_t)view->base + (uintptr_t)offset;
-                if (!belongs_to_importer(target, address)) {
-                    continue;
+            for (uint32_t i = 0; i < count; i++) {
+                const uint8_t *location = row(&table->locations, (uint64_t)first + i);
+                const uint64_t offset = importer_offset + hk_read_u32(location);
+                if (!belongs_to_importer(query, offset) ||
+                    !visit_use(query, offset, hk_read_u32(location + 4))) {
+                    return HK_CACHE_PATCH_MALFORMED;
                 }
-                hk_cache_patch_status_t status = emit_location(
-                    target, view, offset, hk_read_u32(loc + 8), false, false,
-                    visit, ctx);
-                if (status != HK_CACHE_PATCH_OK) {
-                    return status;
-                }
-                *found = true;
             }
         }
     }
     return HK_CACHE_PATCH_OK;
 }
 
-typedef struct {
-    const uint8_t *images;
-    uint64_t image_count;
-    const uint8_t *image_exports;
-    uint64_t image_export_count;
-    const uint8_t *clients;
-    uint64_t client_count;
-    const uint8_t *client_exports;
-    uint64_t client_export_count;
-    const uint8_t *locations;
-    uint64_t location_count;
-    const uint8_t *names;
-    uint64_t names_size;
-    const uint8_t *got_clients;
-    uint64_t got_client_count;
-    const uint8_t *got_exports;
-    uint64_t got_export_count;
-    const uint8_t *got_locations;
-    uint64_t got_location_count;
-} table_v2_t;
-
-static bool load_v2(const cache_view_t *view, uint32_t version,
-                    table_v2_t *out) {
-    const uint8_t *p = view->patch;
-    if (view->patch_size < (version >= 3 ? 152u : 104u) || hk_read_u32(p + 4) != 0) {
-        return false;
+static hk_cache_patch_status_t visit_got_uses(const query_t *query,
+                                              uint32_t definer, uint32_t export) {
+    const patch_table_t *table = &query->table;
+    uint32_t first_export, export_count;
+    if (!read_run(row(&table->got_clients, definer), &table->got_exports,
+                  &first_export, &export_count)) {
+        return HK_CACHE_PATCH_MALFORMED;
     }
-    memset(out, 0, sizeof(*out));
-#define LOAD_PAIR(field, count_field, off, stride) \
-    do { \
-        out->count_field = hk_read_u64(p + (off) + 8u); \
-        if (!patch_array(view, hk_read_u64(p + (off)), out->count_field, \
-                         (stride), &out->field)) return false; \
-    } while (0)
-    LOAD_PAIR(images, image_count, 8u, CACHE_IMAGE_PATCH_V2_SIZE);
-    LOAD_PAIR(image_exports, image_export_count, 24u, CACHE_IMAGE_EXPORT_V2_SIZE);
-    LOAD_PAIR(clients, client_count, 40u, CACHE_CLIENT_V2_SIZE);
-    LOAD_PAIR(client_exports, client_export_count, 56u, CACHE_CLIENT_EXPORT_V2_SIZE);
-    LOAD_PAIR(locations, location_count, 72u, CACHE_LOCATION_V2_SIZE);
-    LOAD_PAIR(names, names_size, 88u, 1u);
-    if (version >= 3) {
-        LOAD_PAIR(got_clients, got_client_count, 104u, CACHE_GOT_CLIENT_V3_SIZE);
-        LOAD_PAIR(got_exports, got_export_count, 120u, CACHE_GOT_EXPORT_V3_SIZE);
-        LOAD_PAIR(got_locations, got_location_count, 136u,
-                  version == 4 ? CACHE_GOT_LOCATION_V4_SIZE
-                               : CACHE_GOT_LOCATION_V3_SIZE);
-    }
-#undef LOAD_PAIR
-    return true;
-}
-
-// ---- process-scoped immutable export index ------------------------------
-//
-// A v2-v4 patch table lists every image's exports in one flat table whose
-// names live in a bounded string pool. Immutable live cache metadata therefore
-// supports an index that outlives one preparation AND one symbol: an opted-in
-// target's export names are recorded once, sorted for binary name lookup, and
-// later queries for any symbol replay their matches from the index instead of
-// rescanning every export. Entries are borrowed (names point into the cache's
-// pool) and the index holds no slot values, PAC data, or prepared plans.
-
-// Entries sort by (name, defining_image, export_index). That pair is exactly
-// the order the direct parser visits -- definitions ascending, each
-// definition's exports ascending -- so equal names replay in traversal order.
-typedef struct {
-    const char *name;       // borrowed from the cache's immutable name pool
-    uint32_t defining_image;
-    uint32_t export_index;  // global index into the image-export table
-} cache_index_entry_t;
-
-typedef struct {
-    size_t count;
-    cache_index_entry_t *entries;
-} cache_export_index_t;
-
-// One slot per distinct cache identity, filled once. Published entries are
-// never freed for the process lifetime: a query drops the lock and keeps
-// reading them, so replacing a live index in place would be a use-after-free.
-// An identity with no slot left simply keeps the direct per-symbol scan.
-// ponytail: 4 pinned slots, no eviction. Sized for the handful of cache views
-// one process maps; anything else falls back instead of churning memory.
-#define HK_CACHE_INDEX_SLOTS 4u
-static pthread_mutex_t g_cache_index_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct {
-    cache_view_t view;
-    uint32_t version;
-    cache_export_index_t index;
-} g_cache_index_slots[HK_CACHE_INDEX_SLOTS];
-static size_t g_cache_index_used;
-
-#ifdef HK_CACHE_PATCH_TEST
-// Number of built (therefore pinned) indices. There is one build per slot, so
-// this doubles as the build count the tests assert on.
-size_t hk_cache_patch_index_build_count(void) {
-    return g_cache_index_used;
-}
-
-void hk_cache_patch_index_reset_for_testing(void) {
-    pthread_mutex_lock(&g_cache_index_lock);
-    for (size_t i = 0; i < g_cache_index_used; i++) {
-        free(g_cache_index_slots[i].index.entries);
-        g_cache_index_slots[i].index.entries = NULL;
-        g_cache_index_slots[i].index.count = 0;
-    }
-    g_cache_index_used = 0;
-    pthread_mutex_unlock(&g_cache_index_lock);
-}
-#endif
-
-// Direct-parser traversal order for two entries of the same name.
-static bool cache_index_entry_less(const cache_index_entry_t *a,
-                                   const cache_index_entry_t *b) {
-    if (a->defining_image != b->defining_image) {
-        return a->defining_image < b->defining_image;
-    }
-    return a->export_index < b->export_index;
-}
-
-static int cache_index_entry_compare(const void *left, const void *right) {
-    const cache_index_entry_t *a = left;
-    const cache_index_entry_t *b = right;
-    int order = strcmp(a->name, b->name);
-    if (order != 0) {
-        return order;
-    }
-    if (a->defining_image != b->defining_image) {
-        return a->defining_image < b->defining_image ? -1 : 1;
-    }
-    if (a->export_index == b->export_index) {
-        return 0;
-    }
-    return a->export_index < b->export_index ? -1 : 1;
-}
-
-// Records every export of one immutable v2-v4 patch table into `out`, or
-// returns false leaving `out` untouched. Everything the direct parser
-// validates while scanning a table is validated here too, and a failure
-// abandons the index before any caller can use it, so the direct parser still
-// reports the same status at the same point.
-//
-// A definition row may overlap another's export range, so the entry count is
-// the sum over rows, not the size of the flat export table: the traversal is
-// per row.
-static bool cache_index_build(const cache_view_t *view, uint32_t version,
-                              cache_export_index_t *out) {
-    table_v2_t table;
-    if (!load_v2(view, version, &table) || table.image_count == 0 ||
-        table.image_count > UINT32_MAX ||
-        (version >= 3 && table.got_client_count != table.image_count) ||
-        table.image_export_count > UINT32_MAX) {
-        return false;
-    }
-    size_t capacity = 0;
-    for (uint64_t def = 0; def < table.image_count; def++) {
-        const uint8_t *image = table.images + def * CACHE_IMAGE_PATCH_V2_SIZE;
-        uint32_t client_first = hk_read_u32(image);
-        uint32_t client_count = hk_read_u32(image + 4);
-        uint32_t export_first = hk_read_u32(image + 8);
-        uint32_t export_count = hk_read_u32(image + 12);
-        if ((uint64_t)client_first + client_count > table.client_count ||
-            (uint64_t)export_first + export_count > table.image_export_count ||
-            capacity > SIZE_MAX - export_count) {
-            return false;
+    for (uint32_t e = 0; e < export_count; e++) {
+        const uint8_t *used = row(&table->got_exports, (uint64_t)first_export + e);
+        if (hk_read_u32(used) != export) {
+            continue;
         }
-        capacity += export_count;
-    }
-    cache_index_entry_t *entries = NULL;
-    if (capacity) {
-        if (capacity > SIZE_MAX / sizeof(*entries)) {
-            return false;
+        uint32_t first, count;
+        if (!read_run(used + 4, &table->got_locations, &first, &count)) {
+            return HK_CACHE_PATCH_MALFORMED;
         }
-#ifdef HK_CACHE_PATCH_TEST
-        if (!lookup_fail_allocations)
-#endif
-            entries = malloc(capacity * sizeof(*entries));
-        if (!entries) {
-            return false;
+        if (count > 0 && !query->target->include_shared_got) {
+            return HK_CACHE_PATCH_SCOPE_UNREPRESENTABLE;
         }
-    }
-    size_t used = 0;
-    for (uint64_t def = 0; def < table.image_count; def++) {
-        const uint8_t *image = table.images + def * CACHE_IMAGE_PATCH_V2_SIZE;
-        uint32_t export_first = hk_read_u32(image + 8);
-        uint32_t export_count = hk_read_u32(image + 12);
-        for (uint32_t e = 0; e < export_count; e++) {
-            uint32_t global_export = export_first + e;
-            const uint8_t *export = table.image_exports +
-                (uint64_t)global_export * CACHE_IMAGE_EXPORT_V2_SIZE;
-            const char *name = hk_macho_string_in(
-                table.names, (size_t)table.names_size,
-                hk_read_u32(export + 4) & 0x0FFFFFFFu);
-            if (!name) {
-                free(entries);
-                return false;
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t *location = row(&table->got_locations, (uint64_t)first + i);
+            if (!visit_use(query, hk_read_u64(location), hk_read_u32(location + 8))) {
+                return HK_CACHE_PATCH_MALFORMED;
             }
-            entries[used] = (cache_index_entry_t){
-                .name = name,
-                .defining_image = (uint32_t)def,
-                .export_index = global_export,
-            };
-            used++;
         }
     }
-    if (used) {
-        qsort(entries, used, sizeof(*entries), cache_index_entry_compare);
-    }
-    out->count = used;
-    out->entries = entries;
-    return true;
+    return HK_CACHE_PATCH_OK;
 }
 
-// This view's index, built on first use. NULL -- malformed table, allocation
-// failure, or a different view -- sends the caller to the direct scan.
-static const cache_export_index_t *cache_index_acquire(const cache_view_t *view,
-                                                       uint32_t version) {
-    pthread_mutex_lock(&g_cache_index_lock);
-    const cache_export_index_t *found = NULL;
-    for (size_t i = 0; i < g_cache_index_used; i++) {
-        if (g_cache_index_slots[i].version == version &&
-            cache_view_equal(&g_cache_index_slots[i].view, view)) {
-            found = &g_cache_index_slots[i].index;
-            break;
-        }
+static hk_cache_patch_status_t visit_export_uses(const query_t *query,
+                                                 uint32_t definer, uint32_t export) {
+    if (query->table.version == 1) {
+        return visit_uses_v1(query, export);
     }
-    if (!found && g_cache_index_used < HK_CACHE_INDEX_SLOTS) {
-        // Publish only a fully built index: a failure here leaves the slot
-        // table exactly as it was.
-        cache_export_index_t built;
-        if (cache_index_build(view, version, &built)) {
-            g_cache_index_slots[g_cache_index_used].view = *view;
-            g_cache_index_slots[g_cache_index_used].version = version;
-            g_cache_index_slots[g_cache_index_used].index = built;
-            g_cache_index_used++;
-            found = &g_cache_index_slots[g_cache_index_used - 1].index;
-        }
-    }
-    pthread_mutex_unlock(&g_cache_index_lock);
-    return found;
+    const hk_cache_patch_status_t status = visit_client_uses(query, definer, export);
+    return status == HK_CACHE_PATCH_OK && query->table.version >= 3
+        ? visit_got_uses(query, definer, export) : status;
 }
 
-// First entry whose name is not less than `name`. Entries sharing a name are
-// ordered by defining image then export index, so one name's run replays
-// exactly the order the direct parser would emit.
-static size_t cache_index_lower_bound(const cache_export_index_t *index,
-                                      const char *name) {
+// ---- Exports by name ----
+
+typedef struct {
+    const char *name;
+    uint32_t definer;
+    uint32_t export;
+} index_entry_t;
+
+typedef struct {
+    index_entry_t *entries;
+    size_t count;
+} export_index_t;
+
+static int compare_names(const void *left, const void *right) {
+    return strcmp(((const index_entry_t *)left)->name,
+                  ((const index_entry_t *)right)->name);
+}
+
+static bool exports_of(const patch_table_t *table, uint32_t definer,
+                       uint32_t *first, uint32_t *count) {
+    return read_run(row(&table->images, definer) + (table->version == 1 ? 0 : 8),
+                    &table->exports, first, count);
+}
+
+static hk_cache_patch_status_t build_index(const patch_table_t *table,
+                                           export_index_t *out) {
+    // Rows may overlap, so this can exceed the number of exports.
+    size_t capacity = 0;
+    uint32_t first, count;
+    for (uint32_t definer = 0; definer < table->images.count; definer++) {
+        if (!exports_of(table, definer, &first, &count) ||
+            __builtin_add_overflow(capacity, count, &capacity)) {
+            return HK_CACHE_PATCH_MALFORMED;
+        }
+    }
+    *out = (export_index_t){0};
+    if (capacity == 0) {
+        return HK_CACHE_PATCH_OK;
+    }
+    out->entries = calloc(capacity, sizeof(*out->entries));
+    if (!out->entries) {
+        return HK_CACHE_PATCH_OUT_OF_MEMORY;
+    }
+    for (uint32_t definer = 0; definer < table->images.count; definer++) {
+        (void)exports_of(table, definer, &first, &count);
+        for (uint32_t e = 0; e < count; e++) {
+            uint32_t kind;
+            const char *name = export_name(table, first + e, &kind);
+            if (!name) {
+                free(out->entries);
+                return HK_CACHE_PATCH_MALFORMED;
+            }
+            out->entries[out->count++] = (index_entry_t){ name, definer, first + e };
+        }
+    }
+    qsort(out->entries, out->count, sizeof(*out->entries), compare_names);
+    return HK_CACHE_PATCH_OK;
+}
+
+static size_t first_with_name(const export_index_t *index, const char *name) {
     size_t low = 0, high = index->count;
     while (low < high) {
-        size_t mid = low + (high - low) / 2;
-        if (strcmp(index->entries[mid].name, name) < 0) {
-            low = mid + 1;
+        const size_t middle = low + (high - low) / 2;
+        if (strcmp(index->entries[middle].name, name) < 0) {
+            low = middle + 1;
         } else {
-            high = mid;
+            high = middle;
         }
     }
     return low;
 }
 
-static hk_cache_patch_status_t emit_client_export(
-    const hk_cache_patch_target_t *target, const cache_view_t *view,
-    const table_v2_t *table, uint32_t version, uint32_t global_export,
-    const uint8_t *client_export, hk_cache_patch_visit_fn visit, void *ctx,
-    bool *found) {
-    if (hk_read_u32(client_export) != global_export) {
-        return HK_CACHE_PATCH_OK;
+static struct {
+    pthread_mutex_t lock;
+    bool built;
+    export_index_t index;
+} g_live = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static hk_cache_patch_status_t live_index(const patch_table_t *table,
+                                          export_index_t *out) {
+    hk_cache_patch_status_t status = HK_CACHE_PATCH_OK;
+    pthread_mutex_lock(&g_live.lock);
+    if (!g_live.built) {
+        status = build_index(table, &g_live.index);
+        g_live.built = status == HK_CACHE_PATCH_OK;
     }
-    uint32_t first = hk_read_u32(client_export + 4);
-    uint32_t count = hk_read_u32(client_export + 8);
-    if ((uint64_t)first + count > table->location_count) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    for (uint32_t i = 0; i < count; i++) {
-        const uint8_t *loc = table->locations +
-            (uint64_t)(first + i) * CACHE_LOCATION_V2_SIZE;
-        uint32_t offset = hk_read_u32(loc);
-        uint64_t image_offset = (uintptr_t)target->image_header -
-                                (uintptr_t)view->base;
-        if (image_offset > view->size || offset > view->size - image_offset) {
-            return HK_CACHE_PATCH_MALFORMED;
-        }
-        hk_cache_patch_status_t status = emit_location(
-            target, view, image_offset + offset,
-            hk_read_u32(loc + 4), version == 4, false, visit, ctx);
+    *out = g_live.index;
+    pthread_mutex_unlock(&g_live.lock);
+    return status;
+}
+
+static hk_cache_patch_status_t visit_named(const query_t *query,
+                                           const export_index_t *index,
+                                           const char *name) {
+    for (size_t i = first_with_name(index, name);
+         i < index->count && strcmp(index->entries[i].name, name) == 0; i++) {
+        const index_entry_t *entry = &index->entries[i];
+        uint32_t kind;
+        (void)export_name(&query->table, entry->export, &kind);
+        const hk_cache_patch_status_t status = kind != 0
+            ? HK_CACHE_PATCH_UNSUPPORTED
+            : visit_export_uses(query, entry->definer, entry->export);
         if (status != HK_CACHE_PATCH_OK) {
             return status;
         }
-        *found = true;
     }
     return HK_CACHE_PATCH_OK;
 }
 
-static hk_cache_patch_status_t emit_got_export(
-    const hk_cache_patch_target_t *target, const cache_view_t *view,
-    const table_v2_t *table, uint32_t version, uint32_t global_export,
-    const uint8_t *got_export, hk_cache_patch_visit_fn visit, void *ctx,
-    bool *found) {
-    if (hk_read_u32(got_export) != global_export) {
-        return HK_CACHE_PATCH_OK;
+// ---- The cache header ----
+
+static bool uuid_matches(const query_t *query, uint32_t header_size,
+                         uint64_t unslid_image) {
+    rows_t texts;
+    if (header_size < HK_DYLD_CACHE_IMAGES_TEXT_COUNT + 8u ||
+        !rows_at(query, hk_read_u64(query->cache + HK_DYLD_CACHE_IMAGES_TEXT_OFFSET),
+                 hk_read_u64(query->cache + HK_DYLD_CACHE_IMAGES_TEXT_COUNT),
+                 TEXT_INFO_SIZE, &texts)) {
+        return false;
     }
-    uint32_t first = hk_read_u32(got_export + 4);
-    uint32_t count = hk_read_u32(got_export + 8);
-    if ((uint64_t)first + count > table->got_location_count) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    if (count && !target->include_shared_got) {
-        return HK_CACHE_PATCH_SCOPE_UNREPRESENTABLE;
-    }
-    size_t stride = version == 4 ? CACHE_GOT_LOCATION_V4_SIZE
-                                 : CACHE_GOT_LOCATION_V3_SIZE;
-    for (uint32_t i = 0; i < count; i++) {
-        const uint8_t *loc = table->got_locations + (uint64_t)(first + i) * stride;
-        hk_cache_patch_status_t status = emit_location(
-            target, view, hk_read_u64(loc), hk_read_u32(loc + 8), version == 4,
-            true, visit, ctx);
-        if (status != HK_CACHE_PATCH_OK) {
-            return status;
+    for (uint64_t i = 0; i < texts.count; i++) {
+        if (hk_read_u64(row(&texts, i) + 16) == unslid_image) {
+            return memcmp(row(&texts, i), query->target->uuid, 16) == 0;
         }
-        *found = true;
     }
-    return HK_CACHE_PATCH_OK;
+    return false;
 }
 
-// Emits the uses of one already-matched export: every client of that defining
-// image whose image index is the importer, then -- v3 and later -- the defining
-// image's shared-GOT uses. The direct parser and the index replay both emit
-// through here, so a replayed site list cannot differ from a scanned one. The
-// direct loop validates this image row before calling; the index replay relies
-// on the bounds checks below.
-static hk_cache_patch_status_t emit_export_uses(
-    const hk_cache_patch_target_t *target, const cache_view_t *view,
-    const table_v2_t *table, uint32_t version, uint32_t importer_index,
-    uint64_t def, uint32_t global_export, hk_cache_patch_visit_fn visit,
-    void *ctx, bool *found) {
-    const uint8_t *image = table->images + def * CACHE_IMAGE_PATCH_V2_SIZE;
-    uint32_t client_first = hk_read_u32(image);
-    uint32_t client_count = hk_read_u32(image + 4);
-    if ((uint64_t)client_first + client_count > table->client_count) {
-        return HK_CACHE_PATCH_MALFORMED;
+// Finds the importer among the cache's images and checks it is the one meant.
+static bool find_importer(query_t *query, uint32_t header_size, rows_t *images) {
+    const bool is_new = header_size >= HK_DYLD_CACHE_IMAGES_COUNT + 4u;
+    const uint8_t *offset_field = query->cache +
+        (is_new ? HK_DYLD_CACHE_IMAGES_OFFSET : HK_DYLD_CACHE_IMAGES_OFFSET_OLD);
+    if (!rows_at(query, hk_read_u32(offset_field), hk_read_u32(offset_field + 4),
+                 IMAGE_INFO_SIZE, images)) {
+        return false;
     }
-    for (uint32_t c = 0; c < client_count; c++) {
-        const uint8_t *client = table->clients +
-            (uint64_t)(client_first + c) * CACHE_CLIENT_V2_SIZE;
-        uint32_t ce_first = hk_read_u32(client + 4);
-        uint32_t ce_count = hk_read_u32(client + 8);
-        if ((uint64_t)ce_first + ce_count > table->client_export_count) {
-            return HK_CACHE_PATCH_MALFORMED;
-        }
-        if (hk_read_u32(client) != importer_index) {
+    const uint64_t unslid_image = query->unslid_base +
+        (uint64_t)(query->target->image->base - query->cache);
+    for (uint32_t i = 0; i < images->count; i++) {
+        const uint8_t *info = row(images, i);
+        if (hk_read_u64(info) != unslid_image) {
             continue;
         }
-        for (uint32_t ce = 0; ce < ce_count; ce++) {
-            hk_cache_patch_status_t status = emit_client_export(
-                target, view, table, version, global_export,
-                table->client_exports +
-                    (uint64_t)(ce_first + ce) * CACHE_CLIENT_EXPORT_V2_SIZE,
-                visit, ctx, found);
-            if (status != HK_CACHE_PATCH_OK) {
-                return status;
-            }
-        }
+        const char *path = hk_macho_string_in(query->cache, query->target->cache_size,
+                                              hk_read_u32(info + 24));
+        query->importer_index = i;
+        return path && strcmp(path, query->target->image_path) == 0 &&
+               (!query->target->uuid || uuid_matches(query, header_size, unslid_image));
     }
-    if (version < 3) {
-        return HK_CACHE_PATCH_OK;
-    }
-    const uint8_t *got_client = table->got_clients +
-        def * CACHE_GOT_CLIENT_V3_SIZE;
-    uint32_t ge_first = hk_read_u32(got_client);
-    uint32_t ge_count = hk_read_u32(got_client + 4);
-    if ((uint64_t)ge_first + ge_count > table->got_export_count) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    for (uint32_t ge = 0; ge < ge_count; ge++) {
-        hk_cache_patch_status_t status = emit_got_export(
-            target, view, table, version, global_export,
-            table->got_exports +
-                (uint64_t)(ge_first + ge) * CACHE_GOT_EXPORT_V3_SIZE,
-            visit, ctx, found);
-        if (status != HK_CACHE_PATCH_OK) {
-            return status;
-        }
-    }
-    return HK_CACHE_PATCH_OK;
+    return false;
 }
 
-static hk_cache_patch_status_t parse_v2_v4(
-    const hk_cache_patch_target_t *target, const cache_view_t *view,
-    uint32_t version, uint32_t importer_index,
-    const hk_symbol_candidates_t *candidates, hk_cache_patch_visit_fn visit,
-    void *ctx, bool *found, hk_cache_patch_lookup_t *lookup,
-    const cache_export_index_t *index) {
-    table_v2_t table;
-    if (!load_v2(view, version, &table) || table.image_count == 0 ||
-        importer_index >= table.image_count ||
-        (version >= 3 && table.got_client_count != table.image_count)) {
+static hk_cache_patch_status_t open_table(query_t *query) {
+    const uint8_t *cache = query->cache;
+    const size_t cache_size = query->target->cache_size;
+    if (cache_size < HK_DYLD_CACHE_PATCH_INFO_SIZE + 8u ||
+        cache_size > UINTPTR_MAX - (uintptr_t)cache ||
+        !hk_dyld_cache_contains(cache, cache_size, query->target->image->base)) {
         return HK_CACHE_PATCH_MALFORMED;
     }
-    if (lookup && lookup->allocation_failed) lookup = NULL;
-    if (lookup) lookup_begin(lookup, view, version);
-    bool reuse = lookup && lookup->complete;
-    size_t match = 0;
-    if (!reuse && index) {
-        // First pass for this symbol over immutable metadata: take the
-        // candidate names' runs straight from the index. Each run is in
-        // traversal order, so merging the runs by that same order replays the
-        // exact def-major, export-ascending sequence the direct parser emits,
-        // including duplicate exports of one name and overlapping ranges.
-        size_t next[2] = {0, 0}, end[2] = {0, 0};
-        for (unsigned c = 0; c < candidates->count; c++) {
-            const char *name = candidates->names[c];
-            next[c] = cache_index_lower_bound(index, name);
-            end[c] = next[c];
-            while (end[c] < index->count &&
-                   strcmp(index->entries[end[c]].name, name) == 0) {
-                end[c]++;
-            }
-        }
-        for (;;) {
-            size_t pick = SIZE_MAX;
-            for (unsigned c = 0; c < candidates->count; c++) {
-                if (next[c] < end[c] &&
-                    (pick == SIZE_MAX ||
-                     cache_index_entry_less(&index->entries[next[c]],
-                                            &index->entries[next[pick]]))) {
-                    pick = c;
-                }
-            }
-            if (pick == SIZE_MAX) {
-                break;
-            }
-            const cache_index_entry_t *entry = &index->entries[next[pick]++];
-            const uint8_t *export = table.image_exports +
-                (uint64_t)entry->export_index * CACHE_IMAGE_EXPORT_V2_SIZE;
-            if ((hk_read_u32(export + 4) >> 28) != 0) {
-                return HK_CACHE_PATCH_UNSUPPORTED;
-            }
-            lookup_append(lookup, entry->defining_image, entry->export_index);
-            hk_cache_patch_status_t status = emit_export_uses(
-                target, view, &table, version, importer_index,
-                entry->defining_image, entry->export_index, visit, ctx, found);
-            if (status != HK_CACHE_PATCH_OK) {
-                return status;
-            }
-        }
-        if (lookup && !lookup->allocation_failed) lookup->complete = true;
-        return HK_CACHE_PATCH_OK;
-    }
-    for (uint64_t def = 0; def < table.image_count; def++) {
-        // A completed scan validated every row of this immutable metadata.
-        // Revisit only definitions with matches, including none for a miss.
-        if (reuse) {
-            if (match == lookup->count) break;
-            def = lookup->matches[match].defining_image;
-        }
-        const uint8_t *image = table.images + def * CACHE_IMAGE_PATCH_V2_SIZE;
-        uint32_t export_first = hk_read_u32(image + 8);
-        uint32_t export_count = hk_read_u32(image + 12);
-        if ((uint64_t)hk_read_u32(image) + hk_read_u32(image + 4) > table.client_count ||
-            (uint64_t)export_first + export_count > table.image_export_count) {
-            return HK_CACHE_PATCH_MALFORMED;
-        }
-        for (uint32_t e = 0; e < export_count; e++) {
-            if (reuse) {
-                if (match == lookup->count || lookup->matches[match].defining_image != def)
-                    break;
-                e = lookup->matches[match++].export_index - export_first;
-            }
-            uint32_t global_export = export_first + e;
-            const uint8_t *export = table.image_exports +
-                (uint64_t)global_export * CACHE_IMAGE_EXPORT_V2_SIZE;
-            uint32_t name_and_kind = hk_read_u32(export + 4);
-            if (!reuse) {
-                const char *name = hk_macho_string_in(table.names, (size_t)table.names_size,
-                                                  name_and_kind & 0x0FFFFFFFu);
-                if (!name) {
-                    return HK_CACHE_PATCH_MALFORMED;
-                }
-                if (!hk_symbol_candidates_contain(candidates, name)) {
-                    continue;
-                }
-                lookup_append(lookup, def, global_export);
-            }
-            if ((name_and_kind >> 28) != 0) {
-                return HK_CACHE_PATCH_UNSUPPORTED;
-            }
-            hk_cache_patch_status_t status = emit_export_uses(
-                target, view, &table, version, importer_index, def,
-                global_export, visit, ctx, found);
-            if (status != HK_CACHE_PATCH_OK) {
-                return status;
-            }
-        }
-    }
-    if (lookup && !lookup->allocation_failed) lookup->complete = true;
-    return HK_CACHE_PATCH_OK;
-}
-
-hk_cache_patch_status_t hk_dyld_cache_iterate_symbol_uses_with_lookup(
-    const hk_cache_patch_target_t *target, const char *symbol_name,
-    hk_symbol_name_convention_t convention, hk_cache_patch_visit_fn visit,
-    void *ctx, hk_cache_patch_lookup_t *lookup) {
-    if (lookup && (lookup->convention != convention || !symbol_name ||
-                   strcmp(lookup->symbol, symbol_name) != 0)) lookup = NULL;
-    if (!target || !target->cache_base || !target->image_header ||
-        !target->image_path ||
-        !symbol_name || !visit || target->cache_size < 168u) {
-        return HK_CACHE_PATCH_INVALID_ARGUMENT;
-    }
-    const uint8_t *base = target->cache_base;
-    uintptr_t cache_start = (uintptr_t)base;
-    if (target->cache_size > UINTPTR_MAX - cache_start ||
-        (uintptr_t)target->image_header < cache_start ||
-        (uintptr_t)target->image_header - cache_start >= target->cache_size) {
-        return HK_CACHE_PATCH_NOT_CACHE;
-    }
-    uint32_t mapping_offset = hk_read_u32(base + DCH_MAPPING_OFFSET);
-    uint32_t mapping_count = hk_read_u32(base + DCH_MAPPING_COUNT);
-    const uint8_t *mappings;
-    if (mapping_count == 0 ||
-        !range_at(base, target->cache_size, mapping_offset, mapping_count,
-                  DCH_MAPPING_INFO_SIZE, &mappings) || hk_read_u64(mappings + 16) != 0) {
+    const uint32_t header_size = hk_read_u32(cache + HK_DYLD_CACHE_MAPPING_OFFSET);
+    rows_t mappings;
+    if (header_size > cache_size ||
+        !rows_at(query, header_size, hk_read_u32(cache + HK_DYLD_CACHE_MAPPING_COUNT),
+                 MAPPING_INFO_SIZE, &mappings) ||
+        mappings.count == 0 || hk_read_u64(mappings.data + 16) != 0) {
         return HK_CACHE_PATCH_MALFORMED;
     }
-    uint64_t unslid_base = hk_read_u64(mappings);
-    uintptr_t slide = cache_start - (uintptr_t)unslid_base;
-    if (target->image_slide != slide) {
+    query->unslid_base = hk_read_u64(mappings.data);
+    rows_t images;
+    if (query->target->image->slide !=
+            (uintptr_t)cache - (uintptr_t)query->unslid_base ||
+        !find_importer(query, header_size, &images)) {
         return HK_CACHE_PATCH_MALFORMED;
     }
 
-    uint32_t images_offset = hk_read_u32(base + DCH_IMAGES_OFFSET_OLD);
-    uint32_t images_count = hk_read_u32(base + DCH_IMAGES_COUNT_OLD);
-    if (mapping_offset >= DCH_IMAGES_COUNT + sizeof(uint32_t)) {
-        if (target->cache_size < DCH_IMAGES_COUNT + sizeof(uint32_t)) {
-            return HK_CACHE_PATCH_MALFORMED;
-        }
-        images_offset = hk_read_u32(base + DCH_IMAGES_OFFSET);
-        images_count = hk_read_u32(base + DCH_IMAGES_COUNT);
+    const uint64_t address = hk_read_u64(cache + HK_DYLD_CACHE_PATCH_INFO_ADDR);
+    query->patch_size = hk_read_u64(cache + HK_DYLD_CACHE_PATCH_INFO_SIZE);
+    if (address == 0 || query->patch_size == 0) {
+        // A cache built from chained fixups has discarded its images' own
+        // binding data, so it must have a patch table.
+        const uint32_t from_chains = 1u << 11;
+        return header_size >= HK_DYLD_CACHE_FORMAT_FLAGS + 4u &&
+                       (hk_read_u32(cache + HK_DYLD_CACHE_FORMAT_FLAGS) & from_chains)
+                   ? HK_CACHE_PATCH_MALFORMED : HK_CACHE_PATCH_NO_METADATA;
     }
-    const uint8_t *images;
-    if (!range_at(base, target->cache_size, images_offset, images_count,
-                  DCH_IMAGE_INFO_SIZE, &images)) {
+    rows_t patch;
+    if (query->patch_size < 24 ||
+        !rows_at(query, address - query->unslid_base, query->patch_size, 1, &patch)) {
         return HK_CACHE_PATCH_MALFORMED;
     }
-    uint32_t importer_index = UINT32_MAX;
-    for (uint32_t i = 0; i < images_count; i++) {
-        const uint8_t *image = images + (size_t)i * DCH_IMAGE_INFO_SIZE;
-        uint64_t address = hk_read_u64(image);
-        if (address < unslid_base ||
-            address - unslid_base >= target->cache_size ||
-            cache_start + (uintptr_t)(address - unslid_base) !=
-                (uintptr_t)target->image_header) {
-            continue;
-        }
-        const char *path = hk_macho_string_in(base, target->cache_size,
-                                          hk_read_u32(image + 24));
-        if (!path || strcmp(path, target->image_path) != 0) {
-            return HK_CACHE_PATCH_MALFORMED;
-        }
-        importer_index = i;
-        break;
-    }
-    if (importer_index == UINT32_MAX) {
-        return HK_CACHE_PATCH_NOT_CACHE;
-    }
-
-    if (target->uuid_present) {
-        if (mapping_offset < DCH_IMAGES_TEXT_COUNT + 8u) {
-            return HK_CACHE_PATCH_MALFORMED;
-        }
-        uint64_t text_offset = hk_read_u64(base + DCH_IMAGES_TEXT_OFFSET);
-        uint64_t text_count = hk_read_u64(base + DCH_IMAGES_TEXT_COUNT);
-        const uint8_t *texts;
-        if (!range_at(base, target->cache_size, text_offset, text_count,
-                      DCH_TEXT_INFO_SIZE, &texts)) {
-            return HK_CACHE_PATCH_MALFORMED;
-        }
-        bool uuid_match = false;
-        uint64_t image_unslid = hk_read_u64(images +
-            (size_t)importer_index * DCH_IMAGE_INFO_SIZE);
-        for (uint64_t i = 0; i < text_count; i++) {
-            const uint8_t *text = texts + i * DCH_TEXT_INFO_SIZE;
-            if (hk_read_u64(text + 16) == image_unslid) {
-                uuid_match = memcmp(text, target->uuid, 16) == 0;
-                break;
-            }
-        }
-        if (!uuid_match) {
-            return HK_CACHE_PATCH_MALFORMED;
-        }
-    }
-
-    uint64_t patch_addr = hk_read_u64(base + DCH_PATCH_INFO_ADDR);
-    uint64_t patch_size = hk_read_u64(base + DCH_PATCH_INFO_SIZE);
-    if (patch_addr == 0 || patch_size == 0) {
-        if (mapping_offset >= DCH_FORMAT_FLAGS + sizeof(uint32_t) &&
-            target->cache_size < DCH_FORMAT_FLAGS + sizeof(uint32_t)) {
-            return HK_CACHE_PATCH_MALFORMED;
-        }
-        bool built_from_chains =
-            mapping_offset >= DCH_FORMAT_FLAGS + sizeof(uint32_t) &&
-            (hk_read_u32(base + DCH_FORMAT_FLAGS) & (1u << 11)) != 0;
-        return built_from_chains ? HK_CACHE_PATCH_MALFORMED
-                                 : HK_CACHE_PATCH_NO_METADATA;
-    }
-    if (patch_addr < unslid_base || patch_addr - unslid_base > target->cache_size ||
-        patch_size > target->cache_size - (patch_addr - unslid_base)) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    cache_view_t view = {
-        .base = base,
-        .size = target->cache_size,
-        .unslid_base = unslid_base,
-        .patch = base + (size_t)(patch_addr - unslid_base),
-        .patch_size = (size_t)patch_size,
-    };
-    hk_symbol_candidates_t candidates;
-    if (hk_symbol_build_candidates(symbol_name, convention, &candidates) !=
-        HK_RESOLVE_OK) {
-        return HK_CACHE_PATCH_INVALID_ARGUMENT;
-    }
-    if (view.patch_size < 4u) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    uint32_t version = mapping_offset <= DCH_SWIFT_OPTS_SIZE
-        ? 1u : hk_read_u32(view.patch);
-    if (view.patch_size < 24u) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    uint64_t patch_image_count = version == 1
-        ? hk_read_u64(view.patch + 8) : hk_read_u64(view.patch + 16);
-    if (patch_image_count != images_count) {
-        return HK_CACHE_PATCH_MALFORMED;
-    }
-    bool found = false;
-    hk_cache_patch_status_t status;
-    if (version == 1) {
-        status = parse_v1(target, &view, importer_index, &candidates,
-                          visit, ctx, &found);
-    } else if (version >= 2 && version <= 4) {
-        // One index for every process-lifetime preparation off the same live
-        // cache. A lookup that already completed for this exact view and
-        // version replays its own matches, so it needs no index and the lock
-        // stays out of that path. Every other case leaves `index` NULL when no
-        // index can be had, which is the direct per-symbol scan.
-        bool lookup_complete = lookup && lookup->complete &&
-            lookup->version == version && cache_view_equal(&lookup->view, &view);
-        const cache_export_index_t *index =
-            target->immutable_metadata && !lookup_complete
-                ? cache_index_acquire(&view, version) : NULL;
-        status = parse_v2_v4(target, &view, version, importer_index,
-                             &candidates, visit, ctx, &found, lookup, index);
-    } else {
+    query->patch = patch.data;
+    // Version 1 has no version field.
+    query->table.version = header_size <= HK_DYLD_CACHE_SWIFT_OPTS_SIZE
+        ? 1 : hk_read_u32(query->patch);
+    if (query->table.version == 0) {
         return HK_CACHE_PATCH_UNSUPPORTED;
     }
-    if (status != HK_CACHE_PATCH_OK) {
-        if (lookup) lookup->complete = false;
-        return status;
-    }
-    return found ? HK_CACHE_PATCH_OK : HK_CACHE_PATCH_NOT_FOUND;
+    const hk_cache_patch_status_t status = load_table(query);
+    return status == HK_CACHE_PATCH_OK && query->table.images.count != images.count
+        ? HK_CACHE_PATCH_MALFORMED : status;
 }
 
 hk_cache_patch_status_t hk_dyld_cache_iterate_symbol_uses(
-    const hk_cache_patch_target_t *target, const char *symbol_name,
-    hk_symbol_name_convention_t convention, hk_cache_patch_visit_fn visit,
+    const hk_cache_patch_target_t *target,
+    const hk_symbol_candidates_t *candidates, hk_import_use_visit_fn visit,
     void *ctx) {
-    return hk_dyld_cache_iterate_symbol_uses_with_lookup(
-        target, symbol_name, convention, visit, ctx, NULL);
+    query_t query = {
+        .target = target, .cache = target->cache_base, .visit = visit, .ctx = ctx,
+    };
+    hk_cache_patch_status_t status = open_table(&query);
+    if (status != HK_CACHE_PATCH_OK) {
+        return status;
+    }
+    export_index_t index;
+    status = target->is_live ? live_index(&query.table, &index)
+                             : build_index(&query.table, &index);
+    if (status != HK_CACHE_PATCH_OK) {
+        return status;
+    }
+    for (unsigned i = 0; i < candidates->count && status == HK_CACHE_PATCH_OK; i++) {
+        status = visit_named(&query, &index, candidates->names[i]);
+    }
+    if (!target->is_live) {
+        free(index.entries);
+    }
+    return status;
 }

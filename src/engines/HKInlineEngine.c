@@ -1,144 +1,151 @@
-// Native terminal inline engine. See HKInlineEngine.h for what "terminal"
-// buys and why the relocation-fragility checks deliberately do not apply.
-
 #include "HKInlineEngine.h"
 
+#include <stdlib.h>
 #include <string.h>
 
+#include "../core/HKHookSpec.h"
+#include "../internal/HKPointerAuth.h"
+#include "../native/hk_arm64.h"
+
 hk_inline_status_t hk_inline_prepare(uintptr_t target, uintptr_t replacement,
-                                     hk_original_requirement_t original_requirement,
-                                     const uint8_t *expected_initial_bytes,
-                                     size_t expected_size,
+                                     const uint8_t *expected, size_t expected_size,
                                      hk_inline_plan_t *out_plan) {
-    if (!out_plan || target == 0 || replacement == 0) {
+    if (target == 0 || expected_size > HK_A64_MAX_BRANCH_BYTES) {
         return HK_INLINE_INVALID_ARGUMENT;
     }
-    if (expected_initial_bytes && (expected_size == 0 || expected_size > HK_INLINE_MAX_PATCH)) {
-        return HK_INLINE_INVALID_ARGUMENT;
-    }
-    memset(out_plan, 0, sizeof(*out_plan));
-
-    // Refused up front, before reading anything: this mechanism destroys the
-    // prologue, so there is no predecessor to hand back and no continuation to
-    // call. Satisfying either would mean allocating a trampoline, which is the
-    // relocating engine's job -- a caller who asked for an original gets a
-    // refusal, not a different mechanism than the one they asked for.
-    if (original_requirement != HK_ORIGINAL_NONE) {
-        return HK_INLINE_NEEDS_CONTINUATION;
-    }
-
-    // A64 instructions are 4-byte aligned. A misaligned "entry" is not one.
     if ((target & 3u) != 0) {
         return HK_INLINE_MISALIGNED;
     }
-
-    const size_t size = hk_arm64_branch_size(target, replacement);
-    if (size == 0 || size > HK_INLINE_MAX_PATCH) {
-        return HK_INLINE_INVALID_ARGUMENT;
+    hk_inline_plan_t plan = { .address = target, .replacement = replacement };
+    memcpy(&plan.original, (const void *)target, sizeof(plan.original));
+    if (expected && memcmp(&plan.original, expected,
+                           expected_size < sizeof(plan.original)
+                               ? expected_size : sizeof(plan.original)) != 0) {
+        return HK_INLINE_PRECONDITION_FAILED;
     }
-
-    // Read what will be replaced. This is the only read of the target, and it
-    // is what makes the original known before anything becomes reachable
-    // (invariant #5) and what commit revalidates against (invariant #3).
-    memcpy(out_plan->original, (const void *)target, size);
-
-    // The caller pinned the prologue: honor it before any other judgment, so a
-    // mismatch reads as "not the function you meant" rather than as one of the
-    // shape refusals below.
-    if (expected_initial_bytes) {
-        const size_t n = expected_size < size ? expected_size : size;
-        if (memcmp(out_plan->original, expected_initial_bytes, n) != 0) {
-            return HK_INLINE_PRECONDITION_FAILED;
-        }
-    }
-
-    uint32_t first;
-    memcpy(&first, out_plan->original, sizeof(first));
-    if (hk_arm64_insn_is_trap(first)) {
+    if (hk_arm64_insn_is_trap(plan.original)) {
         return HK_INLINE_TRAP_STUB;
     }
-
-    // Overrun check, and the bound is the whole point. A terminator at the
-    // LAST instruction of the window is fine -- the function ends exactly
-    // where the patch does, and nothing past it is touched. Only a terminator
-    // before that means the function is shorter than the window and the tail
-    // of the branch would land in whatever follows. So the scan covers every
-    // instruction EXCEPT the last one.
-    //
-    // A relocating backend cannot use this bound: it has to re-execute the
-    // instructions it displaced, and a terminator among them would return or
-    // branch from the middle of the relocated copy. Terminal inline re-executes
-    // nothing, which is exactly why it can be this precise.
-    if (size > 4 && hk_arm64_has_early_terminator(out_plan->original, size - 4)) {
-        return HK_INLINE_TARGET_TOO_SHORT;
+    if (hk_arm64_branch_size(target, replacement) != sizeof(plan.patch)) {
+        return HK_INLINE_NON_ATOMIC;
     }
-
-    // Deliberately NOT checked: hk_arm64_has_aarch64_literal_load. See the
-    // header -- it guards RELOCATION, and nothing here is relocated.
-
-    const size_t written = hk_arm64_emit_branch((uint32_t *)out_plan->patch, target, replacement);
-    if (written != size) {
-        // The sizer and the emitter disagreeing would mean writing a patch of
-        // a different length than the window that was preflighted.
-        return HK_INLINE_INVALID_ARGUMENT;
-    }
-
-    out_plan->address = target;
-    out_plan->replacement = replacement;
-    out_plan->size = size;
-    out_plan->captured = true;
+    (void)hk_arm64_emit_branch(&plan.patch, target, replacement);
+    *out_plan = plan;
     return HK_INLINE_OK;
 }
 
 bool hk_inline_revalidate(const hk_inline_plan_t *plan) {
-    return plan && plan->captured && plan->address != 0 &&
-           memcmp((const void *)plan->address, plan->original, plan->size) == 0;
+    return memcmp((const void *)plan->address, &plan->original,
+                  sizeof(plan->original)) == 0;
 }
 
 hk_mutation_state_t hk_inline_commit(const hk_inline_plan_t *plan,
-                                     hk_inline_write_fn write, void *write_ctx,
+                                     hk_engine_write_fn write, void *write_ctx,
                                      hk_artifact_sink_t *sink) {
-    if (!plan || !plan->captured || !write || plan->address == 0 ||
-        plan->size == 0 || plan->size > HK_INLINE_MAX_PATCH) {
-        return HK_MUTATION_NONE;
-    }
-
-    // Invariant #3: the entry must still hold what prepare captured. If it
-    // changed since, something else patched it -- refuse rather than overwrite
-    // a hook that is already live and report an original that is stale.
     if (!hk_inline_revalidate(plan)) {
         return HK_MUTATION_NONE;
     }
-
-    hk_mutation_state_t mutation = write(write_ctx, plan->address, plan->patch, plan->size);
+    hk_mutation_state_t mutation =
+        write(write_ctx, plan->address, (const uint8_t *)&plan->patch, sizeof(plan->patch));
     if (mutation == HK_MUTATION_NONE) {
         return HK_MUTATION_NONE;
     }
     mutation = hk_mutation_normalize(mutation);
-
-    if (sink) {
-        hk_artifact_t a;
-        memset(&a, 0, sizeof(a));
-        a.struct_size = sizeof(a);
-        a.struct_version = HK_ABI_VERSION_3_0;
-        a.kind = HK_ARTIFACT_TARGET_TEXT_PATCH;
-        a.state = hk_artifact_state_for_mutation(mutation);
-        a.effects = HK_EFFECT_TARGET_TEXT_MUTATION;
-        a.address = plan->address;
-        a.size = plan->size;
-        a.original_bytes.representation = HK_BYTE_STORAGE_INLINE;
-        a.original_bytes.inline_bytes.data = plan->original;
-        a.original_bytes.inline_bytes.size = plan->size;
-        a.original_bytes.length = plan->size;
-        a.replacement_pointer = (void *)plan->replacement;
-        // Reversible in the narrow, honest sense: the original bytes are held
-        // and putting them back restores the entry exactly, because nothing
-        // was relocated and no trampoline holds a copy. This is the one place
-        // terminal inline is SAFER than the relocating kind, which cannot say
-        // the same.
-        a.mechanically_reversible = true;
-        a.safe_to_reverse_after_activation = mutation == HK_MUTATION_COMPLETE;
-        (void)hk_artifact_sink_record(sink, &a);
-    }
+    hk_engine_record_entry_patch(sink, plan->address, (const uint8_t *)&plan->original,
+                                 sizeof(plan->original), (void *)plan->replacement,
+                                 NULL, mutation);
     return mutation;
 }
+
+static hk_prepare_result_t refuse(hk_inline_status_t status, hk_prepare_diag_t *diag) {
+    switch (status) {
+    case HK_INLINE_MISALIGNED:
+        return hk_engine_refuse(diag, status,
+            "target is not 4-byte aligned, so it is not an A64 entry point");
+    case HK_INLINE_TRAP_STUB:
+        return hk_engine_refuse(diag, status,
+            "entry is a trap stub (BRK/HLT/UDF); there is no original to replace");
+    case HK_INLINE_PRECONDITION_FAILED:
+        return hk_engine_refuse(diag, status,
+            "prologue does not match the bytes the request pinned");
+    case HK_INLINE_NON_ATOMIC:
+        return hk_engine_refuse_non_atomic(diag);
+    case HK_INLINE_INVALID_ARGUMENT:
+    case HK_INLINE_OK:
+        break;
+    }
+    return hk_engine_refuse(diag, status, "invalid inline target");
+}
+
+static hk_prepare_result_t inline_prepare(void *engine_ctx, const hk_hook_spec_t *spec,
+                                          void **out_prepared,
+                                          hk_prepare_diag_t *out_diag) {
+    const hk_inline_engine_ctx_t *ctx = engine_ctx;
+    const hk_address_target_t *target = &spec->target.address;
+    const uintptr_t entry = hk_address_target_entry(target);
+    if (!hk_engine_check_address_target(ctx->catalog, target, entry, out_diag)) {
+        return HK_PREPARE_FAILED;
+    }
+    hk_inline_plan_t *plan = malloc(sizeof(*plan));
+    if (!plan) {
+        return hk_engine_refuse(out_diag, 0, "out of memory");
+    }
+    const hk_inline_status_t status = hk_inline_prepare(
+        entry, hk_pac_strip_code((uintptr_t)spec->replacement),
+        target->expected_initial_bytes, target->expected_initial_bytes_size, plan);
+    if (status != HK_INLINE_OK) {
+        free(plan);
+        return refuse(status, out_diag);
+    }
+    *out_prepared = plan;
+    return HK_PREPARE_OK;
+}
+
+static bool inline_revalidate(void *engine_ctx, const hk_hook_spec_t *spec,
+                              void *prepared, const hk_predecessor_t *expected) {
+    (void)engine_ctx;
+    (void)spec;
+    (void)expected;
+    return hk_inline_revalidate(prepared);
+}
+
+static hk_mutation_state_t inline_commit(void *engine_ctx, const hk_hook_spec_t *spec,
+                                         void *prepared, hk_artifact_sink_t *sink) {
+    const hk_inline_engine_ctx_t *ctx = engine_ctx;
+    (void)spec;
+    return hk_inline_commit(prepared, ctx->write, ctx->write_ctx, sink);
+}
+
+static hk_verify_result_t inline_verify(void *engine_ctx, const hk_hook_spec_t *spec,
+                                        void *prepared, hk_verify_diag_t *out_diag) {
+    (void)engine_ctx;
+    (void)spec;
+    const hk_inline_plan_t *plan = prepared;
+    if (memcmp((const void *)plan->address, &plan->patch, sizeof(plan->patch)) != 0) {
+        out_diag->error_message = "inline patch readback does not match the emitted branch";
+        return HK_VERIFY_FAILED;
+    }
+    return HK_VERIFY_OK;
+}
+
+static void inline_release(void *engine_ctx, void *prepared) {
+    (void)engine_ctx;
+    free(prepared);
+}
+
+const hk_engine_vtable_t hk_inline_engine = {
+    .capabilities = {
+        .engine_id = "inline-terminal",
+        HK_BUILTIN_BACKEND,
+        HK_CERTIFIED_64_BIT_IOS_15,
+        .target_kinds = HK_TARGET_KIND_BIT(HK_TARGET_FUNCTION_ADDRESS),
+        .original_requirements = HK_ORIGINAL_REQ_BIT(HK_ORIGINAL_NONE),
+        .achievable_reach = HK_REACH_ENTRYPOINT | HK_REACH_EXACT_IMAGE_SCOPE,
+        .commit_effects = HK_EFFECT_TARGET_TEXT_MUTATION,
+    },
+    .prepare = inline_prepare,
+    .revalidate = inline_revalidate,
+    .commit = inline_commit,
+    .verify = inline_verify,
+    .release = inline_release,
+};

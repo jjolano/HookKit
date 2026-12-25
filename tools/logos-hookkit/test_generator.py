@@ -11,9 +11,10 @@ LOGOS = ROOT / "tools/logos-hookkit/logos.pl"
 
 
 def test_objc_original_is_prepared_before_commit():
-    theos = Path(os.environ.get("THEOS", "/home/coder/theos"))
+    theos = Path(os.environ["THEOS"])
     env = os.environ.copy()
-    env["PERL5LIB"] = str(theos / "vendor/logos/bin/lib")
+    env["PERL5LIB"] = os.pathsep.join((str(ROOT / "tools/logos-hookkit/lib"),
+                                      str(theos / "vendor/logos/bin/lib")))
     source = "%hook Demo\n- (id)value { return %orig; }\n%end\n"
 
     with tempfile.NamedTemporaryFile("w", suffix=".x", delete=False) as fixture:

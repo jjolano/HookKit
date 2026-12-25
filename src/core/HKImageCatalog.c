@@ -1,6 +1,3 @@
-// Image catalog implementation. Structure/selector matching is portable;
-// the dyld population path is compiled only on Darwin.
-
 #include "HKImageCatalog.h"
 
 #include <stdlib.h>
@@ -12,14 +9,13 @@
 #endif
 
 struct hk_image_catalog {
-    hk_image_entry_t *entries;   // path points into per-entry owned storage
+    hk_image_entry_t *entries;
     size_t count;
-    size_t capacity;
     uint64_t generation;
 };
 
 hk_image_catalog_t *hk_image_catalog_create(void) {
-    return (hk_image_catalog_t *)calloc(1, sizeof(hk_image_catalog_t));
+    return calloc(1, sizeof(hk_image_catalog_t));
 }
 
 void hk_image_catalog_destroy(hk_image_catalog_t *catalog) {
@@ -27,7 +23,7 @@ void hk_image_catalog_destroy(hk_image_catalog_t *catalog) {
         return;
     }
     for (size_t i = 0; i < catalog->count; i++) {
-        free((char *)catalog->entries[i].path);  // catalog-owned copy
+        free((char *)catalog->entries[i].path);
     }
     free(catalog->entries);
     free(catalog);
@@ -38,45 +34,10 @@ static bool copy_path(const char *path, const char **out_owned) {
     if (!path) {
         return true;
     }
-    size_t n = strlen(path) + 1;
-    char *owned = (char *)malloc(n);
-    if (!owned) {
-        return false;
-    }
-    memcpy(owned, path, n);
-    *out_owned = owned;
-    return true;
-}
-
-bool hk_image_catalog_add_entry(hk_image_catalog_t *catalog,
-                                const hk_image_entry_t *entry) {
-    if (!catalog || !entry) {
-        return false;
-    }
-    // Deep-copy the path first, so a mid-add OOM leaves the catalog unchanged.
-    const char *owned_path;
-    if (!copy_path(entry->path, &owned_path)) {
-        return false;
-    }
-
-    if (catalog->count == catalog->capacity) {
-        size_t new_capacity = catalog->capacity == 0 ? 8 : catalog->capacity * 2;
-        hk_image_entry_t *grown = (hk_image_entry_t *)realloc(
-            catalog->entries, new_capacity * sizeof(hk_image_entry_t));
-        if (!grown) {
-            free((char *)owned_path);
-            return false;
-        }
-        catalog->entries = grown;
-        catalog->capacity = new_capacity;
-    }
-
-    hk_image_entry_t *slot = &catalog->entries[catalog->count];
-    *slot = *entry;
-    slot->path = owned_path;
-    catalog->count++;
-    catalog->generation++;
-    return true;
+    const size_t size = strlen(path) + 1;
+    char *copy = malloc(size);
+    *out_owned = copy ? memcpy(copy, path, size) : NULL;
+    return copy != NULL;
 }
 
 size_t hk_image_catalog_count(const hk_image_catalog_t *catalog) {
@@ -84,30 +45,25 @@ size_t hk_image_catalog_count(const hk_image_catalog_t *catalog) {
 }
 
 uint64_t hk_image_catalog_generation(const hk_image_catalog_t *catalog) {
-    return catalog ? catalog->generation : 0;
+    return catalog->generation;
 }
 
-// Does a single entry satisfy a selector? Written as "test the entry" rather
-// than "find entries for the kind" so that (a) each entry is naturally
-// considered once -- the caller iterates entries in order, dedup for free --
-// and (b) EXPLICIT_SET is just "matches any sub-selector", recursively.
-static bool entry_matches_selector(const hk_image_entry_t *e,
-                                   const hk_image_selector_t *sel) {
-    switch (sel->kind) {
+static bool matches(const hk_image_entry_t *entry, const hk_image_selector_t *selector) {
+    switch (selector->kind) {
     case HK_IMAGE_ANY_LOADED:
         return true;
     case HK_IMAGE_MAIN_EXECUTABLE:
-        return e->is_main_executable;
+        return entry->is_main_executable;
     case HK_IMAGE_EXACT_PATH:
-        return e->path && sel->path && strcmp(e->path, sel->path) == 0;
+        return entry->path && selector->path && strcmp(entry->path, selector->path) == 0;
     case HK_IMAGE_EXACT_UUID:
-        return e->uuid_present && memcmp(e->uuid, sel->uuid, sizeof(e->uuid)) == 0;
+        return entry->uuid_present &&
+               memcmp(entry->uuid, selector->uuid, sizeof(entry->uuid)) == 0;
     case HK_IMAGE_EXACT_HEADER:
-        return e->header != NULL && e->header == sel->header;
+        return entry->header && entry->header == selector->header;
     case HK_IMAGE_EXPLICIT_SET:
-        for (size_t i = 0; i < sel->explicit_set_count; i++) {
-            const hk_image_selector_t *sub = sel->explicit_set[i];
-            if (sub && entry_matches_selector(e, sub)) {
+        for (size_t i = 0; i < selector->explicit_set_count; i++) {
+            if (matches(entry, selector->explicit_set[i])) {
                 return true;
             }
         }
@@ -117,22 +73,15 @@ static bool entry_matches_selector(const hk_image_entry_t *e,
     }
 }
 
-size_t hk_image_catalog_match(const hk_image_catalog_t *catalog,
-                              const hk_image_selector_t *selector,
-                              hk_image_visit_fn visit, void *ctx) {
-    if (!catalog || !selector || !visit) {
-        return 0;
-    }
-    size_t visited = 0;
+void hk_image_catalog_match(const hk_image_catalog_t *catalog,
+                            const hk_image_selector_t *selector,
+                            hk_image_visit_fn visit, void *ctx) {
     for (size_t i = 0; i < catalog->count; i++) {
-        if (entry_matches_selector(&catalog->entries[i], selector)) {
-            visited++;
-            if (!visit(ctx, i, &catalog->entries[i])) {
-                break;
-            }
+        if (matches(&catalog->entries[i], selector) &&
+            !visit(ctx, &catalog->entries[i])) {
+            return;
         }
     }
-    return visited;
 }
 
 static bool same_image(const hk_image_entry_t *a, const hk_image_entry_t *b) {
@@ -178,9 +127,9 @@ bool hk_image_catalog_reconcile(hk_image_catalog_t *catalog,
         buckets *= 2;
     }
     const size_t slots = live_count ? live_count : 1;
-    hk_image_entry_t *next = (hk_image_entry_t *)malloc(slots * sizeof(*next));
-    size_t *table = (size_t *)calloc(buckets, sizeof(*table));
-    bool *claimed = (bool *)calloc(slots, sizeof(*claimed));
+    hk_image_entry_t *next = malloc(slots * sizeof(*next));
+    size_t *table = calloc(buckets, sizeof(*table));
+    bool *claimed = calloc(slots, sizeof(*claimed));
     if (!next || !table || !claimed) {
         free(next);
         free(table);
@@ -195,8 +144,7 @@ bool hk_image_catalog_reconcile(hk_image_catalog_t *catalog,
         table[slot] = i + 1;
     }
 
-    // Survivors keep their catalog order and their path storage: prepared
-    // state borrows those pointers.
+    // Survivors keep their catalog order and their path storage.
     size_t kept = 0;
     for (size_t i = 0; i < catalog->count; i++) {
         size_t match = find_live(live, live_count, table, buckets - 1, claimed,
@@ -236,7 +184,6 @@ bool hk_image_catalog_reconcile(hk_image_catalog_t *catalog,
     free(catalog->entries);
     catalog->entries = next;
     catalog->count = total;
-    catalog->capacity = live_count;
     catalog->generation++;
     if (out_added) {
         *out_added = total - kept;
@@ -250,12 +197,8 @@ bool hk_image_catalog_populate_from_dyld(hk_image_catalog_t *catalog,
         *out_added = 0;
     }
 #if defined(__APPLE__)
-    if (!catalog) {
-        return false;
-    }
     const uint32_t count = _dyld_image_count();
-    hk_image_entry_t *live =
-        (hk_image_entry_t *)calloc(count ? count : 1, sizeof(*live));
+    hk_image_entry_t *live = calloc(count ? count : 1, sizeof(*live));
     if (!live) {
         return false;
     }

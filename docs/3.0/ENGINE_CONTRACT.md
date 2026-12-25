@@ -1,12 +1,16 @@
-# HookKit 3.0 — Engine Contract
+# HookKit 3.0 Engine Contract
 
 The executable contract lives in `src/core/HKEngineInternal.h` and is
-enforced by `src/core/HKPlan.c`.
+enforced by `src/core/HKPlan.c` and `src/core/HKRoute.c`.
+
+Each engine has one `const hk_engine_vtable_t`. `hk_runtime_register_engine` is
+the only registration function; the platform in
+`src/platform/HKPlatformEngines.c` registers the engines each runtime carries.
 
 - Analysis is read-only.
 - Preparation may reserve resources but never mutates the requested target.
-  Every successful preparation has exactly one `release_prepared` call.
-- `revalidate_one_ctx` re-reads the target without writing and reports whether
+  Every successful preparation has exactly one `release` call.
+- `revalidate` re-reads the target without writing and reports whether
   it still holds what preparation captured. The core calls it for every
   mandatory member before a domain's first write, and refuses the whole domain
   if one changed. Commit still makes the same check before its own write. Leave

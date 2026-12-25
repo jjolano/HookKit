@@ -1,5 +1,3 @@
-// Image-scope check. See HKImageScope.h for the one policy decision.
-
 #include "HKImageScope.h"
 
 #include <string.h>
@@ -7,151 +5,51 @@
 #include "../resolvers/HKMachO.h"
 
 typedef struct {
-    uintptr_t address;
-    bool expect_uuid;
     const uint8_t *expected_uuid;
+    uintptr_t address;
+    // The furthest any matching image got.
+    hk_image_scope_status_t status;
+} scope_check_t;
 
-    bool saw_entry;        // the selector matched something
-    bool saw_uuid_match;   // ...and at least one had the right UUID
-    bool saw_unreadable;   // ...and at least one could not be bounded
-    bool contained;        // ...and at least one contains the address
-} scope_ctx_t;
-
-static bool scope_visit(void *vctx, size_t index, const hk_image_entry_t *entry) {
-    scope_ctx_t *ctx = vctx;
-    (void)index;
-    ctx->saw_entry = true;
-
-    if (ctx->expect_uuid) {
-        // An entry with no UUID recorded cannot satisfy a UUID requirement.
-        // Treated as a mismatch rather than waved through: the caller asked
-        // for a specific build and "unknown" is not that build.
-        if (!entry->uuid_present ||
-            memcmp(entry->uuid, ctx->expected_uuid, 16) != 0) {
-            return true;  // keep looking; another load may be the right one
-        }
+static hk_image_scope_status_t check_entry(const scope_check_t *check,
+                                           const hk_image_entry_t *entry) {
+    if (check->expected_uuid &&
+        (!entry->uuid_present ||
+         memcmp(entry->uuid, check->expected_uuid, sizeof(entry->uuid)) != 0)) {
+        return HK_IMAGE_SCOPE_UUID_MISMATCH;
     }
-    ctx->saw_uuid_match = true;
-
     hk_macho_loaded_image_t image;
     if (hk_macho_describe_loaded_image(entry->header, entry->slide, &image) !=
             HK_MACHO_OK || !image.mapped) {
-        ctx->saw_unreadable = true;
-        return true;
+        return HK_IMAGE_SCOPE_UNREADABLE_IMAGE;
     }
+    return check->address >= image.start && check->address < image.end
+        ? HK_IMAGE_SCOPE_OK : HK_IMAGE_SCOPE_ADDRESS_OUTSIDE;
+}
 
-    if (ctx->address >= image.start && ctx->address < image.end) {
-        ctx->contained = true;
-        return false;
+static bool visit_entry(void *opaque, const hk_image_entry_t *entry) {
+    scope_check_t *check = opaque;
+    const hk_image_scope_status_t status = check_entry(check, entry);
+    if (status == HK_IMAGE_SCOPE_OK || status > check->status) {
+        check->status = status;
     }
-    return true;
+    return status != HK_IMAGE_SCOPE_OK;
 }
 
 hk_image_scope_status_t hk_image_scope_check(const hk_image_catalog_t *catalog,
                                              const hk_image_selector_t *selector,
-                                             bool expect_uuid,
                                              const uint8_t expected_uuid[16],
                                              uintptr_t address) {
-    if (!selector) {
-        return HK_IMAGE_SCOPE_OK;
-    }
-    if (expect_uuid && !expected_uuid) {
-        return HK_IMAGE_SCOPE_OK;
-    }
-    // The policy, and the only place it lives: no catalog means not checked.
-    // See the header for why this is a skip and not a failure.
-    if (!catalog || hk_image_catalog_count(catalog) == 0) {
+    if (hk_image_catalog_count(catalog) == 0) {
         return HK_IMAGE_SCOPE_NO_CATALOG;
     }
-
-    scope_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.address = address;
-    ctx.expect_uuid = expect_uuid;
-    ctx.expected_uuid = expected_uuid;
-
-    (void)hk_image_catalog_match(catalog, selector, scope_visit, &ctx);
-
-    if (ctx.contained) {
-        return HK_IMAGE_SCOPE_OK;
-    }
-    // Reported in increasing order of how much was established, so the status
-    // always says how far the check actually got.
-    if (!ctx.saw_entry) {
-        return HK_IMAGE_SCOPE_NO_MATCH;
-    }
-    if (!ctx.saw_uuid_match) {
-        return HK_IMAGE_SCOPE_UUID_MISMATCH;
-    }
-    if (ctx.saw_unreadable) {
-        return HK_IMAGE_SCOPE_UNREADABLE_IMAGE;
-    }
-    return HK_IMAGE_SCOPE_ADDRESS_OUTSIDE;
-}
-
-// ---- identity form ------------------------------------------------------
-
-typedef struct {
-    const void *header;
-    bool expect_uuid;
-    const uint8_t *expected_uuid;
-    bool saw_entry;
-    bool saw_uuid_match;
-    bool matched;
-} header_ctx_t;
-
-static bool header_visit(void *vctx, size_t index, const hk_image_entry_t *entry) {
-    header_ctx_t *ctx = vctx;
-    (void)index;
-    ctx->saw_entry = true;
-    if (ctx->expect_uuid) {
-        if (!entry->uuid_present ||
-            memcmp(entry->uuid, ctx->expected_uuid, 16) != 0) {
-            return true;
-        }
-    }
-    ctx->saw_uuid_match = true;
-    if (entry->header == ctx->header) {
-        ctx->matched = true;
-        return false;
-    }
-    return true;
-}
-
-hk_image_scope_status_t hk_image_scope_check_header(const hk_image_catalog_t *catalog,
-                                                    const hk_image_selector_t *selector,
-                                                    bool expect_uuid,
-                                                    const uint8_t expected_uuid[16],
-                                                    const void *header) {
-    if (!selector) {
-        return HK_IMAGE_SCOPE_OK;
-    }
-    if (expect_uuid && !expected_uuid) {
-        return HK_IMAGE_SCOPE_OK;
-    }
-    if (!catalog || hk_image_catalog_count(catalog) == 0) {
-        return HK_IMAGE_SCOPE_NO_CATALOG;
-    }
-
-    header_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.header = header;
-    ctx.expect_uuid = expect_uuid;
-    ctx.expected_uuid = expected_uuid;
-
-    (void)hk_image_catalog_match(catalog, selector, header_visit, &ctx);
-
-    if (ctx.matched) {
-        return HK_IMAGE_SCOPE_OK;
-    }
-    if (!ctx.saw_entry) {
-        return HK_IMAGE_SCOPE_NO_MATCH;
-    }
-    if (!ctx.saw_uuid_match) {
-        return HK_IMAGE_SCOPE_UUID_MISMATCH;
-    }
-    // Images matching the selector exist, but this is not one of them.
-    return HK_IMAGE_SCOPE_NO_MATCH;
+    scope_check_t check = {
+        .expected_uuid = expected_uuid,
+        .address = address,
+        .status = HK_IMAGE_SCOPE_NO_MATCH,
+    };
+    hk_image_catalog_match(catalog, selector, visit_entry, &check);
+    return check.status;
 }
 
 const char *hk_image_scope_describe(hk_image_scope_status_t status) {

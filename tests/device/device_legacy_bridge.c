@@ -19,6 +19,6 @@ static hk_status_t device_fixture_runtime(const hk_runtime_config_t *config,
 
 int main(void) {
     setbuf(stdout, NULL);
-    puts("SIMULATION legacy bridge: heap writes, PARTIAL/UNKNOWN/verification/API-error injection; kernel-failure-proven=no; uncertain-original-callability=not-tested");
+    puts("SIMULATION legacy bridge: heap writes, PARTIAL/UNKNOWN/verification failure; kernel-failure-proven=no; uncertain-original-callability=not-tested");
     return legacy_bridge_fixture_main();
 }

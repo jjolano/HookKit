@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-migrate.py — migrate a generic Logos/Substrate tweak to HookKit.
+migrate.py: migrate a generic Logos/Substrate tweak to HookKit.
 
 Substrate / substitute / libhooker / ElleKit raw calls → manual HookKit C 3.0 port.
 %hook / %orig → HookKit via hookkit Logos generator (no source change, just Makefile).
@@ -20,14 +20,11 @@ import sys
 from pathlib import Path
 
 MAKE_FRAMEWORK = "Tweak_EXTRA_FRAMEWORKS += HookKit"
-# Theos expects per-instance variant: <instance>_EXTRA_FRAMEWORKS
 MAKE_FRAMEWORK_RE = re.compile(r'^\s*\w+_EXTRA_FRAMEWORKS\s*\+=.*HookKit', re.M)
 MAKE_LOGOS_RE = re.compile(r'generator\s*=\s*hookkit')
 MAKE_LOGOS = "Tweak_LOGOSFLAGS += -c generator=hookkit"
 
-PATTERNS = {
-    "%hook": re.compile(r'^\s*%hook\b', re.M),
-    "%orig": re.compile(r'%orig\b'),
+RAW_PROVIDER_PATTERNS = {
     "MSHookFunction": re.compile(r'\bMSHookFunction\b'),
     "MSHookMessageEx": re.compile(r'\bMSHookMessageEx\b'),
     "MSHookMemory": re.compile(r'\bMSHookMemory\b'),
@@ -35,10 +32,16 @@ PATTERNS = {
     "LHHookFunctions": re.compile(r'\bLHHookFunctions\b'),
     "LBHookMessage": re.compile(r'\bLBHookMessage\b'),
     "LHPatchMemory": re.compile(r'\bLHPatchMemory\b'),
+}
+PATTERNS = {
+    "%hook": re.compile(r'^\s*%hook\b', re.M),
+    "%orig": re.compile(r'%orig\b'),
+    **RAW_PROVIDER_PATTERNS,
     "substrate.h": re.compile(r'#\s*(import|include)\s*[<"]substrate\.h[">]'),
     "substitute.h": re.compile(r'#\s*(import|include)\s*[<"]substitute\.h[">]'),
     "libhooker.h": re.compile(r'#\s*(import|include)\s*[<"]libhooker'),
 }
+RAW_PROVIDER_CALLS = tuple(RAW_PROVIDER_PATTERNS)
 
 def scan_file(p: Path):
     try:
@@ -74,8 +77,8 @@ def check(paths):
             print(f"  hookkit generator in Makefile: {has_logos}")
         else:
             # source files
-            if any(k in counts for k in ("MSHookFunction","MSHookMessageEx","MSHookMemory","substitute_hook","LHHookFunctions","LBHookMessage","LHPatchMemory")):
-                print("  → manual C 3.0 port required (no compat shim)")
+            if any(k in counts for k in RAW_PROVIDER_CALLS):
+                print("  → manual C 3.0 port required")
             if "%hook" in counts:
                 print(f"  → needs generator=hookkit")
     if not overall:
@@ -92,10 +95,8 @@ def apply(paths):
         text = p.read_text()
         orig = text
 
-        # Makefile: add HookKit framework + generator
         if p.name.startswith("Makefile") or p.suffix == ".mk":
             if not MAKE_FRAMEWORK_RE.search(text):
-                # append after first _FILES or at end
                 text = text.rstrip() + f"\n{MAKE_FRAMEWORK}\n"
                 print(f"{p}: added {MAKE_FRAMEWORK}")
             if not MAKE_LOGOS_RE.search(text):
@@ -105,14 +106,12 @@ def apply(paths):
                 p.write_text(text)
             continue
 
-        # Source: raw provider calls need a manual C 3.0 port; there is no
-        # compatibility shim to insert.
         counts = scan_file(p)
-        needs_compat = any(k in counts for k in ("MSHookFunction","MSHookMessageEx","MSHookMemory","substitute_hook","LHHookFunctions","LBHookMessage","LHPatchMemory"))
+        needs_compat = any(k in counts for k in RAW_PROVIDER_CALLS)
         if needs_compat:
-            print(f"{p}: manual C 3.0 port required (no compat shim)")
+            print(f"{p}: manual C 3.0 port required")
         elif "%hook" in counts:
-            print(f"{p}: pure Logos tweak — no source change, Makefile handles it")
+            print(f"{p}: pure Logos tweak: no source change, Makefile handles it")
     return 0
 
 def revert(paths):
@@ -134,17 +133,8 @@ def collect_all():
     out = []
     for pat in ("*.x", "*.xm", "*.m", "*.mm", "Makefile", "*.mk"):
         out.extend(Path(".").glob(f"**/{pat}"))
-    # dedup, keep files
-    seen = set()
-    uniq = []
-    for p in out:
-        if p.is_file() and str(p) not in seen:
-            seen.add(str(p))
-            # skip .theos and vendor
-            if ".theos" in str(p) or "vendor" in str(p) or ".git" in str(p):
-                continue
-            uniq.append(p)
-    return uniq
+    return [p for p in out if p.is_file() and
+            not any(part in str(p) for part in (".theos", "vendor", ".git"))]
 
 def main():
     ap = argparse.ArgumentParser(description="Migrate tweak to HookKit")
@@ -162,11 +152,10 @@ def main():
         ap.error("pick one of --check / --apply / --revert")
 
     paths = [Path(p) for p in args.paths] if args.paths else []
-    if args.all or not paths:
-        if args.all:
-            paths = collect_all()
-        elif not paths:
-            ap.error("no paths given and --all not set")
+    if args.all:
+        paths = collect_all()
+    elif not paths:
+        ap.error("no paths given and --all not set")
     if args.check:
         return check(paths)
     if args.apply:

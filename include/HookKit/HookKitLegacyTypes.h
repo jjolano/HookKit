@@ -1,6 +1,5 @@
-// Scalar types shared by the Objective-C compatibility umbrella and the C
-// bridge. C-compatible so HKLegacyFacade.c and <HookKit.h> agree on one
-// definition.
+// The scalar types of the HookKit 1.x and 2.x API, in C so that <HookKit.h> and
+// its C implementation share them.
 
 #ifndef hookkit_legacy_types_h
 #define hookkit_legacy_types_h

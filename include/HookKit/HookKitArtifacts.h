@@ -1,11 +1,6 @@
-// HookKit 3.0 -- the generic artifact manifest (spec section 7).
-// docs/3.0/ARCHITECTURE.md invariant #6: HookKit exposes complete generic
-// artifacts through immutable snapshots and never redacts, hides, or
-// filters them by caller identity.
-//
-// Field-for-field transcription of metadata/schemas/hookkit-artifact.schema.json,
-// which was designed from the spec's prose (section 7.3). Generating the header
-// from the schema keeps the two from drifting apart.
+// Everything HookKit changed or created in the process, for anyone to inspect.
+// Nothing is hidden or filtered by who asks. The fields are those of
+// metadata/schemas/hookkit-artifact.schema.json.
 
 #ifndef HOOKKIT_ARTIFACTS_H
 #define HOOKKIT_ARTIFACTS_H
@@ -14,8 +9,8 @@
 #include <stdint.h>
 
 #include "HookKitBase.h"
-#include "HookKitResults.h"  // hk_effects_t, hk_mapping_kind_t
-#include "HookKitRuntime.h"  // hk_runtime_t, hk_report_t (opaque, for the snapshot functions below)
+#include "HookKitResults.h"
+#include "HookKitRuntime.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,8 +56,6 @@ typedef enum {
     HK_ARTIFACT_OBSERVED_EXISTING,
 } hk_artifact_state_t;
 
-// spec section 7.4: never invent a custom checksum. SHA-256 only, hence a
-// fixed 32-byte digest rather than a variable-length hash view.
 typedef enum {
     HK_BYTE_STORAGE_NONE = 0,
     HK_BYTE_STORAGE_INLINE,
@@ -74,9 +67,9 @@ typedef struct {
     HK_STRUCT_HEADER;
 
     hk_byte_storage_representation_t representation;
-    hk_bytes_view_t inline_bytes;          // meaningful when representation is INLINE or INLINE_AND_HASH
-    uint8_t sha256[32];                    // meaningful when representation is HASH or INLINE_AND_HASH
-    size_t length;                         // the real region length, even when only a hash is carried
+    hk_bytes_view_t inline_bytes;
+    uint8_t sha256[32];
+    size_t length;  // of the region, also when only its hash is given
 } hk_byte_storage_t;
 
 typedef struct {
@@ -85,8 +78,6 @@ typedef struct {
     bool execute;
 } hk_vm_protection_t;
 
-// Minimal identity (path + UUID + slide), not a full resolved image-catalog
-// entry: an artifact only needs enough to identify which image.
 typedef struct {
     HK_STRUCT_HEADER;
 
@@ -106,11 +97,7 @@ typedef struct {
     hk_vm_protection_t protection;
 } hk_artifact_mapping_t;
 
-// One immutable artifact record. Every optional/not-applicable field for
-// a given artifact_kind stays zeroed rather than populated with a
-// plausible-looking default -- e.g. a HK_ARTIFACT_THREAD_CREATION record
-// has no meaningful `address`, and it must read as absent (0), not as an
-// unexplained stray value.
+// Fields that do not apply to the kind are zero.
 typedef struct {
     HK_STRUCT_HEADER;
 
@@ -122,7 +109,7 @@ typedef struct {
 
     hk_artifact_kind_t kind;
     hk_artifact_state_t state;
-    hk_effects_t effects;                  // bitwise-OR, at least one bit set (spec: "effects" is required, minItems 1)
+    hk_effects_t effects;  // never zero
 
     hk_string_view_t engine_id;
     hk_string_view_t mechanism_id;
@@ -154,31 +141,20 @@ typedef struct {
     bool mechanically_reversible;
     bool safe_to_reverse_after_activation;
 
-    // No "unverified"/"verified"/"verification_failed" enum here despite
-    // the schema modeling it as one -- hk_hook_result_t already has a
-    // plain `verified` bool for the same concept at the per-hook level
-    // (HookKitResults.h), and introducing a 3-state artifact-level enum
-    // that a 2-state hook-level bool can't fully represent would be a new
-    // inconsistency, not a refinement. Revisit together if a real need
-    // for the FAILED distinction (vs. just unverified) shows up.
     bool verified;
 
     bool fully_inspected;
 } hk_artifact_t;
 
-// Convenience: import-slot artifacts are the common rebind-engine output.
-// No new hk_artifact_t kind — just a predicate for ergonomics.
-// ponytail: one-line inline, no new struct field
 static inline bool hk_artifact_is_import_slot(const hk_artifact_t *a) {
     return a && a->kind == HK_ARTIFACT_IMPORT_SLOT;
 }
 
 typedef struct hk_artifact_snapshot hk_artifact_snapshot_t;
 
-// Deep-copied, immutable snapshots (spec section 7.5) -- never shared
-// mutable storage with the report/runtime/process state they were copied
-// from. Report, runtime, and process snapshots are populated by committed
-// artifacts; analyze/prepare snapshots are empty.
+// Each snapshot is a copy that never changes and may outlive what it was taken
+// from. Only commits add artifacts, so an analysis or preparation report has
+// none.
 
 hk_status_t hk_report_copy_artifacts(
     const hk_report_t *report,

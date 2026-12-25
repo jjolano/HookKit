@@ -1,4 +1,5 @@
 #include <HookKit/HookKit.h>
+#include "device_test_support.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -8,10 +9,7 @@ extern void *hk_swift_probe_metadata(void);
 extern int64_t hk_swift_probe_call_target(void);
 extern void *hk_swift_probe_replacement(void);
 
-static int fail(const char *message) {
-    fprintf(stderr, "HookKit real Swift smoke: FAIL: %s\n", message);
-    return 1;
-}
+#define fail(message) device_test_fail("HookKit real Swift smoke", (message))
 
 static bool restore_target(const hk_swift_target_t *target, void *original) {
     hk_swift_plan_t *plan = NULL;

@@ -4,77 +4,54 @@
 #import <Foundation/Foundation.h>
 #import <HookKit/HookKitLegacyTypes.h>
 
-/*
- * HookKit Objective-C compatibility surface.
- *
- * This is exactly the contract Shadow 3.7.6 consumes: HKSubstitutor
- * discovery/selection, batched and immediate message/function hooks, and
- * image/symbol lookup. Current Shadow uses the C 3.0 API
- * (<HookKit/HookKit.h>) instead.
- *
- * Retired, not part of this contract: the v1 module classes, Modulous plugin
- * loading, category/strategy routing, memory and Swift hook selectors, and
- * the old provider-call shim.
- *
- * Type tokens: getAvailableSubstitutorTypes returns one opaque bit per
- * discoverable current engine. The bit values are enumeration tokens, not
- * meanings of the HK_LIB_* names; obtain the matching id/name/type row from
- * getSubstitutorTypeInfo:. HK_LIB_NONE leaves automatic routing.
- *
- * Threading: configure types and batching before hooking. Enqueueing is
- * thread-safe; executeHooks must be called from one thread at a time.
- *
- * HK_ERR_NOT_SUPPORTED means the target was not installed and nothing was
- * written; old_ptr is cleared on a clean refusal. HK_ERR_PARTIAL and HK_ERR
- * from a mutating call are terminal: the target may have changed.
- *
- * Symbol names are Substrate-style: C symbols carry no leading underscore
- * ("malloc"); C++ mangled names keep their leading underscore.
- */
+// The Objective-C API of HookKit 2.x, as far as Shadow 3.7.6 uses it. New code
+// should use <HookKit/HookKit.h>.
+//
+// HK_ERR_NOT_SUPPORTED means that nothing was written. After HK_ERR or
+// HK_ERR_PARTIAL the target may have changed, so do not try it another way.
+//
+// Set the types and batching before hooking. Any thread may add hooks to a batch.
+//
+// Symbol names are given as to Substrate: C ones without the leading underscore,
+// C++ ones with it.
 
 @interface HKSubstitutor : NSObject
 
-// Exact per-instance backend selection from a getAvailableSubstitutorTypes
-// bit (setTypes:). HK_LIB_NONE leaves automatic routing.
+// The backend to use, as one of the bits from getAvailableSubstitutorTypes, or
+// HK_LIB_NONE to have one chosen. The bits do not match the HK_LIB_ names: look
+// them up with getSubstitutorTypeInfo:.
 @property (assign, nonatomic) hookkit_lib_t types;
 
-// Queue-always batching: while YES every hook call is queued and returns
-// HK_OK meaning accepted, not installed. executeHooks drains the queue.
+// While YES, hooks are only collected until executeHooks, and HK_OK means that one
+// was accepted.
 @property (assign, nonatomic) BOOL batching;
 
-// Compatibility no-op; selection happens at setTypes:.
+// Does nothing.
 - (void)initLibraries;
 
-// One opaque bit per discoverable current engine. Discovery does not
-// activate a backend.
 + (hookkit_lib_t)getAvailableSubstitutorTypes;
 
-// Returns id/name/type/selectable rows, filtered by `types`.
+// The id, name, type and selectable of each of these backends.
 + (NSArray<NSDictionary *> *)getSubstitutorTypeInfo:(hookkit_lib_t)types;
 
-// Process-wide automatic substitutor.
 + (instancetype)defaultSubstitutor;
 
-// Facade-native Objective-C runtime hook. Class-method-only selectors are
-// dispatched through the metaclass. Without batching the return value is
-// final; with batching HK_OK means queued.
+// A selector that only names a class method hooks that. *old_ptr is set to NULL
+// when a valid request is refused.
 - (hookkit_status_t)hookMessageInClass:(Class)objcClass withSelector:(SEL)selector withReplacement:(void *)replacement outOldPtr:(void **)old_ptr;
 
-// C function hook by address. Same batching rule.
 - (hookkit_status_t)hookFunction:(void *)function withReplacement:(void *)replacement outOldPtr:(void **)old_ptr;
 
-// Owned image handle, or NULL when the path is not a loaded image. Handles
-// are single-threaded and must be closed exactly once.
+// NULL if no image with that path is loaded. Close each image once.
 - (HKImageRef)openImage:(NSString *)path;
 - (void)closeImage:(HKImageRef)image;
 
-// image == NULL searches all loaded images. Returns NULL when the symbol is
-// not found.
+// Searches every image when `image` is NULL.
 - (void *)findSymbolInImage:(HKImageRef)image symbolName:(NSString *)symbolName;
 
-// Installs every queued hook. Returns HK_OK if all succeeded, HK_ERR_PARTIAL
-// if some did, HK_ERR if all failed; old_ptr cells are published only for
-// successful or early-published operations. Call from one thread at a time.
+// A single hook returns its own status. Of several, HK_ERR_PARTIAL if some were
+// installed and HK_ERR if none.
+// Call from one thread at a time.
 - (hookkit_status_t)executeHooks;
 
 @end

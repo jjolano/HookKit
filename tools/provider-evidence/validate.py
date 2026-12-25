@@ -5,30 +5,24 @@ from __future__ import annotations
 
 import argparse
 import datetime as _datetime
-import hashlib
 import json
 import re
 from pathlib import Path
 
-FAMILIES = {"ellekit", "libhooker", "substrate", "substitute", "dobby", "gum"}
-ARCHITECTURES = {"armv7", "armv7s", "arm64", "arm64e", "arm64e_old_abi"}
-LANES = {"rootful-legacy", "rootful-modern", "rootless", "roothide"}
-CONTINUATIONS = {"none", "static", "dynamic", "provider_internal", "unknown"}
-CERTIFICATIONS = {"uncertified", "host_certified", "device_certified"}
+SCHEMA = json.loads((Path(__file__).resolve().parents[2] /
+                     "metadata/schemas/hookkit-provider-evidence.schema.json").read_text())
+PROPERTIES = SCHEMA["properties"]
+FAMILIES = PROPERTIES["provider_family"]["enum"]
+ARCHITECTURES = PROPERTIES["architecture"]["enum"]
+LANES = PROPERTIES["os_lane"]["enum"]
+CONTINUATIONS = PROPERTIES["continuation_kind"]["enum"]
+CERTIFICATIONS = PROPERTIES["certification_status"]["enum"]
 SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def validate_record(record: dict, source: str = "<record>") -> list[str]:
     errors = []
-    required = {
-        "provider_family",
-        "version",
-        "sha256",
-        "architecture",
-        "os_lane",
-        "continuation_kind",
-        "certification_status",
-    }
+    required = set(SCHEMA["required"])
     missing = sorted(required - record.keys())
     errors.extend(f"{source}: missing {key}" for key in missing)
 
@@ -56,12 +50,9 @@ def validate_record(record: dict, source: str = "<record>") -> list[str]:
         if not isinstance(activation, dict):
             errors.append(f"{source}: activation_behavior must be an object")
         else:
-            enums = {
-                "constructor_behavior": {"none", "bounded_and_known", "unbounded_or_unknown"},
-                "thread_behavior": {"none", "creates_threads"},
-                "callback_behavior": {"none", "registers_callbacks"},
-                "executable_allocation_behavior": {"none", "static_only", "dynamic"},
-            }
+            enums = {key: spec["enum"] for key, spec in
+                     PROPERTIES["activation_behavior"]["properties"].items()
+                     if "enum" in spec}
             for key, allowed in enums.items():
                 if key in activation and activation[key] not in allowed:
                     errors.append(f"{source}: invalid activation_behavior.{key}")
@@ -78,9 +69,9 @@ def validate_record(record: dict, source: str = "<record>") -> list[str]:
         if not isinstance(result, dict):
             errors.append(f"{source}: device_test_results entry must be an object")
             continue
-        if result.get("verification_level") not in {"host_verified", "device_verified"}:
+        if result.get("verification_level") not in PROPERTIES["device_test_results"]["items"]["properties"]["verification_level"]["enum"]:
             errors.append(f"{source}: invalid device test verification_level")
-        if result.get("result") not in {"pass", "fail", "not_run"}:
+        if result.get("result") not in PROPERTIES["device_test_results"]["items"]["properties"]["result"]["enum"]:
             errors.append(f"{source}: invalid device test result")
         if result.get("verification_level") == "device_verified" and result.get("result") != "pass":
             errors.append(f"{source}: device_verified requires a passing result")
@@ -94,7 +85,7 @@ def validate_record(record: dict, source: str = "<record>") -> list[str]:
 
 
 def automatic_route_eligible(record: dict) -> bool:
-    """Return the conservative spec 8.7 provider eligibility decision."""
+    """Return the conservative automatic-route eligibility decision."""
     return (
         record.get("certification_status") == "device_certified"
         and record.get("continuation_kind") not in {"provider_internal", "unknown"}

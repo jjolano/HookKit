@@ -1,59 +1,29 @@
 #!/usr/bin/env python3
 """Extract shadow-hook-manifest.schema.json from a Shadow checkout.
 
-Current scope (honest, not aspirational — see docs/3.0/IMPLEMENTATION_STATUS.md,
-Milestone 2). Two layers, both from real parsed source, neither fabricated:
+Parses kSHDWInstallUnits[] and kSHDWCoordinatorInstallers[] into install units,
+then decomposes each installer into child targets from real source:
 
-1. Install units: `kSHDWInstallUnits[]` in Shadow.framework/HookConfiguration.m
-   — a genuine C array-of-structs the coordinator itself walks
-   (HookCoordinator.m calls SHDWInstallUnits() to get it) — cross-referenced
-   against `kSHDWCoordinatorInstallers[]` in the coordinator source (the
-   historical `ShadowCore.dylib/dylib.x`, or the current
-   `ShadowCore.dylib/shadowcore.x`) for the exact C function implementing
-   each unit. extraction_method: structured_table.
+1. kSHDWInstallUnits[] in Shadow.framework/HookConfiguration.m, cross-referenced
+   with kSHDWCoordinatorInstallers[] in the coordinator source for the C
+   function implementing each unit (extraction_method: structured_table).
+2. Direct [receiver hookFunction:TARGET withReplacement:R outOldPtr:O] calls,
+   with runtime-resolved local variables traced to their nearest preceding
+   assignment (extraction_method: pattern_scan).
+3. shdw_libc_hooks[] and shdw_devicecheck_descriptors[] descriptor tables
+   (extraction_method: structured_table).
+4. Logos %hook blocks with --include-logos (extraction_method: logos_preprocess).
 
-2. Per-hook decomposition, best-effort: for every install function this
-   script can locate and read, scans the body for direct
-   `[receiver hookFunction:TARGET withReplacement:R outOldPtr:O]` call sites —
-   Shadow's `SHDWHookSession` boundary, including local receivers such as
-   `rebindOnly` — and emits one child target per call,
-   linked via `parent_install_unit`. Resolves the common
-   dlsym-then-hook pattern (`sym = [hooks findSymbolInImage:...
-   symbolName:@"..."]; if(sym) [hooks hookFunction:sym ...]`) back to the
-   real symbol name, using the NEAREST preceding assignment to the variable,
-   not just any assignment in the function — files like mach.x reuse one
-   `sym` variable across 7 consecutive resolve-then-hook steps, and the
-   naive "first assignment anywhere" version of this produced duplicate
-   stable_hook_ids that validate.py caught for real; see
-   test_reused_variable_resolves_to_nearest_preceding_assignment.
-   extraction_method: pattern_scan (real and mechanical, weaker guarantee
-   than a compiler-grade parse — see the schema's own description of the
-   confidence ordering between structured_table/static_ast/pattern_scan).
-
-What this does NOT do by default: Logos `%hook`/`%init` blocks (7+ files
-confirmed to still use them), or
-non-`hookFunction:` session calls (`hookMessage:`, batching) yield
-zero pattern_scan children and stay unit-level, with an explicit note in
-that unit's known_compatibility_risks saying so — never silently implied
-as covered. `--include-logos` adds the source-level Logos pass; the separate
-`logos_preprocess.py` / `clang_ast_extract.py` tools provide the stronger
-declaration check. Targeted structured-table parses cover libc groups and
-DeviceCheck's ABI-variant method descriptors.
-
-required_reach / original_requirement / commit_domain for install-unit rows
-are reasoned defaults derived from the real capability/phase enums (see the
-mapping tables below, each with its citation), not verified per-hook facts
-— deliberately conservative, meant to be tightened as decomposition deepens.
-Child (pattern_scan) rows are closer to verified: required_reach reflects
-whether the symbol was resolved via runtime dlsym vs. a bare import, and
-original_requirement reflects whether the real call actually passed
-outOldPtr: or not.
+non-hookFunction session calls (hookMessage:, batching) and unresolved Logos
+groups stay unit-level with a note in known_compatibility_risks. The separate
+logos_preprocess.py and clang_ast_extract.py tools provide a declaration check.
 """
 
 import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
 from datetime import datetime, timezone
@@ -62,9 +32,7 @@ from logos_preprocess import parse_file as parse_logos_file, strip_comments as s
 
 MANIFEST_VERSION = "0.2.0-milestone2-partial-decomposition"
 
-# Phase -> commit_domain. Freeform string in the schema; using the real
-# enum name (HookConfiguration.h SHDWLifecyclePhase) rather than inventing
-# new domain names not backed by source.
+# HookConfiguration.h SHDWLifecyclePhase names map to schema commit domains.
 PHASE_DOMAIN = {
     "SHDWPhaseAlways": "phase_always",
     "SHDWPhaseTier1": "phase_tier1",
@@ -73,8 +41,7 @@ PHASE_DOMAIN = {
     "SHDWPhaseEscalation": "phase_escalation",
 }
 
-# Capability -> (target_kind guess, required_reach). Cited from
-# HookConfiguration.h's SHDWCapabilityKind doc comments:
+# HookConfiguration.h SHDWCapabilityKind values map to target kind and reach:
 #   None    = "identity group, no backend requirement"
 #   Message = "ObjC-method swizzle (subMain)"
 #   Function = "C-function rebind (subCFunc)"
@@ -92,8 +59,7 @@ ROW_RE = re.compile(r"\{([^{}]*)\}")
 
 
 def parse_row_fields(row_body: str):
-    """Split 'a, b, c' at top-level commas (none of these rows nest commas
-    inside parens/braces further, but stay defensive rather than assume)."""
+    """Split a table row at top-level commas."""
     fields, depth, cur = [], 0, []
     for c in row_body:
         if c in "([{":
@@ -110,6 +76,11 @@ def parse_row_fields(row_body: str):
     return fields
 
 
+def table_rows(body: str, body_start_line: int):
+    for match in ROW_RE.finditer(body):
+        yield parse_row_fields(match.group(1)), body_start_line + body.count("\n", 0, match.start())
+
+
 def parse_string_literal(field: str):
     field = field.strip()
     m = re.match(r'^"((?:[^"\\]|\\.)*)"$', field)
@@ -119,10 +90,8 @@ def parse_string_literal(field: str):
 
 
 def parse_pref_key(field: str):
-    """prefKey is `NULL` or a bare NSString* const identifier (e.g.
-    SHDWHookIDFilesystem, defined elsewhere as an extern constant) -- not a
-    string literal in the table itself. Returns the identifier name, not its
-    (unresolved) string value; see the module docstring's honesty notes."""
+    """prefKey is NULL or an extern NSString* identifier; return the
+    identifier name, not its unresolved value."""
     field = field.strip()
     if field in ("NULL", "nil"):
         return None
@@ -150,11 +119,7 @@ def find_balanced_braces(clean_text: str, open_paren_idx: int):
 
 
 def find_c_array_body(clean_text: str, array_name: str, source_label: str):
-    """Locate `<array_name>[...] = { ... };` in already comment-stripped
-    text and return (body_text, body_start_line). Shared by every table this
-    script parses -- kSHDWInstallUnits, kSHDWCoordinatorInstallers, and any
-    future one, rather than re-deriving the same depth-count/line-tracking
-    logic per table."""
+    """Return (body_text, body_start_line) for `<array_name>[] = { ... };`."""
     m = re.search(rf"\b{re.escape(array_name)}\s*\[\s*\]\s*=\s*\{{", clean_text)
     if not m:
         raise RuntimeError(
@@ -169,10 +134,13 @@ def find_c_array_body(clean_text: str, array_name: str, source_label: str):
     return body, body_start_line
 
 
+def read_source(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
 def extract_install_units(config_m_path: str):
-    with open(config_m_path, "r", encoding="utf-8") as f:
-        raw = f.read()
-    return parse_install_units_from_text(raw, source_label=config_m_path)
+    return parse_install_units_from_text(read_source(config_m_path), source_label=config_m_path)
 
 
 def parse_install_units_from_text(raw: str, source_label: str = "<text>"):
@@ -180,9 +148,7 @@ def parse_install_units_from_text(raw: str, source_label: str = "<text>"):
     body, body_start_line = find_c_array_body(clean, "kSHDWInstallUnits", source_label)
 
     units = []
-    for row_match in ROW_RE.finditer(body):
-        row_line = body_start_line + body.count("\n", 0, row_match.start())
-        fields = parse_row_fields(row_match.group(1))
+    for fields, row_line in table_rows(body, body_start_line):
         if len(fields) != 6:
             raise ValueError(
                 f"{source_label}:{row_line}: expected 6 fields "
@@ -203,20 +169,12 @@ def parse_install_units_from_text(raw: str, source_label: str = "<text>"):
 
 
 def parse_coordinator_installers_from_text(raw: str, source_label: str = "<text>"):
-    """Parses kSHDWCoordinatorInstallers[] from the coordinator source -- the
-    OTHER real structured table, explicitly named in spec section 18.2 as
-    "Coordinator installer table". Its own source comment says it "must stay
-    in SHDWInstallUnits() order" and its struct (SHDWHookInstaller,
-    HookCoordinator.h) is `{ const char* unitID, installer_fn, verify_fn }` --
-    giving the exact C function name that implements each install unit,
-    mechanically, instead of guessing from a filename convention."""
+    """Parse kSHDWCoordinatorInstallers[]: { unitID, install_fn, verify_fn }."""
     clean = strip_comments_preserve_lines(raw)
     body, body_start_line = find_c_array_body(clean, "kSHDWCoordinatorInstallers", source_label)
 
     installers = {}
-    for row_match in ROW_RE.finditer(body):
-        row_line = body_start_line + body.count("\n", 0, row_match.start())
-        fields = parse_row_fields(row_match.group(1))
+    for fields, row_line in table_rows(body, body_start_line):
         if len(fields) != 3:
             raise ValueError(
                 f"{source_label}:{row_line}: expected 3 fields "
@@ -233,12 +191,7 @@ def parse_coordinator_installers_from_text(raw: str, source_label: str = "<text>
 
 
 def find_coordinator_installers_source(shadow_repo: str):
-    """Return the first known source path carrying the coordinator table.
-
-    Shadow moved the table from the old standalone `dylib.x` source into the
-    current `shadowcore.x`; both are real source layouts, so path selection is
-    compatibility logic rather than a source-specific guess.
-    """
+    """Return the first existing coordinator source path."""
     candidates = (
         os.path.join(shadow_repo, "ShadowCore.dylib", "dylib.x"),
         os.path.join(shadow_repo, "ShadowCore.dylib", "shadowcore.x"),
@@ -250,10 +203,8 @@ def find_coordinator_installers_source(shadow_repo: str):
     return None
 
 
-# Matches a simple receiver's SHDWHookSession hookFunction send -- not any
-# bracket expression. Restricting the receiver to an identifier keeps the
-# source scan precise while covering both the usual `hooks` parameter and
-# current category-specific locals such as `rebindOnly`.
+# A receiver identifier followed by hookFunction:, covering `hooks` and locals
+# such as `rebindOnly`.
 HOOK_FUNCTION_CALL_RE = re.compile(
     r"\[\s*([A-Za-z_][A-Za-z0-9_]*)\s+hookFunction\s*:"
 )
@@ -266,12 +217,7 @@ LOGOS_INIT_RE = re.compile(
 
 
 def find_hook_function_calls(body_text: str, body_start_line: int):
-    """Scans an already comment-stripped function body for
-    `[receiver hookFunction:TARGET withReplacement:REPL outOldPtr:OUT]` sends --
-    Shadow's native HookKit-boundary function-hook API -- and returns
-    one dict per call. Depth-aware from the opening '[' to its matching ']',
-    so multi-line calls and nested `(void **)&x` casts inside outOldPtr: are
-    handled correctly, not just single-line ones."""
+    """Return one dict per [receiver hookFunction:...] send in a stripped body."""
     calls = []
     for m in HOOK_FUNCTION_CALL_RE.finditer(body_text):
         open_idx = body_text.rfind("[", 0, m.start() + 1)
@@ -318,19 +264,8 @@ def find_logos_init_groups(body_text: str):
 
 
 def resolve_symbol_variable(func_body: str, var_name: str, before_offset: int):
-    """If `var_name` was assigned from
-    `[hooks findSymbolInImage:IMG symbolName:@"REAL_NAME"]` or
-    `shdw_resolve_libsystem("REAL_NAME")` earlier in the same function body,
-    return REAL_NAME -- resolves the dlsym-at-runtime-then-hook pattern seen
-    in iokit.x/mach.x/syscall.x/sandbox.x back to the actual symbol it
-    targets, instead of leaving it as an opaque local variable name.
-
-    Takes the LAST such assignment strictly before `before_offset` (the
-    call site's own position), not just the first one anywhere in the body:
-    mach.x reuses a single `sym` variable for seven consecutive
-    resolve-then-hook steps, so "first match in the whole function" resolved
-    every one of them to the first symbol -- a real bug this session hit and
-    validate.py caught as duplicate stable_hook_ids."""
+    """Return the symbol from the last findSymbolInImage: or
+    shdw_resolve_libsystem() assignment to var_name before before_offset."""
     last = None
     patterns = (
         re.compile(
@@ -350,9 +285,7 @@ def resolve_symbol_variable(func_body: str, var_name: str, before_offset: int):
 
 
 def find_function_body(clean_text: str, func_name: str):
-    """Locates `<func_name>(...) { ... }` (a definition, not just a
-    declaration/prototype -- requires the `{`) and returns (body_text,
-    body_start_line), or None if not found in this file."""
+    """Return (body_text, body_start_line) for a definition, or None."""
     m = re.search(rf"\b{re.escape(func_name)}\s*\([^;{{]*\)\s*\{{", clean_text)
     if not m:
         return None
@@ -373,10 +306,8 @@ def unit_to_manifest_target(unit, source_file_rel):
         "role": "mandatory" if unit["pref_key"] is None else "optional",
         "commit_domain": domain,
         "required_reach": required_reach,
-        # Reasoned default, not verified: Shadow's hooks filter/modify
-        # results rather than replace behavior outright, and its native HK3
-        # calls request a predecessor when they pass an outOldPtr. Needs
-        # per-hook verification before Milestone 3 freeze.
+        # Shadow's native HookKit calls request a predecessor when they pass
+        # an outOldPtr; install-unit rows use the conservative default.
         "original_requirement": "direct_predecessor" if target_kind else "none",
         "continuation_policy": "any",
         "availability": "required_now" if unit["ctor_install"] else "defer_until_available",
@@ -407,13 +338,17 @@ def unit_to_manifest_target(unit, source_file_rel):
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def child_identity(stable_id, parent_id, source_file, line):
+    return {
+        "stable_hook_id": stable_id,
+        "parent_install_unit": parent_id,
+        "source": {"file": source_file, "line": line},
+    }
+
+
 def hook_call_to_manifest_target(call, parent_id, parent_domain, source_file_rel, func_body):
-    """One [receiver hookFunction:...] call site -> one child manifest target.
-    target_expr is usually a bare C identifier (a real exported symbol, e.g.
-    `sandbox_check`) but is sometimes a local variable holding a
-    dlsym-resolved pointer -- resolve_symbol_variable() traces those back to
-    the real symbol name where the pattern is the one this session actually
-    found (findSymbolInImage:...symbolName:@"...")."""
+    """Turn one [receiver hookFunction:...] call site into a child target.
+    Local variables assigned from findSymbolInImage: resolve to that symbol."""
     target_expr = call["target_expr"]
     risks = []
     symbol = None
@@ -432,9 +367,7 @@ def hook_call_to_manifest_target(call, parent_id, parent_domain, source_file_rel
 
     stable_id = f"{parent_id}::{symbol or target_expr or '?'}"
     target = {
-        "stable_hook_id": stable_id,
-        "parent_install_unit": parent_id,
-        "source": {"file": source_file_rel, "line": call["line"]},
+        **child_identity(stable_id, parent_id, source_file_rel, call["line"]),
         "target_kind": "function_symbol",
         "role": "mandatory",  # inherits the parent unit's own role; not independently pref-gated
         "commit_domain": parent_domain,  # installs alongside its parent unit
@@ -452,11 +385,7 @@ def hook_call_to_manifest_target(call, parent_id, parent_domain, source_file_rel
 
 
 def find_function_definition_file(shadow_repo: str, func_name: str):
-    """Which ShadowCore source file defines `func_name`?
-    Greps rather than assumes a filename convention (shadowhook_iokit does
-    live in iokit.x, but nothing guarantees that in general, and dyld.x
-    already breaks a naive convention by having its real entry point be a
-    dyld callback, not a shadowhook_dyld wrapper -- see the caller)."""
+    """Return the ShadowCore source file defining func_name, if any."""
     search_roots = [os.path.join(shadow_repo, "ShadowCore.dylib", "hooks"),
                     os.path.join(shadow_repo, "ShadowCore.dylib")]
     pattern = re.compile(rf"^\s*[\w\*\s]+\b{re.escape(func_name)}\s*\(")
@@ -478,11 +407,7 @@ def find_function_definition_file(shadow_repo: str, func_name: str):
     return None
 
 
-# shdw_libc_hooks[] (ShadowCore.dylib/hooks/FileHiding/libc.x) uses local
-# macro aliases for the real SHADW_HOOK_GROUP_* bitmask constants (#define
-# LIBC SHADW_HOOK_GROUP_LIBC etc., right above the table). Recorded here
-# rather than re-derived, since #define isn't something this script's
-# tokenizer resolves generically.
+# Local macro aliases used by shdw_libc_hooks[] for SHADW_HOOK_GROUP_* masks.
 LIBC_GROUP_ALIASES = {
     "LIBC": "SHADW_HOOK_GROUP_LIBC",
     "ENVVAR": "SHADW_HOOK_GROUP_ENVVAR",
@@ -490,19 +415,8 @@ LIBC_GROUP_ALIASES = {
     "ANTIDBG": "SHADW_HOOK_GROUP_ANTIDEBUG",
 }
 
-# Which install unit each real group constant belongs to. Verified by hand,
-# not inferred: SHADW_HOOK_GROUP_LIBC/LOWLEVEL/ANTIDEBUG are each installed
-# by a shadowhook_libc_*(hooks) wrapper that calls
-# shdw_libc_install_group(hooks, THIS_CONSTANT) as its only statement
-# (confirmed reading iokit.x-style one-liners in libc_lowlevel.x,
-# libc_antidebugging.x, libc.x itself). SHADW_HOOK_GROUP_ENVVAR is one step
-# further: "Hook_EnvVars@c"'s installer is shdw_coord_envvars_c (coordinator
-# source),
-# which does its own unsetenv/setenv scrubbing AND calls
-# shadowhook_libc_envvar(hooks) AND shadowhook_envpolicy(hooks) -- the
-# middle call is the one that reaches shdw_libc_install_group(hooks,
-# SHADW_HOOK_GROUP_ENVVAR). shadowhook_envpolicy itself was not found under
-# ShadowCore.dylib/hooks -- noted as a real gap, not silently dropped.
+# Group mask constant -> install unit, verified against ShadowCore's
+# shadowhook_libc_* wrappers.
 GROUP_TO_UNIT = {
     "SHADW_HOOK_GROUP_LIBC": "Hook_Filesystem@c",
     "SHADW_HOOK_GROUP_LOWLEVEL": "Hook_LowLevelC",
@@ -512,9 +426,7 @@ GROUP_TO_UNIT = {
 
 
 def parse_group_mask_expr(expr: str):
-    """'LIBC' -> ['Hook_Filesystem@c']; 'LIBC | LOW' -> both units. Unknown
-    macro names are returned as-is (surfaced as a risk by the caller) rather
-    than silently dropped."""
+    """Map 'LIBC | LOW' to unit ids; unknown names stay as <unknown ...>."""
     units = []
     for part in expr.split("|"):
         name = part.strip()
@@ -526,21 +438,12 @@ def parse_group_mask_expr(expr: str):
 
 
 def parse_libc_descriptor_table(raw: str, source_label: str = "<text>"):
-    """Parses shdw_libc_hooks[] -- a real, clean shdw_hook_desc_t array (see
-    the struct just above the table: symbol, replacement, original,
-    installGroups, verifyGroups) that shdw_libc_install_group() walks,
-    filtering by group bitmask. One symbol can belong to more than one group
-    (e.g. "close" is LIBC | LOW) -- parse_group_mask_expr splits that into
-    one manifest target per contributing unit, not one shared row, matching
-    how the source itself treats group membership as independent claims
-    (shdw_close_hooked is what actually dedupes the runtime install)."""
+    """Parse shdw_libc_hooks[] rows: symbol, install groups, verify groups."""
     clean = strip_comments_preserve_lines(raw)
     body, body_start_line = find_c_array_body(clean, "shdw_libc_hooks", source_label)
 
     rows = []
-    for row_match in ROW_RE.finditer(body):
-        row_line = body_start_line + body.count("\n", 0, row_match.start())
-        fields = parse_row_fields(row_match.group(1))
+    for fields, row_line in table_rows(body, body_start_line):
         if len(fields) != 5:
             raise ValueError(
                 f"{source_label}:{row_line}: expected 5 fields "
@@ -568,9 +471,8 @@ def libc_row_to_manifest_target(row, parent_id, parent_domain, source_file_rel):
         risks.append("optional/best-effort: alias-validated via dladdr at install time, not verify-checked")
 
     target = {
-        "stable_hook_id": f"{parent_id}::{row['symbol']}",
-        "parent_install_unit": parent_id,
-        "source": {"file": source_file_rel, "line": row["source_line"]},
+        **child_identity(f"{parent_id}::{row['symbol']}", parent_id,
+                         source_file_rel, row["source_line"]),
         "target_kind": "function_symbol",
         "target_symbol": row["symbol"],
         "role": "mandatory",
@@ -600,9 +502,7 @@ def parse_devicecheck_descriptor_table(raw: str, source_label: str = "<text>"):
     body, body_start_line = find_c_array_body(
         clean, "shdw_devicecheck_descriptors", source_label)
     rows = []
-    for row_match in ROW_RE.finditer(body):
-        row_line = body_start_line + body.count("\n", 0, row_match.start())
-        fields = parse_row_fields(row_match.group(1))
+    for fields, row_line in table_rows(body, body_start_line):
         if len(fields) != 6:
             raise ValueError(
                 f"{source_label}:{row_line}: expected 6 DeviceCheck descriptor "
@@ -637,11 +537,8 @@ def devicecheck_rows_to_manifest_targets(rows, parent_id, parent_target,
     for (target_class, target_selector, method_kind), variants in grouped.items():
         encodings = ", ".join(sorted({row["encoding"] for row in variants}))
         targets.append({
-            "stable_hook_id": (
-                f"{parent_id}::{target_class}::{method_kind}:{target_selector}"),
-            "parent_install_unit": parent_id,
-            "source": {"file": source_file_rel,
-                       "line": variants[0]["source_line"]},
+            **child_identity(f"{parent_id}::{target_class}::{method_kind}:{target_selector}",
+                             parent_id, source_file_rel, variants[0]["source_line"]),
             "target_kind": "objc_method",
             "target_class": target_class,
             "target_selector": target_selector,
@@ -666,13 +563,7 @@ def devicecheck_rows_to_manifest_targets(rows, parent_id, parent_target,
 
 def extract_logos_targets(shadow_repo: str, group_parent_units=None,
                           unit_targets=None):
-    """Extract direct Objective-C targets from Logos `%hook` blocks.
-
-    Logos expands these blocks before Clang sees them, so this pass records
-    source-level targets with the weaker `logos_preprocess` confidence. The
-    companion AST tool is available when compiler-grade declaration checks are
-    needed.
-    """
+    """Extract ObjC method targets from Logos %hook blocks."""
     targets = []
     group_parent_units = group_parent_units or {}
     unit_targets = unit_targets or {}
@@ -718,9 +609,8 @@ def extract_logos_targets(shadow_repo: str, group_parent_units=None,
                     selector = method["selector"]
                     kind = method["kind"]
                     targets.append({
-                        "stable_hook_id": f"{parent}::{cls}::{kind}:{selector}",
-                        "parent_install_unit": parent,
-                        "source": {"file": relative, "line": method["line"]},
+                        **child_identity(f"{parent}::{cls}::{kind}:{selector}",
+                                         parent, relative, method["line"]),
                         "target_kind": "objc_method",
                         "target_class": cls,
                         "target_selector": selector,
@@ -739,22 +629,16 @@ def extract_logos_targets(shadow_repo: str, group_parent_units=None,
 
 
 def resolve_shadow_commit(shadow_repo, explicit_commit=None):
-    """Return an explicit provenance value or the checkout's HEAD.
-
-    git archive snapshots intentionally have no .git directory.  They must
-    either carry their known source commit explicitly or omit the optional
-    schema field; `null` is not valid manifest provenance.
-    """
+    """Return an explicit commit or the checkout's HEAD; None without .git."""
     if explicit_commit:
         return explicit_commit
     if not os.path.exists(os.path.join(shadow_repo, ".git", "HEAD")):
         return None
     try:
-        import subprocess
         return subprocess.check_output(
             ["git", "-C", shadow_repo, "rev-parse", "HEAD"],
             text=True).strip()
-    except Exception:
+    except (OSError, subprocess.CalledProcessError):
         return None
 
 
@@ -787,18 +671,13 @@ def main():
     targets = [unit_to_manifest_target(u, source_rel) for u in units]
     target_by_id = {t["stable_hook_id"]: t for t in targets}
 
-    # Cross-reference the coordinator installer table -- the OTHER real
-    # structured table named in spec section 18.2 ("Coordinator installer
-    # table"). Gives the exact C function per unit mechanically, instead of
-    # guessing from a filename convention, and doubles as a cross-check: the
-    # source's own comment says the two tables "must stay in
-    # SHDWInstallUnits() order," so a mismatch here is a real finding.
+    # The coordinator table gives each unit's C function and cross-checks the
+    # unit list.
     coordinator_source = find_coordinator_installers_source(shadow_repo)
     installers = {}
     if coordinator_source:
-        with open(coordinator_source, "r", encoding="utf-8") as f:
-            installers = parse_coordinator_installers_from_text(
-                f.read(), source_label=coordinator_source)
+        installers = parse_coordinator_installers_from_text(
+            read_source(coordinator_source), source_label=coordinator_source)
     else:
         print("warning: no known coordinator source found -- current_implementation left "
               "unset, no per-hook decomposition attempted", file=sys.stderr)
@@ -812,9 +691,8 @@ def main():
         print(f"warning: coordinator installer table has {len(missing_unit)} "
               f"unit(s) not in kSHDWInstallUnits: {missing_unit}", file=sys.stderr)
 
-    # Per-hook decomposition, best-effort: direct calls first, then one
-    # bounded helper hop for coordinator wrappers that pass the same hooks
-    # object onward. This is intentionally not a call-graph walker.
+    # Direct calls first, then one helper hop for wrappers that drain the same
+    # hooks object; this is not a call-graph walker.
     child_targets = []
     decomposed = []
     logos_group_units = {}
@@ -831,8 +709,7 @@ def main():
                 "under ShadowCore.dylib/hooks -- may live outside that tree"
             )
             continue
-        with open(def_path, "r", encoding="utf-8") as f:
-            file_clean = strip_comments_preserve_lines(f.read())
+        file_clean = strip_comments_preserve_lines(read_source(def_path))
         found = find_function_body(file_clean, installer["install_fn"])
         rel = os.path.relpath(def_path, shadow_repo)
         if not found:
@@ -861,8 +738,7 @@ def main():
                 delegated_path = find_function_definition_file(shadow_repo, delegated_name)
                 if not delegated_path:
                     continue
-                with open(delegated_path, "r", encoding="utf-8") as f:
-                    delegated_clean = strip_comments_preserve_lines(f.read())
+                delegated_clean = strip_comments_preserve_lines(read_source(delegated_path))
                 delegated_found = find_function_body(delegated_clean, delegated_name)
                 if not delegated_found:
                     continue
@@ -891,14 +767,10 @@ def main():
                     "Logos %hook/%init block; needs a follow-up pass to classify"
                 )
 
-    # shdw_libc_hooks[] (libc.x): the other real descriptor table found this
-    # iteration, shared by 4 units (Hook_Filesystem@c, Hook_LowLevelC,
-    # Hook_AntiDebugging, Hook_EnvVars@c) via a group bitmask -- see
-    # GROUP_TO_UNIT's citation for how each was verified against real source.
+    # shdw_libc_hooks[] is shared by four units through a group bitmask.
     libc_x = os.path.join(shadow_repo, "ShadowCore.dylib", "hooks", "FileHiding", "libc.x")
     if os.path.exists(libc_x):
-        with open(libc_x, "r", encoding="utf-8") as f:
-            libc_rows = parse_libc_descriptor_table(f.read(), source_label=libc_x)
+        libc_rows = parse_libc_descriptor_table(read_source(libc_x), source_label=libc_x)
         libc_rel = os.path.relpath(libc_x, shadow_repo)
         decomposed_by_libc = set()
         for row in libc_rows:
@@ -922,17 +794,14 @@ def main():
             )
             decomposed.append(unit_id)
 
-    # DeviceCheck's message hooks are a separate real descriptor table. Its
-    # rows are ABI variants, so parse them directly rather than claiming an
-    # opaque unit-level message route or mistaking both variants for hooks.
+    # DeviceCheck's descriptor rows are ABI variants of the same method.
     devicecheck_m = os.path.join(
         shadow_repo, "ShadowCore.dylib", "hooks", "Environment",
         "DeviceCheckHooks.m")
     devicecheck_parent = target_by_id.get("Hook_DeviceCheck")
     if devicecheck_parent and os.path.exists(devicecheck_m):
-        with open(devicecheck_m, "r", encoding="utf-8") as f:
-            devicecheck_rows = parse_devicecheck_descriptor_table(
-                f.read(), source_label=devicecheck_m)
+        devicecheck_rows = parse_devicecheck_descriptor_table(
+            read_source(devicecheck_m), source_label=devicecheck_m)
         devicecheck_rel = os.path.relpath(devicecheck_m, shadow_repo)
         devicecheck_targets = devicecheck_rows_to_manifest_targets(
             devicecheck_rows, "Hook_DeviceCheck", devicecheck_parent,

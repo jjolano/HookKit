@@ -1,4 +1,5 @@
 #include <HookKit/HookKit.h>
+#include "device_test_support.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -7,10 +8,7 @@
 static void original_method(void) {}
 static void replacement_method(void) {}
 
-static int fail(const char *message) {
-    fprintf(stderr, "HookKit Swift smoke: FAIL: %s\n", message);
-    return 1;
-}
+#define fail(message) device_test_fail("HookKit Swift smoke", (message))
 
 int main(void) {
     uint8_t *metadata = calloc(1, 0x200);

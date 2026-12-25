@@ -1,406 +1,208 @@
-// _GNU_SOURCE: glibc hides dladdr behind it (Darwin declares it always; the
-// define is inert there). Keeps the host-side test build warning-free.
-#define _GNU_SOURCE
+#define _GNU_SOURCE  // dladdr, on glibc
 #include "hk_swift.h"
-#include "../internal/HKPointerAuth.h"
-#include "hk_native.h"
 
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// dladdr's info struct: Darwin (Dl_info) and glibc (Dl_info as of 2.34) both
-// provide it; only non-glibc non-Darwin hosts (e.g. musl) need the fallback.
-#if !defined(__APPLE__) && !defined(__GLIBC__)
-typedef struct {
-    const char *dli_fname;
-    void *dli_fbase;
-    const char *dli_sname;
-    void *dli_saddr;
-} Dl_info;
-#endif
+#include "../internal/HKPointerAuth.h"
 
-// Pointer authentication. On arm64e these use the real ptrauth builtins; on
-// arm64 and armv7 they are identity, which is exactly what the ABI wants
-// (slots are plain pointers there). The host-side ABI test pre-defines all
-// four macros to a simulated PAC before including this file so the
-// pre-write self-check discriminates real from tampered discriminators on a
-// machine with no PAC hardware.
-#ifndef hk_strip_code
-#define hk_strip_code(p) ((void *)hk_pac_strip_code((uintptr_t)(p)))
-#define hk_strip_data(p) ((void *)hk_pac_strip_key((uintptr_t)(p), HK_PAC_KEY_DA))
-#define hk_sign_code(p, d) ((void *)hk_pac_sign_key((uintptr_t)(p), HK_PAC_KEY_IA, (d)))
-#define hk_blend_disc(p, x) hk_pac_blend((uintptr_t)(p), (uintptr_t)(x))
-#endif
-
-static int hk_swift_errno = 0;
-
-bool hk_swift_supported(void) {
-#if defined(__arm64__) || defined(__aarch64__)
-    return true;
-#else
-    return false;
-#endif
-}
+static int g_last_error;
 
 int hk_swift_last_error(void) {
-    return hk_swift_errno;
+    return g_last_error;
 }
 
-// Validation steps 1-8 of the shared core. On success fills in the vtable
-// base, the method descriptor array and the own-method count.
-static bool hk_swift_resolve(Class cls, void ***out_vtable, const uint32_t **out_methods, uint32_t *out_count) {
-    if(!cls) {
-        hk_swift_errno = HK_SWIFT_ERR_ARG;
-        return false;
+static bool fail(int error) {
+    g_last_error = error;
+    return false;
+}
+
+typedef struct {
+    void **slots;
+    const uint32_t *methods;
+    uint32_t count;
+} vtable_t;
+
+static const uint32_t *method_at(const vtable_t *vtable, uint32_t index) {
+    return vtable->methods + (size_t)index * (HK_SWIFT_METHOD_DESC_SIZE / sizeof(uint32_t));
+}
+
+static bool find_vtable(Class cls, vtable_t *out) {
+    g_last_error = 0;
+    const char *metadata = (const char *)cls;
+    if (!hk_native_range_readable(metadata, HK_SWIFT_METADATA_DESCRIPTION_OFFSET +
+                                                sizeof(uintptr_t))) {
+        return fail(HK_SWIFT_ERR_UNREADABLE);
     }
-
-    // 1b. The metadata reads below dereference cls at fixed offsets; a stale
-    // or bogus non-NULL class pointer must fail cleanly, not fault.
-    if(!hk_native_range_readable(cls, HK_SWIFT_METADATA_DESCRIPTION_OFFSET + sizeof(uintptr_t))) {
-        hk_swift_errno = HK_SWIFT_ERR_UNREADABLE;
-        return false;
+    const uintptr_t data = *(const uintptr_t *)(metadata + HK_SWIFT_METADATA_DATA_OFFSET);
+    const uintptr_t description =
+        *(const uintptr_t *)(metadata + HK_SWIFT_METADATA_DESCRIPTION_OFFSET);
+    if ((data & HK_SWIFT_METADATA_IS_SWIFT_BIT) == 0 || description == 0) {
+        return fail(HK_SWIFT_ERR_NOT_SWIFT);
     }
-
-    // 2. Swift class? Apple stable-ABI metadata tags Data with bit 1
-    // (SWIFT_CLASS_IS_SWIFT_MASK = 2). Bit 0 is pre-stable ABI only.
-    uintptr_t data = *(const uintptr_t *)((const char *)cls + HK_SWIFT_METADATA_DATA_OFFSET);
-
-    if(!(data & HK_SWIFT_METADATA_IS_SWIFT_BIT)) {
-        hk_swift_errno = HK_SWIFT_ERR_NOT_SWIFT;
-        return false;
+    const char *descriptor = (const char *)hk_pac_strip_key(description, HK_PAC_KEY_DA);
+    if (!hk_native_range_readable(descriptor, HK_SWIFT_DESC_METHODS)) {
+        return fail(HK_SWIFT_ERR_UNREADABLE);
     }
-
-    // 3. Description is null for artificial subclasses (KVO dynamic
-    // subclasses) -- there is no descriptor to hook.
-    uintptr_t description_signed = *(const uintptr_t *)((const char *)cls + HK_SWIFT_METADATA_DESCRIPTION_OFFSET);
-
-    if(!description_signed) {
-        hk_swift_errno = HK_SWIFT_ERR_NOT_SWIFT;
-        return false;
+    const uint32_t flags = *(const uint32_t *)descriptor;
+    if ((flags & HK_SWIFT_DESC_KIND_MASK) != HK_SWIFT_DESC_KIND_CLASS) {
+        return fail(HK_SWIFT_ERR_NOT_CLASS_DESCRIPTOR);
     }
-
-    // 4. Signed absolute pointer on arm64e (key process_independent_data).
-    // A wrong strip key is caught by the descriptor checks below.
-    const char *descriptor = (const char *)hk_strip_data((void *)description_signed);
-
-    // 4b. The descriptor reads span the fixed header through the vtable
-    // header; verify the range before dereferencing it.
-    if(!hk_native_range_readable(descriptor, HK_SWIFT_DESC_METHODS)) {
-        hk_swift_errno = HK_SWIFT_ERR_UNREADABLE;
-        return false;
+    if ((flags & HK_SWIFT_DESC_CLASS_HAS_VTABLE) == 0) {
+        return fail(HK_SWIFT_ERR_NO_VTABLE);
     }
-
-
-    uint32_t flags = *(const uint32_t *)descriptor;
-
-    if((flags & HK_SWIFT_DESC_KIND_MASK) != HK_SWIFT_DESC_KIND_CLASS) {
-        hk_swift_errno = HK_SWIFT_ERR_NOT_CLASS_DESCRIPTOR;
-        return false;
+    if ((flags & (HK_SWIFT_DESC_IS_GENERIC | HK_SWIFT_DESC_METADATA_INIT_MASK |
+                  HK_SWIFT_DESC_CLASS_HAS_RESILIENT_SUPERCLASS)) != 0) {
+        return fail(HK_SWIFT_ERR_UNSUPPORTED_LAYOUT);
     }
-
-
-    if(!(flags & HK_SWIFT_DESC_CLASS_HAS_VTABLE)) {
-        hk_swift_errno = HK_SWIFT_ERR_NO_VTABLE;
-        return false;
+    const uint32_t offset = *(const uint32_t *)(descriptor + HK_SWIFT_DESC_VTABLE_OFFSET);
+    *out = (vtable_t){
+        .slots = (void **)(metadata + (size_t)offset * sizeof(void *)),
+        .methods = (const uint32_t *)(descriptor + HK_SWIFT_DESC_METHODS),
+        .count = *(const uint32_t *)(descriptor + HK_SWIFT_DESC_VTABLE_SIZE),
+    };
+    if (out->count > 0 &&
+        (!hk_native_range_readable(out->slots, (size_t)out->count * sizeof(void *)) ||
+         !hk_native_range_readable(out->methods,
+                                   (size_t)out->count * HK_SWIFT_METHOD_DESC_SIZE))) {
+        return fail(HK_SWIFT_ERR_UNREADABLE);
     }
-
-    // 7/8. Generic classes and classes with resilient superclasses have
-    // runtime-sized metadata; the fixed-offset layout below does not apply.
-    if(flags & HK_SWIFT_DESC_IS_GENERIC) {
-        hk_swift_errno = HK_SWIFT_ERR_UNSUPPORTED_LAYOUT;
-        return false;
-    }
-
-    if(flags & HK_SWIFT_DESC_CLASS_HAS_RESILIENT_SUPERCLASS) {
-        hk_swift_errno = HK_SWIFT_ERR_UNSUPPORTED_LAYOUT;
-        return false;
-    }
-
-    // Singleton/foreign metadata initialization inserts a trailing object
-    // before the VTableDescriptorHeader (Metadata.h TargetClassDescriptor),
-    // moving it off +0x2C. Fail closed: the fixed-offset read below would
-    // otherwise decode garbage.
-    if((flags >> 16) & HK_SWIFT_DESC_METADATA_INIT_MASK) {
-        hk_swift_errno = HK_SWIFT_ERR_UNSUPPORTED_LAYOUT;
-        return false;
-    }
-
-    uint32_t vtable_offset = *(const uint32_t *)(descriptor + HK_SWIFT_DESC_VTABLE_OFFSET);
-    uint32_t vtable_size = *(const uint32_t *)(descriptor + HK_SWIFT_DESC_VTABLE_SIZE);
-
-    // Vtable base relative to the metadata address point -- the AnyClass
-    // pointer itself (initClassVTable: classWords = self; &classWords[vtableOffset + i]).
-    void **vtable = (void **)((const char *)cls + (size_t)vtable_offset * HK_SWIFT_VTABLE_ENTRY_SIZE);
-    const uint32_t *methods = (const uint32_t *)(descriptor + HK_SWIFT_DESC_METHODS);
-
-    // The vtable and method arrays are derived addresses; verify both before
-    // callers dereference them.
-    if(vtable_size > 0
-       && (!hk_native_range_readable(vtable, (size_t)vtable_size * sizeof(void *))
-           || !hk_native_range_readable(methods, (size_t)vtable_size * HK_SWIFT_METHOD_DESC_SIZE))) {
-        hk_swift_errno = HK_SWIFT_ERR_UNREADABLE;
-        return false;
-    }
-
-    *out_vtable = vtable;
-    *out_methods = methods;
-    *out_count = vtable_size;
     return true;
 }
 
-// Resolve a method descriptor's implementation: int32 self-relative to the
-// Impl field's own address (TargetCompactFunctionPointer; no PAC on the
-// relative value).
-static void *hk_swift_method_impl(const uint32_t *method) {
-    const char *impl_field = (const char *)method + HK_SWIFT_METHOD_IMPL_OFFSET;
-    return (void *)(impl_field + *(const int32_t *)impl_field);
-}
+// ---- Lookup by name ----
 
-static hk_swift_demangle_fn hk_swift_demangler(void) {
+// swift_demangle in the Swift runtime, which only a process using Swift has.
+// Given a NULL buffer it returns a malloc'd string, or NULL.
+typedef char *(*hk_swift_demangle_fn)(const char *name, size_t length, char *buffer,
+                                      size_t *buffer_size, uint32_t flags);
+static hk_swift_demangle_fn hk_swift_demangle;
+
+static bool load_demangler(void) {
 #if defined(__APPLE__)
     if (!hk_swift_demangle) {
         hk_swift_demangle =
             (hk_swift_demangle_fn)dlsym(RTLD_DEFAULT, "swift_demangle");
     }
 #endif
-    return hk_swift_demangle;
+    return hk_swift_demangle != NULL;
 }
 
-bool hk_swift_find_slot(Class cls, const char *name, uint32_t *out_index) {
-    hk_swift_errno = 0;
+// The symbol name of a method's implementation, or NULL.
+static const char *method_symbol(const uint32_t *method) {
+    const char *field = (const char *)method + HK_SWIFT_METHOD_IMPL_OFFSET;
+    Dl_info info;
+    return dladdr(field + *(const int32_t *)field, &info) ? info.dli_sname : NULL;
+}
 
-    if(!cls || !name || !name[0]) {
-        hk_swift_errno = HK_SWIFT_ERR_ARG;
+static bool method_matches(const uint32_t *method, const char *name,
+                           hk_swift_name_kind_t kind) {
+    const char *symbol = method_symbol(method);
+    if (!symbol) {
         return false;
     }
+    if (kind == HK_SWIFT_NAME_MANGLED_EXACT) {
+        return strcmp(symbol, name) == 0;
+    }
+    char *demangled = hk_swift_demangle(symbol, strlen(symbol), NULL, NULL, 0);
+    const bool found = demangled && strstr(demangled, name);
+    free(demangled);
+    return found;
+}
 
-    void **vtable = NULL;
-    const uint32_t *methods = NULL;
-    uint32_t size = 0;
-
-    if(!hk_swift_resolve(cls, &vtable, &methods, &size)) {
+bool hk_swift_find_slot(Class cls, const char *name, hk_swift_name_kind_t kind,
+                        bool require_unique, uint32_t *out_index) {
+    vtable_t vtable;
+    if (!cls || !name || !name[0]) {
+        return fail(HK_SWIFT_ERR_ARG);
+    }
+    if (!find_vtable(cls, &vtable)) {
         return false;
     }
-
-    // "$s..." / "_$s..." queries are exact matches against the slot's symbol
-    // name (dli_sname has no leading underscore, so "_$s" is stripped).
-    const char *probe = name;
-    bool mangled_exact = (strncmp(name, "$s", 2) == 0);
-
-    if(strncmp(name, "_$s", 3) == 0) {
-        mangled_exact = true;
-        probe = name + 1;
+    if (kind == HK_SWIFT_NAME_DEMANGLED_SUBSTRING && !load_demangler()) {
+        return fail(HK_SWIFT_ERR_UNSUPPORTED);
     }
-
-    if (!mangled_exact && !hk_swift_demangler()) {
-        hk_swift_errno = HK_SWIFT_ERR_UNSUPPORTED;
-        return false;
+    // dladdr leaves the underscore out.
+    if (kind == HK_SWIFT_NAME_MANGLED_EXACT && strncmp(name, "_$s", 3) == 0) {
+        name++;
     }
-
-    uint32_t *matched = malloc((size_t)size * sizeof(uint32_t));
-
-    if(!matched) {
-        // OOM: no dedicated code; ARG is the generic failure.
-        hk_swift_errno = HK_SWIFT_ERR_ARG;
-        return false;
-    }
-
-    unsigned matches = 0;
-
-    for(uint32_t i = 0; i < size; i++) {
-        const uint32_t *method = methods + i * (HK_SWIFT_METHOD_DESC_SIZE / sizeof(uint32_t));
-
-        // Async slots are signed with the slot address alone (no extra
-        // discriminator); the recipe below cannot resign them.
-        if(*method & HK_SWIFT_METHOD_IS_ASYNC) {
+    uint32_t matches = 0;
+    for (uint32_t i = 0; i < vtable.count; i++) {
+        const uint32_t *method = method_at(&vtable, i);
+        if ((*method & HK_SWIFT_METHOD_IS_ASYNC) != 0 ||
+            !method_matches(method, name, kind)) {
             continue;
         }
-
-        void *impl = hk_swift_method_impl(method);
-        Dl_info info;
-
-        if(!impl || !dladdr(impl, &info) || !info.dli_sname) {
+        if (++matches == 1) {
+            *out_index = i;
+            if (!require_unique) {
+                break;
+            }
             continue;
         }
-
-        bool hit = false;
-
-        if(mangled_exact) {
-            hit = (strcmp(probe, info.dli_sname) == 0);
-        } else if(hk_swift_demangle) {
-            char *demangled = hk_swift_demangle(info.dli_sname, strlen(info.dli_sname), NULL, NULL, 0);
-
-            if(demangled) {
-                hit = (strstr(demangled, name) != NULL);
-                free(demangled);
-            }
+        if (matches == 2) {
+            fprintf(stderr, "[HookKit] '%s' matches several methods:\n  slot %u: %s\n",
+                    name, *out_index, method_symbol(method_at(&vtable, *out_index)));
         }
-
-        if(hit) {
-            matched[matches++] = i;
-        }
+        fprintf(stderr, "  slot %u: %s\n", i, method_symbol(method));
     }
+    return matches == 1 || fail(matches ? HK_SWIFT_ERR_AMBIGUOUS : HK_SWIFT_ERR_NOT_FOUND);
+}
 
-    if(matches == 0) {
-        fprintf(stderr, "[HookKit] hk_swift: no vtable slot matches '%s'\n", name);
-        free(matched);
-        hk_swift_errno = HK_SWIFT_ERR_NOT_FOUND;
+// ---- Replacing a slot ----
+
+bool hk_swift_prepare_slot(Class cls, uint32_t index, hk_swift_slot_plan_t *out_plan) {
+    vtable_t vtable;
+    *out_plan = (hk_swift_slot_plan_t){0};
+    if (!find_vtable(cls, &vtable)) {
         return false;
     }
-
-    if(matches > 1) {
-        // Never a silent first match: report every candidate.
-        fprintf(stderr, "[HookKit] hk_swift: name '%s' is ambiguous (%u matching slots); candidates:\n", name, matches);
-
-        for(unsigned c = 0; c < matches; c++) {
-            const uint32_t *method = methods + matched[c] * (HK_SWIFT_METHOD_DESC_SIZE / sizeof(uint32_t));
-            void *impl = hk_swift_method_impl(method);
-            Dl_info info;
-
-            if(dladdr(impl, &info) && info.dli_sname) {
-                if(hk_swift_demangle) {
-                    char *demangled = hk_swift_demangle(info.dli_sname, strlen(info.dli_sname), NULL, NULL, 0);
-
-                    if(demangled) {
-                        fprintf(stderr, "[HookKit] hk_swift:   slot %u -> %s\n", matched[c], demangled);
-                        free(demangled);
-                        continue;
-                    }
-                }
-
-                fprintf(stderr, "[HookKit] hk_swift:   slot %u -> %s\n", matched[c], info.dli_sname);
-            }
-        }
-
-        free(matched);
-        hk_swift_errno = HK_SWIFT_ERR_AMBIGUOUS;
-        return false;
+    if (index >= vtable.count) {
+        return fail(HK_SWIFT_ERR_INVALID_INDEX);
     }
-
-    *out_index = matched[0];
-    free(matched);
+    // Async methods, initializers and type methods are signed differently.
+    const uint32_t flags = *method_at(&vtable, index);
+    if ((flags & (HK_SWIFT_METHOD_IS_ASYNC | HK_SWIFT_METHOD_KIND_MASK)) != 0 ||
+        (flags & HK_SWIFT_METHOD_IS_INSTANCE) == 0) {
+        return fail(HK_SWIFT_ERR_UNSUPPORTED_LAYOUT);
+    }
+    void **slot = vtable.slots + index;
+    const uintptr_t discriminator =
+        hk_pac_blend((uintptr_t)slot, flags >> HK_SWIFT_METHOD_EXTRA_SHIFT);
+    const uintptr_t value = (uintptr_t)*slot;
+    if (hk_pac_sign_key(hk_pac_strip_code(value), HK_PAC_KEY_IA, discriminator) != value) {
+        return fail(HK_SWIFT_ERR_PAC_MISMATCH);
+    }
+    *out_plan = (hk_swift_slot_plan_t){
+        .slot = slot,
+        .original = (void *)value,
+        .discriminator = discriminator,
+        .prepared = true,
+    };
     return true;
 }
 
-bool hk_swift_prepare_slot(Class cls, uint32_t index,
-                           hk_swift_slot_plan_t *out_plan) {
-    hk_swift_errno = 0;
-
-    if(!cls || !out_plan) {
-        hk_swift_errno = HK_SWIFT_ERR_ARG;
-        return false;
+bool hk_swift_commit_slot(hk_swift_slot_plan_t *plan, void *replacement,
+                          void **out_original) {
+    g_last_error = 0;
+    if (!plan->prepared) {
+        return fail(HK_SWIFT_ERR_ARG);
     }
-
-    memset(out_plan, 0, sizeof(*out_plan));
-
-    void **vtable = NULL;
-    const uint32_t *methods = NULL;
-    uint32_t size = 0;
-
-    if(!hk_swift_resolve(cls, &vtable, &methods, &size)) {
-        return false;
+    if (!hk_native_range_readable(plan->slot, sizeof(void *))) {
+        return fail(HK_SWIFT_ERR_UNREADABLE);
     }
-
-
-    if(index >= size) {
-        hk_swift_errno = HK_SWIFT_ERR_INVALID_INDEX;
-        return false;
+    if (*plan->slot != plan->original) {
+        return fail(HK_SWIFT_ERR_STALE);
     }
-
-    const uint32_t *method = methods + (size_t)index * (HK_SWIFT_METHOD_DESC_SIZE / sizeof(uint32_t));
-
-
-    if(*method & HK_SWIFT_METHOD_IS_ASYNC) {
-        hk_swift_errno = HK_SWIFT_ERR_UNSUPPORTED_LAYOUT;
-        return false;
+    if (out_original) {
+        *out_original = (void *)hk_pac_make_callable((uintptr_t)plan->original);
     }
-
-    // 10b. Only ordinary instance methods (kind == Method, instance bit set)
-    // are supported: initializers (kind != Method) and static/class methods
-    // (instance bit clear) do not follow the slot signing convention the
-    // recipe below relies on. Fail closed.
-    if((*method & HK_SWIFT_METHOD_KIND_MASK) != 0 || !(*method & HK_SWIFT_METHOD_IS_INSTANCE)) {
-        hk_swift_errno = HK_SWIFT_ERR_UNSUPPORTED_LAYOUT;
-        return false;
-    }
-
-    void **slot = vtable + index;
-    uintptr_t extra = (uintptr_t)(*method >> HK_SWIFT_METHOD_EXTRA_SHIFT);
-    uintptr_t disc = hk_blend_disc((void *)slot, extra);
-
-    void *old = *slot;
-
-    // Pre-write self-check (load-bearing on arm64e): the live slot value must
-    // re-sign to itself under the recipe above. This validates the whole
-    // signing scheme against a real runtime slot and makes a wrong
-    // description-strip key fail cleanly at the descriptor checks instead.
-    if(hk_sign_code(hk_strip_code(old), disc) != old) {
-        hk_swift_errno = HK_SWIFT_ERR_PAC_MISMATCH;
-        return false;
-    }
-
-    out_plan->slot = slot;
-    out_plan->original = old;
-    out_plan->discriminator = disc;
-    out_plan->prepared = true;
-    return true;
-}
-
-bool hk_swift_commit_slot(hk_swift_slot_plan_t *plan,
-                          void *replacement, void **out_orig) {
-    hk_swift_errno = 0;
-
-    if(!plan || !plan->prepared || !plan->slot || !replacement) {
-        hk_swift_errno = HK_SWIFT_ERR_ARG;
-        return false;
-    }
-
-    if(!hk_native_range_readable(plan->slot, sizeof(void *))) {
-        hk_swift_errno = HK_SWIFT_ERR_UNREADABLE;
-        return false;
-    }
-
-    void *old = *plan->slot;
-    if(old != plan->original) {
-        hk_swift_errno = HK_SWIFT_ERR_STALE;
-        return false;
-    }
-
-    // Publish the stripped original BEFORE the slot mutates: callers wiring a
-    // trampoline chain to the original need it before the write, not after.
-    if(out_orig) {
-        *out_orig = hk_sign_code(hk_strip_code(plan->original), 0);
-    }
-
-    // Strip-then-sign: the replacement may arrive already PAC-signed (dlsym,
-    // objc methodImplementation, a hooked slot's old value). Signing it
-    // directly would bake stale PAC bits in under the slot discriminator.
-    void *new_value = hk_sign_code(hk_strip_code(replacement), plan->discriminator);
-
-    // Single aligned pointer store. Deliberately NOT hk_native_patch_memory:
-    // this is LIVE class metadata that other threads dispatch through, and
-    // that path's arm64e fallback swaps the entire __DATA_CONST page mapping
-    // when the protection flip is refused. hk_native_patch_pointer breaks the
-    // COW and stores atomically, or fails — a vtable slot is never worth a
-    // page swap.
-    hk_mutation_state_t mutation = hk_native_patch_pointer(plan->slot, new_value);
-    if(mutation != HK_MUTATION_NONE) {
-        plan->prepared = false;  // no retry after a possible publication
-    }
-    if(mutation != HK_MUTATION_COMPLETE) {
-        hk_swift_errno = HK_SWIFT_ERR_WRITE;
-        return false;
-    }
-
-    return true;
-}
-
-bool hk_swift_hook_slot(Class cls, uint32_t index, void *replacement, void **out_orig) {
-    hk_swift_slot_plan_t plan;
-    if(!hk_swift_prepare_slot(cls, index, &plan)) {
-        return false;
-    }
-    return hk_swift_commit_slot(&plan, replacement, out_orig);
+    const uintptr_t value = hk_pac_sign_key(hk_pac_strip_code((uintptr_t)replacement),
+                                            HK_PAC_KEY_IA, plan->discriminator);
+    const hk_mutation_state_t mutation =
+        hk_native_patch_pointer(plan->slot, (void *)value);
+    plan->prepared = mutation == HK_MUTATION_NONE;
+    return mutation == HK_MUTATION_COMPLETE || fail(HK_SWIFT_ERR_WRITE);
 }

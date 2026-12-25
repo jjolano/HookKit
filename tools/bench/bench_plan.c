@@ -1,9 +1,7 @@
-// bench_plan.c — host plan lifecycle benchmark, large-scale sweep.
-// ponytail: fake engines, no device seam, stdlib only.
+// bench_plan.c: host plan lifecycle benchmark using fake engines.
 #include "bench_common.h"
+#include "../../include/HookKit/HookKit.h"
 #include "../../src/core/HKOwnership.h"
-#include "../../src/core/HKPlanInternal.h"
-#include "../../src/core/HKRuntimeInternal.h"
 #include "../../tests/host/fake_engines.h"
 #include <assert.h>
 #include <string.h>
@@ -54,22 +52,6 @@ static hk_hook_spec_t make_spec(const char *id, hk_target_kind_t kind,
     return s;
 }
 
-// Bench fake for objc that actually prepares/commits — fake_objc in fake_engines.h has no prepare_one.
-static hk_engine_capabilities_t bench_objc_describe(void){
-    hk_engine_capabilities_t c; memset(&c,0,sizeof(c));
-    c.engine_id="bench-objc";
-    c.target_kinds=HK_TARGET_KIND_BIT(HK_TARGET_OBJC_METHOD);
-    c.achievable_reach=HK_REACH_OBJC_DISPATCH;
-    c.commit_effects=HK_EFFECT_OBJC_METADATA_MUTATION;
-    return c;
-}
-static hk_engine_capabilities_t bench_address_describe(void){
-    hk_engine_capabilities_t c=fake_original_any_describe();
-    c.engine_id="bench-address";
-    c.original_requirements=HK_ORIGINAL_REQ_BIT(HK_ORIGINAL_NONE);
-    c.commit_effects=HK_EFFECT_TARGET_TEXT_MUTATION;
-    return c;
-}
 static hk_mutation_state_t bench_commit(void *ctx, const hk_hook_spec_t *s,
                                         void *prepared, hk_artifact_sink_t *sink){
     (void)ctx; (void)prepared;
@@ -90,14 +72,24 @@ static hk_mutation_state_t bench_commit(void *ctx, const hk_hook_spec_t *s,
     return HK_MUTATION_COMPLETE;
 }
 static const hk_engine_vtable_t bench_objc_engine = {
-    .describe=bench_objc_describe,
-    .prepare_one_ctx_status=fake_prepare_success,
-    .commit_one_ctx=bench_commit,
+    .capabilities = {
+        .engine_id = "bench-objc",
+        .target_kinds = HK_TARGET_KIND_BIT(HK_TARGET_OBJC_METHOD),
+        .achievable_reach = HK_REACH_OBJC_DISPATCH,
+        .commit_effects = HK_EFFECT_OBJC_METADATA_MUTATION,
+    },
+    .prepare = fake_prepare,
+    .commit = bench_commit,
 };
 static const hk_engine_vtable_t bench_address_engine = {
-    .describe=bench_address_describe,
-    .prepare_one_ctx_status=fake_prepare_success,
-    .commit_one_ctx=bench_commit,
+    .capabilities = {
+        .engine_id = "bench-address",
+        FAKE_ADDRESS_CAPS,
+        .original_requirements = HK_ORIGINAL_REQ_BIT(HK_ORIGINAL_NONE),
+        .commit_effects = HK_EFFECT_TARGET_TEXT_MUTATION,
+    },
+    .prepare = fake_prepare,
+    .commit = bench_commit,
 };
 
 static void assert_active(hk_hook_t **hooks, int n) {
@@ -113,17 +105,14 @@ static void bench_one(const bench_cfg_t *cfg, hk_bench_series_t *s_add, hk_bench
     hk_hook_t *hooks[1024];
     for (int i = 0; i < cfg->n; i++) snprintf(ids[i], sizeof(ids[i]), "h%d", i);
     const hk_engine_vtable_t *eng = cfg->engine;
-    // Use bench-objc for objc kind so prepare/commit succeed
-    if (cfg->kind == HK_TARGET_OBJC_METHOD) eng = &bench_objc_engine;
 
     hk_ownership_reset_for_testing();
 
-    // e2e
     {
         uint64_t t0 = hk_bench_now_ns();
         hk_runtime_t *rt = NULL;
         assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-        assert(hk_runtime_register_engine_for_testing(rt, eng));
+        assert(hk_runtime_register_engine(rt, eng, NULL));
         hk_plan_t *plan = NULL;
         assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
         for (int i = 0; i < cfg->n; i++) {
@@ -143,10 +132,9 @@ static void bench_one(const bench_cfg_t *cfg, hk_bench_series_t *s_add, hk_bench
         hk_ownership_reset_for_testing();
         hk_bench_series_push(s_e2e, (t1 - t0) + (t3 - t2));
     }
-    // isolated add / analyze / prepare / commit
     {
         hk_runtime_t *rt = NULL; assert(hk_runtime_create(NULL, &rt) == HK_STATUS_OK);
-        assert(hk_runtime_register_engine_for_testing(rt, eng));
+        assert(hk_runtime_register_engine(rt, eng, NULL));
         hk_plan_t *plan = NULL; assert(hk_plan_create(rt, NULL, &plan) == HK_STATUS_OK);
         uint64_t t0 = hk_bench_now_ns();
         for (int i = 0; i < cfg->n; i++) {
@@ -183,7 +171,6 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--help") == 0) { usage(); return 0; }
     }
 
-    // Pin warmup by running a tiny sweep once
     {
         bench_cfg_t c = {1, HK_TARGET_FUNCTION_SYMBOL, &fake_rebind_engine};
         hk_bench_series_t d1,d2,d3,d4,d5; hk_bench_series_init(&d1,"x","ns"); hk_bench_series_init(&d2,"x","ns"); hk_bench_series_init(&d3,"x","ns"); hk_bench_series_init(&d4,"x","ns"); hk_bench_series_init(&d5,"x","ns");
@@ -193,7 +180,7 @@ int main(int argc, char **argv) {
 
     struct { const char *name; hk_target_kind_t kind; const hk_engine_vtable_t *eng; } kinds[] = {
         {"symbol", HK_TARGET_FUNCTION_SYMBOL, &fake_rebind_engine},
-        {"objc", HK_TARGET_OBJC_METHOD, &fake_objc_engine},
+        {"objc", HK_TARGET_OBJC_METHOD, &bench_objc_engine},
         {"address", HK_TARGET_FUNCTION_ADDRESS, &bench_address_engine},
     };
     int Ns[] = {1,10,100,1000};
@@ -221,7 +208,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    // Single large mixed test (symbol+address) to surface routing cost
+    // Mixed symbol and address plan to surface routing cost.
     {
         hk_bench_series_t s; hk_bench_series_init(&s, "e2e/mixed/1000","ns");
         char ids[1000][32];
@@ -231,8 +218,8 @@ int main(int argc, char **argv) {
             hk_ownership_reset_for_testing();
             uint64_t t0=hk_bench_now_ns();
             hk_runtime_t *rt=NULL; assert(hk_runtime_create(NULL,&rt)==HK_STATUS_OK);
-            assert(hk_runtime_register_engine_for_testing(rt, &fake_rebind_engine));
-            assert(hk_runtime_register_engine_for_testing(rt, &bench_address_engine));
+            assert(hk_runtime_register_engine(rt, &fake_rebind_engine, NULL));
+            assert(hk_runtime_register_engine(rt, &bench_address_engine, NULL));
             hk_plan_t *plan=NULL; assert(hk_plan_create(rt,NULL,&plan)==HK_STATUS_OK);
             for(int k=0;k<1000;k++){
                 hk_target_kind_t kind = (k%2==0)? HK_TARGET_FUNCTION_SYMBOL : HK_TARGET_FUNCTION_ADDRESS;

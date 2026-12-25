@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$ROOT"
 : "${THEOS:?THEOS must point to Theos}"
-PACKAGE_VERSION=3.0.5-1
+PACKAGE_VERSION=$(sed -n 's/^Version: //p' packaging/layout/DEBIAN/control)
+. "$ROOT/tools/release/lanes.sh"
 MAKE_COMMAND=${MAKE_COMMAND:-make}
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/hookkit-build.XXXXXX")
 MAKE_ARGS=("THEOS_LIBRARY_PATH=$STAGE/lib")
@@ -18,12 +19,9 @@ run_make() {
     "$MAKE_COMMAND" "${MAKE_ARGS[@]}" "$@"
 }
 
-# Toolchain selection and validation for both arm64e ABIs live in
-# $THEOS/bin/lane.sh, shared with Shadow so the two cannot disagree about which
-# compiler a lane needs. On Linux the new-ABI lanes need a toolchain that stamps
-# arm64e slices with the versioned ptrauth ABI (cpusubtype 0x80000002); theos's
-# bundled clang emits 0x00000002, which modern ld rejects as "arm64e.old".
-# $THEOS/bin/setup-modern-toolchain.sh assembles one that can.
+# Lane toolchain selection and validation live in $THEOS/bin/lane.sh. On Linux
+# the new-ABI lanes need a compiler that stamps arm64e slices with the versioned
+# ptrauth ABI (cpusubtype 0x80000002); setup-modern-toolchain.sh assembles one.
 . "$THEOS/bin/lane.sh"
 
 require_modern_toolchain() { theos_abi_require new "$1"; }
@@ -45,102 +43,40 @@ legacy_make() {
     fi
 }
 
-# Remove a field line from a control file. grep instead of `sed -i`, whose
-# BSD form requires a backup-suffix argument (GNU accepts none) -- the
-# mismatch is what broke the macOS CI lanes.
-drop_field() {
-    local file=$1 field=$2
-    grep -v "^$field:" "$file" > "$file.tmp"
-    mv "$file.tmp" "$file"
-}
-
 write_control() {
-    local profile=$1 package name floor arch ceiling conflicts replaces provides
+    local profile=$1 lane_package lane_name lane_conflicts lane_provides
+    local lane_arch lane_floor lane_ceiling ceiling
+    hookkit_lane "$profile" || { echo "error: no control profile for $profile" >&2; return 1; }
     ceiling=
-    replaces=
-    name='HookKit Framework'
-    case "$profile" in
-        rootful-legacy)
-            package=me.jjolano.fmwk.hookkit.legacy
-            name='HookKit Framework (Legacy)'
-            floor=9.0
-            arch=iphoneos-arm
-            ceiling=', firmware (<< 14.0)'
-            conflicts=', me.jjolano.fmwk.hookkit'
-            replaces=', me.jjolano.fmwk.hookkit'
-            provides=', me.jjolano.fmwk.hookkit'
-            ;;
-        rootful-modern)
-            package=me.jjolano.fmwk.hookkit
-            floor=14.0
-            arch=iphoneos-arm
-            conflicts=', me.jjolano.fmwk.hookkit.legacy'
-            replaces=', me.jjolano.fmwk.hookkit.legacy'
-            provides=
-            ;;
-        rootless)
-            package=me.jjolano.fmwk.hookkit
-            floor=15.0
-            arch=iphoneos-arm64
-            conflicts=', me.jjolano.fmwk.hookkit.legacy'
-            replaces=', me.jjolano.fmwk.hookkit.legacy'
-            provides=
-            ;;
-        roothide)
-            package=me.jjolano.fmwk.hookkit
-            floor=15.0
-            arch=iphoneos-arm64e
-            conflicts=', me.jjolano.fmwk.hookkit.legacy'
-            replaces=', me.jjolano.fmwk.hookkit.legacy'
-            provides=
-            ;;
-        *) echo "error: no control profile for $profile" >&2; return 1 ;;
-    esac
+    [ -z "$lane_ceiling" ] || ceiling=", firmware (<< $lane_ceiling)"
 
-    # The shared template carries the legacy provider fields. Empty profile
-    # values mean the field must be absent, not silently inherited. Filtered
-    # via grep, not `sed -i`: BSD sed's -i demands a suffix argument and ate
-    # the script, breaking every macOS CI lane.
-    sed -E \
-        -e "s/^Package:.*/Package: $package/" \
-        -e "s/^Name:.*/Name: $name/" \
-        -e "s/firmware \(>= [^)]+\)/firmware (>= $floor)$ceiling/" \
-        -e "s/^Architecture:.*/Architecture: $arch/" \
-        -e "s/^(Conflicts:.*)/\\1$conflicts/" \
-        -e "s/^(Replaces:.*)/\\1$replaces/" \
-        -e "s/^(Provides:.*)/\\1$provides/" \
-        -e "s/^Version:.*/Version: $PACKAGE_VERSION/" \
-        packaging/layout/DEBIAN/control > "$RELEASE_DIR/control.$profile"
-
-    if [ -z "$conflicts" ]; then drop_field "$RELEASE_DIR/control.$profile" Conflicts; fi
-    if [ -z "$replaces" ]; then drop_field "$RELEASE_DIR/control.$profile" Replaces; fi
-    if [ -z "$provides" ]; then drop_field "$RELEASE_DIR/control.$profile" Provides; fi
+    # The template carries the provider conflicts and a Provides line; legacy
+    # provides the base package, modern lanes must omit Provides.
+    local sed_args=(-E
+        -e "s/^Package:.*/Package: $lane_package/"
+        -e "s/^Name:.*/Name: $lane_name/"
+        -e "s/firmware \(>= [^)]+\)/firmware (>= $lane_floor)$ceiling/"
+        -e "s/^Architecture:.*/Architecture: $lane_arch/"
+        -e "s/^(Conflicts:.*)/\\1$lane_conflicts/"
+        -e "s/^(Replaces:.*)/\\1$lane_conflicts/")
+    if [ -n "$lane_provides" ]; then
+        sed_args+=(-e "s/^(Provides:.*)/\\1$lane_provides/")
+    else
+        sed_args+=(-e '/^Provides:/d')
+    fi
+    sed "${sed_args[@]}" packaging/layout/DEBIAN/control > "$RELEASE_DIR/control.$profile"
 }
 
 write_gum_control() {
-    local profile=$1 arch floor
-    case "$profile" in
-        rootful-modern)
-            arch=iphoneos-arm
-            floor=14.0
-            ;;
-        rootless)
-            arch=iphoneos-arm64
-            floor=15.0
-            ;;
-        roothide)
-            arch=iphoneos-arm64e
-            floor=15.0
-            ;;
-        *) echo "error: no Gum package profile for $profile" >&2; return 1 ;;
-    esac
+    local profile=$1 lane_arch lane_floor
+    hookkit_lane "$profile" || { echo "error: no Gum package profile for $profile" >&2; return 1; }
 
     printf '%s\n' \
-        'Package: me.jjolano.fmwk.hookkit.gum' \
+        "Package: $HOOKKIT_GUM_PACKAGE" \
         'Name: HookKit Frida Gum Provider' \
-        "Depends: me.jjolano.fmwk.hookkit (= $PACKAGE_VERSION), firmware (>= $floor)" \
+        "Depends: $HOOKKIT_PACKAGE (= $PACKAGE_VERSION), firmware (>= $lane_floor)" \
         "Version: $PACKAGE_VERSION" \
-        "Architecture: $arch" \
+        "Architecture: $lane_arch" \
         'Description: Optional Frida Gum provider for HookKit.' \
         'Maintainer: jjolano <jjolano@me.com>' \
         'Author: jjolano <jjolano@me.com>' \
@@ -170,19 +106,15 @@ package_modern_lane() {
     write_control "$lane"
     write_gum_control "$lane"
 
-    # The framework has no link-time dependency on HKGum. Ask Theos for the
-    # framework product alone first so the core package stays small and does
-    # not fetch the Gum devkit.
+    # The framework does not link HKGum. Build the framework product alone so
+    # the core package stays small and does not fetch the Gum devkit.
     modern_make HOOKKIT_LANE="$lane" LIBRARY_NAME= package FINALPACKAGE=1 \
         _THEOS_DEB_PACKAGE_CONTROL_PATH="$RELEASE_DIR/control.$lane"
     artifact=$(cat .theos/last_package)
     copy_release_artifact "$artifact" "hookkit-$lane"
 
-    # Then stage just HKGum with its own package metadata. The base package
-    # owns the shared release notices; the Gum package depends on that exact
-    # base version, so duplicating those files would make dpkg reject the pair.
-    # Theos normally stages the package layout for every package, so point this invocation
-    # at an empty layout directory instead.
+    # Stage HKGum with its own metadata. The base package owns the release
+    # notices; Gum depends on that exact base version and carries none.
     empty_layout="$STAGE/empty-layout"
     mkdir -p "$empty_layout"
     modern_make HOOKKIT_LANE="$lane" FRAMEWORK_NAME= package FINALPACKAGE=1 \
@@ -195,44 +127,32 @@ package_modern_lane() {
         COMPAT_GUM_ARTIFACT="$gum_artifact"
 }
 
-build_rootful_modern() {
-    local lane=rootful-modern
+build_modern() {
+    local lane=$1
     require_modern_toolchain "$lane"
+    if [ "$lane" = roothide ]; then test -d "${THEOS:?}/vendor/mod/roothide"; fi
     modern_make HOOKKIT_LANE="$lane" clean
     [ -z "${HOOKKIT_SKIP_LANE_TEST:-}" ] && modern_make HOOKKIT_LANE="$lane" test
     package_modern_lane "$lane"
 }
 
-build_rootless() {
-    local lane=rootless
-    require_modern_toolchain "$lane"
-    modern_make HOOKKIT_LANE="$lane" clean
-    [ -z "${HOOKKIT_SKIP_LANE_TEST:-}" ] && modern_make HOOKKIT_LANE="$lane" test
-    package_modern_lane "$lane"
-}
-
-# Existing roothide profile; it shares the modern/rootless compatibility floor.
-build_roothide() {
-    local lane=roothide
-    require_modern_toolchain roothide
-    test -d "${THEOS:?}/vendor/mod/roothide"
-    modern_make HOOKKIT_LANE="$lane" clean
-    [ -z "${HOOKKIT_SKIP_LANE_TEST:-}" ] && modern_make HOOKKIT_LANE="$lane" test
-    package_modern_lane "$lane"
+usage() {
+    printf 'usage: %s [all|%s]\n' "$0" "$(hookkit_lanes | tr ' ' '|')" >&2
 }
 
 case ${1:-all} in
-    rootful-legacy) build_rootful_legacy ;;
-    rootful-modern) build_rootful_modern ;;
-    rootless) build_rootless ;;
-    roothide) build_roothide ;;
-    # Theos's arm64e object cache is shared across toolchains. Build the old
-    # ABI lane first so modern objects cannot be reused by the Xcode 11 lane.
-    # Host tests use the host clang and are identical for every lane, so run
-    # them once for the whole `all` build instead of once per lane (~3x
-    # redundant test time cut).
-    all) run_make test; export HOOKKIT_SKIP_LANE_TEST=1
-        build_rootful_legacy; build_rootful_modern; build_rootless; build_roothide ;;
+    all)
+        run_make test
+        export HOOKKIT_SKIP_LANE_TEST=1
+        # Build the old-ABI lane before modern ones; Theos's arm64e object cache
+        # is shared across toolchains.
+        for lane in $(hookkit_lanes); do
+            if [ "$lane" = rootful-legacy ]; then build_rootful_legacy; else build_modern "$lane"; fi
+        done
+        ;;
     rooted) echo "error: rooted is ambiguous; use rootful-legacy or rootful-modern" >&2; exit 2 ;;
-    *) echo "usage: $0 [all|rootful-legacy|rootful-modern|rootless|roothide]" >&2; exit 2 ;;
+    *)
+        hookkit_lane "${1:-}" || { usage; exit 2; }
+        if [ "$1" = rootful-legacy ]; then build_rootful_legacy; else build_modern "$1"; fi
+        ;;
 esac

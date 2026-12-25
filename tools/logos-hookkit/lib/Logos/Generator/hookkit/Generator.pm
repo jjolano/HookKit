@@ -1,12 +1,24 @@
 package Logos::Generator::hookkit::Generator;
 use strict;
 use parent qw(Logos::Generator::Base::Generator);
+use Digest::MD5 'md5_hex';
+
+sub stable_id {
+    my ($base, $key) = @_;
+    my $hash = substr(md5_hex($key), 0, 8);
+    my $id = "$base.$hash";
+    if (length($id) >= 64) {
+        my $keep = 63 - length($hash) - 1;
+        $base = substr($base, 0, $keep);
+        $base =~ s/[._\-]+$//;
+        $id = "$base.$hash";
+    }
+    return $id;
+}
 
 sub findPreamble {
-    # Always report "no preamble present" so Logos inserts ours.
-    # The base check looks for logos/logos.h, which is always present in a
-    # %hook file; if we reported present, our HookKit includes would never be
-    # emitted (the static hook helper would then fail to compile).
+    # The base check looks for logos/logos.h, which Logos includes in every
+    # %hook file; report absent so preamble() emits the HookKit includes.
     return 0;
 }
 
@@ -31,7 +43,7 @@ sub staticDeclarations {
     return join("\n", ($self->SUPER::staticDeclarations(),
         "__asm__(\".linker_option \\\"-framework\\\", \\\"HookKit\\\"\");",
         "",
-        "// HookKit runtime singleton for Logos %hook — lazy, early-process",
+        "// HookKit runtime singleton for Logos %hook, created on first use",
         "static hk_runtime_t *_hk_hookkit_rt = NULL;",
         "static pthread_once_t _hk_hookkit_once = PTHREAD_ONCE_INIT;",
         "static void _hk_hookkit_rt_init(void) {",
@@ -44,8 +56,7 @@ sub staticDeclarations {
         "    (void)pthread_once(&_hk_hookkit_once, _hk_hookkit_rt_init);",
         "    return _hk_hookkit_rt;",
         "}",
-        "// Shared process singleton — prefer hk_shared_runtime() when available (cuts per-TU calloc+HKIDs).",
-        "// Per-TU statics above remain for compat; this wrapper delegates to the framework global.",
+        "// Prefer the framework-wide runtime; fall back to the per-TU singleton.",
         "__attribute__((unused)) static inline hk_runtime_t *_hk_hookkit_shared_runtime(void) {",
         "    extern hk_runtime_t *hk_shared_runtime(void);",
         "    hk_runtime_t *r = hk_shared_runtime();",

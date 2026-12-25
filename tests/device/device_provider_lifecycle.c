@@ -1,8 +1,9 @@
-// Packaged-framework arm64 gate for the HK provider adapters. It selects
-// each already-registered provider binding without adding a production test
-// SPI, then drives only the public plan lifecycle.
+// Hooks one function through each bundled provider and checks every stage of the
+// plan, the evidence it reports, and both calls afterwards. "dynamic-fallback"
+// needs a process of its own: it uses up the static trampoline slots.
 
 #include <HookKit/HookKit.h>
+#include <HookKit/HookKitResolver.h>
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 
 #include "../../src/core/HKRuntimeInternal.h"
 #include "../../src/engines/HKStaticPool.h"
+#include "../../src/engines/HKRelocInlineEngine.h"
 
 __attribute__((noinline)) static int dobby_target(int value) {
     volatile int result = value;
@@ -43,10 +45,8 @@ __attribute__((noinline)) static int ellekit_replacement(int value) {
 
 typedef int (*int_function_t)(int);
 
-static int fail(const char *provider, const char *stage) {
-    fprintf(stderr, "HookKit HK provider %s: FAIL: %s\n", provider, stage);
-    return 1;
-}
+#include "device_test_support.h"
+#define fail(provider, stage) device_test_fail_provider("HookKit HK provider", (provider), (stage))
 
 #define CHECK(provider, stage, condition) \
     do { if (!(condition)) return fail((provider), (stage)); } while (0)
@@ -54,27 +54,6 @@ static int fail(const char *provider, const char *stage) {
 static bool text_is(hk_string_view_t text, const char *expected) {
     size_t length = strlen(expected);
     return text.data && text.length == length && memcmp(text.data, expected, length) == 0;
-}
-
-static bool select_registered_provider(hk_runtime_t *runtime, const char *engine_id) {
-    // The canonical package registers the providers. Before a plan exists,
-    // narrowing its private registry is a test-only way to exercise each
-    // shipping platform binding without exposing a public preference knob.
-    for (size_t i = 0; i < runtime->engine_count; i++) {
-        const hk_engine_vtable_t *engine = runtime->engines[i];
-        if (!engine || !engine->describe) {
-            continue;
-        }
-        hk_engine_capabilities_t capabilities = engine->describe();
-        if (capabilities.engine_id && strcmp(capabilities.engine_id, engine_id) == 0) {
-            runtime->engines[0] = engine;
-            runtime->engine_ctxs[0] = runtime->engine_ctxs[i];
-            runtime->engine_testing[0] = runtime->engine_testing[i];
-            runtime->engine_count = 1;
-            return true;
-        }
-    }
-    return false;
 }
 
 static bool snapshot_has(const hk_artifact_snapshot_t *snapshot,
@@ -105,24 +84,32 @@ static int test_provider(const char *engine_id, int_function_t target,
     hk_hook_result_t result;
     memset(&result, 0, sizeof(result));
     CHECK(engine_id, "baseline", target(1) == baseline);
-    CHECK(engine_id, "runtime create", hk_runtime_create(NULL, &runtime) == HK_STATUS_OK);
-    CHECK(engine_id, "registered binding", select_registered_provider(runtime, engine_id));
+    CHECK(engine_id, "runtime create",
+          hk_runtime_create_with_backend_override(NULL, engine_id, &runtime) == HK_STATUS_OK);
     uintptr_t held[HK_STATIC_POOL_MAX_SLOTS];
     size_t held_count = 0;
+    hk_runtime_t *pool_runtime = NULL;
+    const hk_reloc_pages_t *pool = NULL;
     if (force_dynamic) {
-        hk_reloc_engine_ctx_t *pool = &runtime->static_engine;
-        CHECK(engine_id, "pool callbacks", pool->alloc && pool->seal && pool->free_page);
-        // Fresh-process mode: reserve and seal unused slots, without changing
-        // provider bindings or writing the pool bitmap directly.
+        // The framework does not export its page source, so borrow it from an
+        // engine that uses it and take every slot: the provider then has to
+        // use a new page.
+        CHECK(engine_id, "static runtime",
+              hk_runtime_create_with_backend_override(NULL, "inline-static", &pool_runtime) == HK_STATUS_OK);
+        CHECK(engine_id, "static engine",
+              strcmp(pool_runtime->engines[0].engine->capabilities.engine_id,
+                     "inline-static") == 0);
+        const hk_reloc_engine_ctx_t *engine = pool_runtime->engines[0].ctx;
+        pool = &engine->pages;
         for (;;) {
             hk_artifact_mapping_t mapping = {0};
-            uintptr_t page = pool->alloc(pool->seam_ctx, HK_RELOC_PAGE_BYTES,
+            uintptr_t page = pool->alloc(pool->ctx, HK_RELOC_PAGE_BYTES,
                                          (uintptr_t)target, &mapping);
             if (!page) break;
             CHECK(engine_id, "pool bound", held_count < HK_STATIC_POOL_MAX_SLOTS);
             CHECK(engine_id, "pool backing", mapping.kind == HK_MAPPING_STATIC_HOOKKIT_SECTION);
             CHECK(engine_id, "seal reserved slot",
-                  pool->seal(pool->seam_ctx, page, HK_RELOC_PAGE_BYTES));
+                  pool->seal(pool->ctx, page, HK_RELOC_PAGE_BYTES));
             held[held_count++] = page;
         }
         CHECK(engine_id, "reserved static pool", held_count != 0);
@@ -130,20 +117,8 @@ static int test_provider(const char *engine_id, int_function_t target,
     CHECK(engine_id, "plan create", hk_plan_create(runtime, NULL, &plan) == HK_STATUS_OK);
 
     hk_hook_spec_t spec;
-    memset(&spec, 0, sizeof(spec));
-    spec.struct_size = sizeof(spec);
-    spec.struct_version = HK_ABI_VERSION_3_0;
-    spec.stable_hook_id = engine_id;
-    spec.target_kind = HK_TARGET_FUNCTION_ADDRESS;
-    spec.target.address.struct_size = sizeof(spec.target.address);
-    spec.target.address.struct_version = HK_ABI_VERSION_3_0;
-    spec.target.address.address = (uintptr_t)target;
-    spec.replacement = (void *)replacement;
-    spec.required_reach = HK_REACH_ENTRYPOINT;
-    spec.original_requirement = HK_ORIGINAL_CALLABLE_CONTINUATION;
-    spec.continuation_policy = HK_CONTINUATION_ANY;
-    spec.availability = HK_AVAILABILITY_REQUIRED_NOW;
-    spec.role = HK_OPERATION_MANDATORY;
+    CHECK(engine_id, "spec init", device_test_address_spec(
+          &spec, engine_id, (void *)target, (void *)replacement));
 
     CHECK(engine_id, "add hook", hk_plan_add_hook(plan, &spec, &hook) == HK_STATUS_OK);
     CHECK(engine_id, "analyze", hk_plan_analyze(plan, NULL) == HK_STATUS_OK);
@@ -164,9 +139,9 @@ static int test_provider(const char *engine_id, int_function_t target,
               prepared.kind == HK_CONTINUATION_KIND_DYNAMIC);
         for (size_t i = 0; i < held_count; i++) {
             CHECK(engine_id, "fallback is not reserved slot", prepared.mapping_base != held[i]);
-            runtime->static_engine.free_page(runtime->static_engine.seam_ctx,
-                                             held[i], HK_RELOC_PAGE_BYTES);
+            pool->free_page(pool->ctx, held[i], HK_RELOC_PAGE_BYTES);
         }
+        hk_runtime_release(pool_runtime);
         printf("HookKit HK provider %s: dynamic-fallback reserved-slots=%zu\n",
                engine_id, held_count);
     }

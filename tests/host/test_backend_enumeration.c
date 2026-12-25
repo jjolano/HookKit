@@ -1,6 +1,4 @@
-// Host coverage for the public runtime backend enumerator. It must preserve
-// registration order, apply the same side-effect-free discovery rule as the
-// router, and let a caller stop without treating that as an error.
+// Host coverage for the public runtime backend enumerator.
 
 #include <assert.h>
 #include <stdio.h>
@@ -8,91 +6,47 @@
 
 #include "../../src/core/HKEngineInternal.h"
 #include "../../src/core/HKRuntimeInternal.h"
+#include "test_harness.h"
+#include "fake_engines.h"
 
-static hk_engine_capabilities_t describe_alpha(void) {
-    hk_engine_capabilities_t caps;
-    memset(&caps, 0, sizeof(caps));
-    caps.engine_id = "alpha";
-    caps.display_name = "Alpha Engine";
-    caps.architectures = HK_ENGINE_ARCHITECTURE_ARM64;
-    caps.certified_architectures = HK_ENGINE_ARCHITECTURE_ARM64;
-    caps.minimum_ios_version = HK_ENGINE_IOS_VERSION(15, 0, 0);
-    return caps;
-}
-
-static hk_engine_capabilities_t describe_hidden(void) {
-    hk_engine_capabilities_t caps;
-    memset(&caps, 0, sizeof(caps));
-    caps.engine_id = "hidden";
-    return caps;
-}
-
-static hk_engine_capabilities_t describe_legacy(void) {
-    hk_engine_capabilities_t caps;
-    memset(&caps, 0, sizeof(caps));
-    caps.engine_id = "unversioned";
-    return caps;
-}
-
-// Two engines, one group: the enumerator must collapse them to a single
-// entry carrying the shared group token and its label.
-static hk_engine_capabilities_t describe_group_first(void) {
-    hk_engine_capabilities_t caps;
-    memset(&caps, 0, sizeof(caps));
-    caps.engine_id = "grp-first";
-    caps.backend_group = "grouped";
-    caps.display_name = "Grouped Backend";
-    caps.architectures = HK_ENGINE_ARCHITECTURE_ARM64;
-    caps.certified_architectures = HK_ENGINE_ARCHITECTURE_ARM64;
-    caps.minimum_ios_version = HK_ENGINE_IOS_VERSION(15, 0, 0);
-    return caps;
-}
-
-static hk_engine_capabilities_t describe_group_second(void) {
-    hk_engine_capabilities_t caps = describe_group_first();
-    caps.engine_id = "grp-second";
-    return caps;
-}
-
-static hk_engine_capabilities_t describe_too_new(void) {
-    hk_engine_capabilities_t caps;
-    memset(&caps, 0, sizeof(caps));
-    caps.engine_id = "too-new";
-    caps.architectures = HK_ENGINE_ARCHITECTURE_ARM64;
-    caps.certified_architectures = HK_ENGINE_ARCHITECTURE_ARM64;
-    caps.minimum_ios_version = HK_ENGINE_IOS_VERSION(16, 0, 0);
-    return caps;
-}
-
-static bool hidden_discover(void *context, hk_engine_discovery_t *out) {
+static bool hidden_available(void *context) {
     (void)context;
-    out->available = false;
-    return true;
+    return false;
 }
 
 static const hk_engine_vtable_t alpha_engine = {
-    .describe = describe_alpha,
+    .capabilities = {
+        .engine_id = "alpha", .display_name = "Alpha Engine",
+        .certified_architectures = HK_ENGINE_ARCHITECTURE_ARM64,
+        .minimum_ios_version = HK_ENGINE_IOS_VERSION(15, 0, 0),
+    },
+    .prepare = fake_prepare, .commit = fake_commit,
 };
-
 static const hk_engine_vtable_t hidden_engine = {
-    .describe = describe_hidden,
-    .discover = hidden_discover,
+    .capabilities = { .engine_id = "hidden" },
+    .available = hidden_available, .prepare = fake_prepare, .commit = fake_commit,
 };
-
 static const hk_engine_vtable_t legacy_engine = {
-    .describe = describe_legacy,
+    .capabilities = { .engine_id = "unversioned" },
+    .prepare = fake_prepare, .commit = fake_commit,
 };
-
 static const hk_engine_vtable_t too_new_engine = {
-    .describe = describe_too_new,
+    .capabilities = {
+        .engine_id = "too-new",
+        .certified_architectures = HK_ENGINE_ARCHITECTURE_ARM64,
+        .minimum_ios_version = HK_ENGINE_IOS_VERSION(16, 0, 0),
+    },
+    .prepare = fake_prepare, .commit = fake_commit,
 };
-
 static const hk_engine_vtable_t group_first_engine = {
-    .describe = describe_group_first,
+    .capabilities = { .engine_id = "grp-first", .backend_group = "grouped",
+                      .display_name = "Grouped Backend" },
+    .prepare = fake_prepare, .commit = fake_commit,
 };
-
 static const hk_engine_vtable_t group_second_engine = {
-    .describe = describe_group_second,
+    .capabilities = { .engine_id = "grp-second", .backend_group = "grouped",
+                      .display_name = "Grouped Backend" },
+    .prepare = fake_prepare, .commit = fake_commit,
 };
 
 typedef struct {
@@ -106,7 +60,6 @@ static bool collect_id(void *opaque, hk_string_view_t backend_id,
     collected_ids_t *collected = opaque;
     assert(backend_id.data != NULL);
     assert(display_name.data != NULL);
-    // Engines with a label report it; those without fall back to the id.
     if (strcmp(backend_id.data, "alpha") == 0) {
         assert(strcmp(display_name.data, "Alpha Engine") == 0);
     } else if (strcmp(backend_id.data, "grouped") == 0) {
@@ -120,11 +73,10 @@ static bool collect_id(void *opaque, hk_string_view_t backend_id,
 }
 
 static hk_runtime_t *make_runtime(void) {
-    hk_runtime_t *runtime = NULL;
-    assert(hk_runtime_create(NULL, &runtime) == HK_STATUS_OK && runtime);
-    assert(hk_runtime_register_engine_for_testing(runtime, &alpha_engine));
-    assert(hk_runtime_register_engine_for_testing(runtime, &hidden_engine));
-    assert(hk_runtime_register_engine_for_testing(runtime, &legacy_engine));
+    hk_runtime_t *runtime = test_runtime();
+    assert(hk_runtime_register_engine(runtime, &alpha_engine, NULL));
+    assert(hk_runtime_register_engine(runtime, &hidden_engine, NULL));
+    assert(hk_runtime_register_engine(runtime, &legacy_engine, NULL));
     return runtime;
 }
 
@@ -163,14 +115,11 @@ static void test_invalid_arguments(void) {
 }
 
 static void test_skips_platform_ineligible_engine(void) {
-    hk_runtime_t *runtime = NULL;
-    assert(hk_runtime_create(NULL, &runtime) == HK_STATUS_OK && runtime);
-    assert(hk_runtime_register_engine_for_testing(runtime, &alpha_engine));
-    assert(hk_runtime_register_engine_for_testing(runtime, &too_new_engine));
+    hk_runtime_t *runtime = test_runtime();
+    assert(hk_runtime_register_engine(runtime, &alpha_engine, NULL));
+    assert(hk_runtime_register_engine(runtime, &too_new_engine, NULL));
     runtime->platform_architecture = HK_ENGINE_ARCHITECTURE_ARM64;
     runtime->platform_ios_version = HK_ENGINE_IOS_VERSION(15, 0, 0);
-    runtime->engine_testing[0] = false;
-    runtime->engine_testing[1] = false;
 
     collected_ids_t collected = {0};
     assert(hk_runtime_enumerate_backends(runtime, collect_id, &collected) ==
@@ -182,10 +131,9 @@ static void test_skips_platform_ineligible_engine(void) {
 }
 
 static void test_collapses_shared_group(void) {
-    hk_runtime_t *runtime = NULL;
-    assert(hk_runtime_create(NULL, &runtime) == HK_STATUS_OK && runtime);
-    assert(hk_runtime_register_engine_for_testing(runtime, &group_first_engine));
-    assert(hk_runtime_register_engine_for_testing(runtime, &group_second_engine));
+    hk_runtime_t *runtime = test_runtime();
+    assert(hk_runtime_register_engine(runtime, &group_first_engine, NULL));
+    assert(hk_runtime_register_engine(runtime, &group_second_engine, NULL));
     collected_ids_t collected = {0};
     assert(hk_runtime_enumerate_backends(runtime, collect_id, &collected) ==
            HK_STATUS_OK);

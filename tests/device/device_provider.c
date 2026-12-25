@@ -22,10 +22,8 @@ __attribute__((noinline)) static int gum_replacement(int value) {
     return value + 55;
 }
 
-static int fail(const char *provider, const char *reason) {
-    fprintf(stderr, "HookKit provider %s: FAIL: %s\n", provider, reason);
-    return 1;
-}
+#include "device_test_support.h"
+#define fail(provider, reason) device_test_fail_provider("HookKit provider", (provider), (reason))
 
 static int test_dobby(void) {
     void *original = NULL;

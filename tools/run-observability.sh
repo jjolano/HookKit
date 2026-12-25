@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Run only the owned-process probe. Never installs a framework globally.
 set -euo pipefail
+ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
+. "$ROOT/tools/release/tools.sh"
+OTOOL=$(find_tool 'xcrun path theos' otool) || { echo "error: otool not found" >&2; exit 1; }
 obj=${1:?usage: bash tools/run-observability.sh BUILD_OBJECT_DIR [mobile@host]}
 host=${2:-mobile@10.0.1.160}
 ssh_command=(ssh -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes)
@@ -10,7 +13,7 @@ fi
 remote() { "${ssh_command[@]}" "$host" "$@"; }
 uuid() {
     # iPhone 7 executes arm64; keep the packaged fat framework byte-for-byte.
-    "$THEOS/toolchain/linux/iphone/bin/otool" -arch arm64 -l "$1" |
+    "$OTOOL" -arch arm64 -l "$1" |
         awk '$1 == "uuid" { print tolower($2) }' | tr -d '-'
 }
 framework_uuid=$(uuid "$obj/HookKit.framework/HookKit")

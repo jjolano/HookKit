@@ -46,10 +46,8 @@ __attribute__((noinline)) static int hk_batched_replacement(void) {
     return hk_batched_original ? ((int (*)(void))hk_batched_original)() + 100 : -1;
 }
 
-static int fail(const char *message) {
-    fprintf(stderr, "HookKit canonical facade: FAIL: %s\n", message);
-    return 1;
-}
+#include "device_test_support.h"
+#define fail(message) device_test_fail("HookKit canonical facade", (message))
 
 int main(void) {
     Class super_class = objc_getClass("NSObject");

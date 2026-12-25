@@ -27,10 +27,8 @@ static int hk_deferred_replacement(id self, SEL selector) {
     return 99;
 }
 
-static int fail(const char *message) {
-    fprintf(stderr, "HookKit ObjC smoke: FAIL: %s\n", message);
-    return 1;
-}
+#include "device_test_support.h"
+#define fail(message) device_test_fail("HookKit ObjC smoke", (message))
 
 static int run_deferred_lifecycle_smoke(void) {
     const char *failure = NULL;

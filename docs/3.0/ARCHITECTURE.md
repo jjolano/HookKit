@@ -1,9 +1,8 @@
-# HookKit 3.0 — Architecture
+# HookKit 3.0 Architecture
 
 ## Mission
 
-HookKit 3.0 is the C-first next major version of HookKit. It stays the same
-product under the same name — this is not a replacement framework.
+HookKit 3.0 is the C-first next major version of HookKit.
 
 It delivers:
 
@@ -12,22 +11,21 @@ It delivers:
    domain, ownership, result, and artifact models.
 3. A true continuation-free native terminal-inline engine.
 4. Built-in Objective-C dispatch and entry, import-rebinding, memory-patch,
-   native inline, and Swift engines.
-5. Certified adapters for the external providers HookKit already vendors
-   (ElleKit-compatible/libhooker, Substrate, Substitute, Dobby, Gum/Frida).
+   and native inline engines, plus a separate Swift vtable API.
+5. Certified adapters for the external providers HookKit supports
+   (ElleKit/libhooker, Substrate, Substitute, Dobby, Gum/Frida).
 6. Deferred image and class lifecycle support.
 7. Immutable per-hook and process-wide artifact snapshots.
-8. A Shadow rewrite using the native HookKit runtime and one complete
-    startup-qualified manifest (Milestone 14, gated on explicit sign-off —
-    see `IMPLEMENTATION_STATUS.md`).
+8. The Shadow manifest in `metadata/manifests/shadow-current-manifest.json`
+   for the native HookKit runtime.
 
 ## Product model
 
 HookKit 3 **is**: a deterministic in-process runtime that analyzes,
 prepares, commits, verifies, owns, and reports interception operations
 across Objective-C dispatch and entry points, import slots, function entry
-points, Swift vtables, C++ virtual dispatch implementations, and controlled
-memory patches.
+points, Swift vtable entries, C++ virtual dispatch implementations and
+controlled memory patches.
 
 HookKit 3 **is not**: a user-facing provider selector, a Shadow settings
 engine, a jailbreak-detection policy engine, a generic arbitrary C-hook
@@ -35,17 +33,14 @@ chaining framework, a universal safe-unhook framework, a runtime provider
 marketplace, an artifact concealment layer, or a system that installs
 additional coverage in response to detector activity.
 
-The last two points are load-bearing for how HookKit relates to Shadow:
-HookKit reports everything it does, honestly and completely, to every
-caller. Any product-level decision to act differently based on detector
-state belongs entirely to the caller (Shadow), never to HookKit itself —
-see `HK3_SHADOW_INTEGRATION_CONTRACT.md` (Milestone 14).
+HookKit reports every action to every caller. A product-level decision based
+on detector state belongs to the caller (Shadow), not to HookKit. See
+`LEGACY_ABI.md`.
 
 ## Non-negotiable invariants
 
-These are the rules a route, an engine, or a fallback may never violate.
-Every engine contract, router decision, and test in this rewrite exists to
-enforce one of these seven.
+These are the rules a route, an engine or a fallback may never violate. Every
+engine contract, router decision and test enforces one of these seven.
 
 ### 1. Analysis is process-side-effect-free
 
@@ -113,19 +108,21 @@ include/
     HookKit.h                  # C API umbrella
     HookKitLegacyTypes.h       # legacy scalar types shared with the ObjC umbrella
     HookKitBase.h HookKitTargets.h HookKitRuntime.h HookKitPlan.h
-    HookKitResults.h HookKitArtifacts.h HookKitObjC.h HookKitSwift.h
+    HookKitResults.h HookKitArtifacts.h HookKitResolver.h HookKitObjC.h
+    HookKitSwift.h
 src/
   compatibility/              # HKSubstitutor facade and C bridge
   core/                       # runtime, plans, reports, ownership, artifacts
   engines/                    # built-in engines and provider adapters
-  internal/                   # framework-private Objective-C/platform seams
+  internal/                   # HKPointerAuth.h
   native/                     # native patching, relocation, and Swift support
+  platform/                   # engine registration, providers, pages, preflight
   resolvers/                  # Mach-O, export, import, and symbol resolution
 tests/
   host/
   macos/
   device/
-  fixtures/headers/
+  fixtures/
 tools/
   bench/
   conformance/
@@ -135,9 +132,9 @@ tools/
   release/
   shadow-manifest-extract/
 metadata/
+  manifests/
   provider-evidence/
   schemas/
-  manifests/
 packaging/
   abi/
   exports/

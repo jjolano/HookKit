@@ -1,6 +1,7 @@
 // Owned-process baseline only. No restoration: active hooks live until exit.
 #include <HookKit/HookKit.h>
 #include <HookKit/HookKitObjC.h>
+#include "device_test_support.h"
 #include <assert.h>
 #include <dlfcn.h>
 #include <limits.h>
@@ -224,13 +225,8 @@ int main(int argc, char **argv) {
         spec.original_requirement = HK_ORIGINAL_DIRECT_PREDECESSOR;
     } else {
         assert(function_target(3) == 9);
-        spec.target_kind = HK_TARGET_FUNCTION_ADDRESS;
-        spec.target.address.struct_size = sizeof(spec.target.address);
-        spec.target.address.struct_version = HK_ABI_VERSION_3_0;
-        spec.target.address.address = (uintptr_t)target;
-        spec.replacement = (void *)function_replacement;
-        spec.required_reach = HK_REACH_ENTRYPOINT;
-        spec.original_requirement = HK_ORIGINAL_CALLABLE_CONTINUATION;
+        assert(device_test_address_spec(&spec, argv[1], (void *)target,
+                                        (void *)function_replacement));
         spec.continuation_policy = static_only ? HK_CONTINUATION_NO_DYNAMIC_EXECUTABLE_MEMORY : HK_CONTINUATION_ANY;
     }
     uint8_t before[16];

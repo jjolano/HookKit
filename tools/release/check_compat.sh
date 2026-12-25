@@ -4,61 +4,51 @@
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+PACKAGE_VERSION=$(sed -n 's/^Version: //p' "$ROOT/packaging/layout/DEBIAN/control")
 PROFILE=${1:-}
 ARTIFACT=${2:-}
 GUM_ARTIFACT=${3:-}
+. "$ROOT/tools/release/lanes.sh"
+. "$ROOT/tools/release/tools.sh"
 
-case "$PROFILE" in
-    rootful-legacy)
-        package=me.jjolano.fmwk.hookkit.legacy
-        package_arch=iphoneos-arm
-        floor=9.0
-        ceiling=14.0
-        hookkit_expected='armv7=9.0,armv7s=9.0,arm64=9.0,arm64e=12.0'
-        gum_package=
-        gum_arch=
-        gum_expected=
-        arm64e_abi=00
-        hookkit_install_name='@rpath/HookKit.framework/HookKit'
-        ;;
-    rootful-modern)
-        package=me.jjolano.fmwk.hookkit
-        package_arch=iphoneos-arm
-        floor=14.0
-        ceiling=
-        hookkit_expected='arm64=14.0,arm64e=14.0'
-        gum_package=me.jjolano.fmwk.hookkit.gum
-        gum_arch=iphoneos-arm
-        gum_expected="$hookkit_expected"
-        arm64e_abi=80
-        hookkit_install_name='@rpath/HookKit.framework/HookKit'
-        ;;
-    rootless)
-        package=me.jjolano.fmwk.hookkit
-        package_arch=iphoneos-arm64
-        floor=15.0
-        ceiling=
-        hookkit_expected='arm64=15.0,arm64e=15.0'
-        gum_package=me.jjolano.fmwk.hookkit.gum
-        gum_arch=iphoneos-arm64
-        gum_expected="$hookkit_expected"
-        arm64e_abi=80
-        hookkit_install_name='@rpath/HookKit.framework/HookKit'
-        ;;
-    roothide)
-        package=me.jjolano.fmwk.hookkit
-        package_arch=iphoneos-arm64e
-        floor=15.0
-        ceiling=
-        hookkit_expected='arm64=15.0,arm64e=15.0'
-        gum_package=me.jjolano.fmwk.hookkit.gum
-        gum_arch=iphoneos-arm64e
-        gum_expected="$hookkit_expected"
-        arm64e_abi=80
-        hookkit_install_name='@loader_path/.jbroot/Library/Frameworks/HookKit.framework/HookKit'
-        ;;
-    *) echo "usage: $0 rootful-legacy|rootful-modern|rootless|roothide CORE.deb [GUM.deb]" >&2; exit 2 ;;
+usage() {
+    printf 'usage: %s %s CORE.deb [GUM.deb]\n' "$0" "$(hookkit_lanes | tr ' ' '|')" >&2
+}
+
+hookkit_lane "$PROFILE" || { usage; exit 2; }
+# Binary architectures, deployment targets and arm64e ABI share one source with
+# the build: $THEOS/bin/lane.sh.
+. "${THEOS:?THEOS must point to Theos}/bin/lane.sh"
+package=$lane_package
+package_arch=$lane_arch
+floor=$lane_floor
+ceiling=$lane_ceiling
+lane_target=$(theos_lane_field "$PROFILE" TARGET)
+lane_min=$(theos_lane_field "$PROFILE" DEPLOY)
+lane_arm64e_min=$(theos_lane_field "$PROFILE" DEPLOY_ARM64E)
+lane_sdk=$(printf '%s\n' "$lane_target" | cut -d: -f3)
+[ -n "$lane_min" ] || lane_min=$(printf '%s\n' "$lane_target" | cut -d: -f4)
+[ -n "$lane_arm64e_min" ] || lane_arm64e_min=$lane_min
+case "$(theos_lane_field "$PROFILE" ABI)" in
+    old) arm64e_abi=00 ;;
+    new) arm64e_abi=80 ;;
 esac
+hookkit_expected=
+for arch in $(theos_lane_field "$PROFILE" ARCHS); do
+    min=$lane_min
+    [ "$arch" != arm64e ] || min=$lane_arm64e_min
+    hookkit_expected="${hookkit_expected:+$hookkit_expected,}$arch=$min"
+done
+hookkit_install_name=$lane_install_name
+if [ "$PROFILE" = rootful-legacy ]; then
+    gum_package=
+    gum_arch=
+    gum_expected=
+else
+    gum_package=$HOOKKIT_GUM_PACKAGE
+    gum_arch=$lane_arch
+    gum_expected=$hookkit_expected
+fi
 
 [ -f "$ARTIFACT" ] || { echo "error: artifact not found: $ARTIFACT" >&2; exit 2; }
 if [ -n "$gum_package" ]; then
@@ -68,81 +58,30 @@ elif [ -n "$GUM_ARTIFACT" ]; then
     exit 2
 fi
 
-# Tool lookup, in order: PATH, Xcode, then any Theos toolchain. The toolchain
-# layout varies per install (darwin/iphone/bin, linux/iphone/bin, and the
-# rootful-legacy lane's hand-installed oldabi/linux/iphone/bin), so glob for
-# the bin directory rather than hardcoding the two Theos ships. Multiple names
-# may be given; the first tool found wins.
-find_tool() {
-    local name candidate dir
-    for name in "$@"; do
-        candidate=$(command -v "$name" 2>/dev/null || true)
-        [ -n "$candidate" ] && [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return; }
-
-        candidate=$(xcrun --find "$name" 2>/dev/null || true)
-        [ -n "$candidate" ] && [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return; }
-
-        for dir in "${THEOS:-/nonexistent}"/toolchain/*/bin \
-                   "${THEOS:-/nonexistent}"/toolchain/*/*/bin \
-                   "${THEOS:-/nonexistent}"/toolchain/*/*/*/bin; do
-            [ -x "$dir/$name" ] && { printf '%s\n' "$dir/$name"; return; }
-        done
-    done
-    return 1
-}
-
-DPKG_DEB=$(find_tool dpkg-deb) || { echo "error: dpkg-deb not found" >&2; exit 1; }
-LIPO=$(find_tool lipo llvm-lipo) || { echo "error: lipo not found" >&2; exit 1; }
-OD=$(find_tool od) || { echo "error: od not found" >&2; exit 1; }
-VTOOL=$(find_tool vtool || true)
-OTOOL=$(find_tool otool || true)
-OBJDUMP=$(find_tool llvm-objdump \
-    || find ~/.local/share/mise/installs/swift -path '*/usr/bin/llvm-objdump' -type f 2>/dev/null | sort | tail -n 1 \
-    || true)
-[ -n "$VTOOL$OTOOL$OBJDUMP" ] || { echo "error: vtool, otool, or llvm-objdump is required" >&2; exit 1; }
-[ -n "$OTOOL$OBJDUMP" ] || { echo "error: otool or llvm-objdump is required to verify LC_ID_DYLIB" >&2; exit 1; }
+DPKG_DEB=$(find_tool 'path xcrun theos' dpkg-deb) || { echo "error: dpkg-deb not found" >&2; exit 1; }
+LIPO=$(find_tool 'path xcrun theos' lipo llvm-lipo) || { echo "error: lipo not found" >&2; exit 1; }
+OD=$(find_tool 'path xcrun theos' od) || { echo "error: od not found" >&2; exit 1; }
+VTOOL=$(find_tool 'path xcrun theos' vtool || true)
+OTOOL=$(find_tool 'path xcrun theos' otool || true)
+OBJDUMP=$(find_tool 'path xcrun theos' llvm-objdump || true)
+[ -n "$OTOOL$OBJDUMP" ] || { echo "error: otool or llvm-objdump is required" >&2; exit 1; }
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/hookkit-compat.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 "$DPKG_DEB" -x "$ARTIFACT" "$tmp/root"
 
-if [ "$PROFILE" = rootless ]; then
-    notice_prefix=var/jb
-else
-    notice_prefix=
-fi
-NOTICE_FILES=(
-    LICENSE
-    THIRD_PARTY_NOTICES
-    Frida-Gum-17.17.0-SBOM.md
-    licenses/Apache-2.0-Dobby.txt
-    licenses/Capstone-BSD-3-Clause.txt
-    licenses/Frida-Gum-wxWindows-3.1.txt
-    licenses/GLib-LGPL-2.1-or-later.txt
-    licenses/libffi-MIT.txt
-    licenses/PCRE2-BSD-3-Clause.txt
-    licenses/XZ-Utils.txt
-    licenses/zlib.txt
-)
+case "$lane_payload" in
+    var/jb/*) notice_prefix=var/jb ;;
+    *) notice_prefix= ;;
+esac
+NOTICES="$ROOT/packaging/layout/usr/share/doc/hookkit"
 
 check_notice_tree() {
-    local package_root=$1 rel source installed
-    for rel in "${NOTICE_FILES[@]}"; do
-        source="$ROOT/packaging/layout/usr/share/doc/hookkit/$rel"
-        installed="$package_root/$notice_prefix/usr/share/doc/hookkit/$rel"
-        [ -s "$source" ] || {
-            echo "FAIL release notice source is missing: $source" >&2
-            return 1
-        }
-        [ -s "$installed" ] || {
-            echo "FAIL package is missing release notice: $installed" >&2
-            return 1
-        }
-        cmp -s "$source" "$installed" || {
-            echo "FAIL packaged release notice differs: $rel" >&2
-            return 1
-        }
-    done
+    local installed=$1/$notice_prefix/usr/share/doc/hookkit
+    diff -r "$NOTICES" "$installed" >/dev/null || {
+        echo "FAIL package release notices differ from $NOTICES" >&2
+        return 1
+    }
 }
 
 actual_package=$("$DPKG_DEB" -f "$ARTIFACT" Package)
@@ -151,50 +90,45 @@ actual_version=$("$DPKG_DEB" -f "$ARTIFACT" Version)
 depends=$("$DPKG_DEB" -f "$ARTIFACT" Depends)
 [ "$actual_package" = "$package" ] || { echo "FAIL package '$actual_package' != '$package'" >&2; exit 1; }
 [ "$actual_arch" = "$package_arch" ] || { echo "FAIL architecture '$actual_arch' != '$package_arch'" >&2; exit 1; }
-[ "$actual_version" = 3.0.5-1 ] || { echo "FAIL version '$actual_version' != '3.0.5-1'" >&2; exit 1; }
-printf '%s\n' "$depends" | grep -Fq "firmware (>= $floor)" || {
+[ "$actual_version" = "$PACKAGE_VERSION" ] || { echo "FAIL version '$actual_version' != '$PACKAGE_VERSION'" >&2; exit 1; }
+grep -Fq "firmware (>= $floor)" <<< "$depends" || {
     echo "FAIL package dependency does not require firmware >= $floor" >&2; exit 1;
 }
-[ -z "$ceiling" ] || printf '%s\n' "$depends" | grep -Fq "firmware (<< $ceiling)" || {
+[ -z "$ceiling" ] || grep -Fq "firmware (<< $ceiling)" <<< "$depends" || {
     echo "FAIL package dependency does not require firmware << $ceiling" >&2; exit 1;
 }
 
+conflict_package=${lane_conflicts#, }
 if [ "$PROFILE" = rootful-legacy ]; then
-    for field in Conflicts Replaces Provides; do
-        "$DPKG_DEB" -f "$ARTIFACT" "$field" | grep -Fq me.jjolano.fmwk.hookkit || {
-            echo "FAIL legacy package $field does not include me.jjolano.fmwk.hookkit" >&2
-            exit 1
-        }
-    done
+    conflict_fields='Conflicts Replaces Provides'
 else
-    for field in Conflicts Replaces; do
-        "$DPKG_DEB" -f "$ARTIFACT" "$field" | grep -Fq me.jjolano.fmwk.hookkit.legacy || {
-            echo "FAIL modern package $field does not include me.jjolano.fmwk.hookkit.legacy" >&2
-            exit 1
-        }
-    done
+    conflict_fields='Conflicts Replaces'
 fi
+for field in $conflict_fields; do
+    field_value=$("$DPKG_DEB" -f "$ARTIFACT" "$field")
+    grep -Fq "$conflict_package" <<< "$field_value" || {
+        echo "FAIL package $field does not include $conflict_package" >&2
+        exit 1
+    }
+done
 
 HOOKKIT=$(find "$tmp/root" -path '*/HookKit.framework/HookKit' -type f -print)
 [ "$(printf '%s\n' "$HOOKKIT" | sed '/^$/d' | wc -l | tr -d ' ')" = 1 ] || {
     echo "FAIL package must contain exactly one expected framework binary" >&2; exit 1;
 }
 framework=$(dirname "$HOOKKIT")
-[ -f "$framework/Headers/HookKit.h" ] || {
-    echo "FAIL package is missing <HookKit.h>" >&2; exit 1;
+diff -r "$ROOT/include" "$framework/Headers" || {
+    echo "FAIL package headers differ from include/" >&2; exit 1;
 }
-[ -f "$framework/Headers/HookKit/HookKit.h" ] || {
-    echo "FAIL package is missing new <HookKit/HookKit.h>" >&2; exit 1;
-}
-[ -f "$framework/Headers/HookKit/HookKitLegacyTypes.h" ] || {
-    echo "FAIL package is missing <HookKit/HookKitLegacyTypes.h>" >&2; exit 1;
-}
-[ -z "$(find "$tmp/root" -path '*/HookKit3.framework/*' -print)" ] || {
-    echo "FAIL package contains retired HookKit3.framework files" >&2; exit 1;
-}
-[ -z "$(find "$tmp/root" -name 'Info-HookKit3.plist' -print)" ] || {
-    echo "FAIL package contains a retired HookKit3 bundle plist" >&2; exit 1;
-}
+python3 - "$framework/Info.plist" "${PACKAGE_VERSION%%-*}" <<'PY' || exit 1
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as file:
+    plist = plistlib.load(file)
+if {plist["CFBundleVersion"], plist["CFBundleShortVersionString"]} != {sys.argv[2]}:
+    raise SystemExit("FAIL Info.plist does not have the release version")
+PY
 HKGUM=$(find "$tmp/root" -name HKGum.dylib -type f -print)
 if [ -n "$HKGUM" ]; then
     echo "FAIL core package must not contain HKGum.dylib" >&2
@@ -203,34 +137,31 @@ fi
 
 check_notice_tree "$tmp/root"
 
+dump_headers() {
+    if [ -n "$OTOOL" ]; then
+        "$OTOOL" -l "$1"
+    else
+        "$OBJDUMP" --macho --all-headers "$1"
+    fi
+}
+
 load_commands() {
     local slice=$1 raw
     if [ -n "$VTOOL" ]; then
         raw=$("$VTOOL" -show-build "$slice" 2>/dev/null || true)
-        if printf '%s\n' "$raw" | grep -qE '^[[:space:]]*minos[[:space:]]'; then
-            printf 'vtool -show-build\n%s\n' "$raw"
+        if grep -qE '^[[:space:]]*minos[[:space:]]' <<< "$raw"; then
+            printf '%s\n' "$raw"
             return
         fi
     fi
-    if [ -n "$OTOOL" ]; then
-        raw=$("$OTOOL" -l "$slice")
-        printf 'otool -l\n'
-        printf '%s\n' "$raw" | awk '
-            /cmd LC_BUILD_VERSION|cmd LC_VERSION_MIN_IPHONEOS/ { lines = 6 }
-            lines > 0 { print; lines-- }
-        '
-        return
-    fi
-    raw=$("$OBJDUMP" --macho --all-headers "$slice")
-    printf 'llvm-objdump --macho --all-headers\n'
-    printf '%s\n' "$raw" | awk '
+    dump_headers "$slice" | awk '
         /cmd LC_BUILD_VERSION|cmd LC_VERSION_MIN_IPHONEOS/ { lines = 6 }
         lines > 0 { print; lines-- }
     '
 }
 
 check_binary() {
-    local bin=$1 expected=$2 scratch=${3:-$tmp} expected_install_name=${4:-} actual_archs expected_archs old_ifs item arch wanted slice output actual sdk abi install_name
+    local bin=$1 expected=$2 scratch=${3:-$tmp} expected_install_name=${4:-} actual_archs expected_archs item arch wanted slice output actual sdk abi install_name
     echo "lipo -info $bin"
     "$LIPO" -info "$bin"
     actual_archs=$("$LIPO" -archs "$bin" | tr ' ' '\n' | sort | xargs)
@@ -240,9 +171,7 @@ check_binary() {
         return 1
     }
 
-    old_ifs=$IFS
-    IFS=,
-    for item in $expected; do
+    for item in ${expected//,/ }; do
         arch=${item%%=*}
         wanted=${item#*=}
         slice="$scratch/$arch-$(basename "$bin")"
@@ -259,14 +188,12 @@ check_binary() {
         ')
         [ "$actual" = "$wanted" ] || {
             echo "FAIL $bin [$arch] minimum iOS '$actual' != '$wanted'" >&2
-            IFS=$old_ifs
             return 1
         }
         if [ "$PROFILE:$arch" = rootful-legacy:arm64e ]; then
             sdk=$(printf '%s\n' "$output" | awk '$1 == "sdk" { print $2; exit }')
-            [ "$sdk" = 13.7 ] || {
-                echo "FAIL $bin [$arch] SDK '$sdk' != Xcode 11.7 SDK 13.7" >&2
-                IFS=$old_ifs
+            [ "$sdk" = "$lane_sdk" ] || {
+                echo "FAIL $bin [$arch] SDK '$sdk' != Xcode 11.7 SDK $lane_sdk" >&2
                 return 1
             }
         fi
@@ -274,33 +201,23 @@ check_binary() {
             abi=$("$OD" -An -tx1 -j11 -N1 "$slice" | tr -d '[:space:]')
             [ "$abi" = "$arm64e_abi" ] || {
                 echo "FAIL $bin [$arch] arm64e ABI '$abi' != '$arm64e_abi'" >&2
-                IFS=$old_ifs
                 return 1
             }
             echo "PASS $bin [$arch] arm64e ABI $abi"
         fi
         if [ -n "$expected_install_name" ]; then
-            if [ -n "$OTOOL" ]; then
-                install_name=$("$OTOOL" -l "$slice" | awk '
-                    /cmd LC_ID_DYLIB/ { found = 1; next }
-                    found && $1 == "name" { print $2; exit }
-                ')
-            else
-                install_name=$("$OBJDUMP" --macho --all-headers "$slice" | awk '
-                    /cmd LC_ID_DYLIB/ { found = 1; next }
-                    found && $1 == "name" { print $2; exit }
-                ')
-            fi
+            install_name=$(dump_headers "$slice" | awk '
+                /cmd LC_ID_DYLIB/ { found = 1; next }
+                found && $1 == "name" { print $2; exit }
+            ')
             [ "$install_name" = "$expected_install_name" ] || {
                 echo "FAIL $bin [$arch] LC_ID_DYLIB '$install_name' != '$expected_install_name'" >&2
-                IFS=$old_ifs
                 return 1
             }
             echo "PASS $bin [$arch] LC_ID_DYLIB $install_name"
         fi
         echo "PASS $bin [$arch] iOS $actual+"
     done
-    IFS=$old_ifs
 }
 
 check_gum_package() {
@@ -319,13 +236,13 @@ check_gum_package() {
     [ "$actual_arch" = "$gum_arch" ] || {
         echo "FAIL Gum architecture '$actual_arch' != '$gum_arch'" >&2; return 1;
     }
-    [ "$actual_version" = 3.0.5-1 ] || {
-        echo "FAIL Gum version '$actual_version' != '3.0.5-1'" >&2; return 1;
+    [ "$actual_version" = "$PACKAGE_VERSION" ] || {
+        echo "FAIL Gum version '$actual_version' != '$PACKAGE_VERSION'" >&2; return 1;
     }
-    printf '%s\n' "$depends" | grep -Fq 'me.jjolano.fmwk.hookkit (= 3.0.5-1)' || {
+    grep -Fq "$HOOKKIT_PACKAGE (= $PACKAGE_VERSION)" <<< "$depends" || {
         echo "FAIL Gum package must depend on the matching HookKit package" >&2; return 1;
     }
-    printf '%s\n' "$depends" | grep -Fq "firmware (>= $floor)" || {
+    grep -Fq "firmware (>= $floor)" <<< "$depends" || {
         echo "FAIL Gum package must require firmware >= $floor" >&2; return 1;
     }
     for field in Recommends Conflicts Replaces Provides; do

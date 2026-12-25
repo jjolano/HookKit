@@ -32,7 +32,7 @@ distribution and future use.
 
 ## Per-component findings
 
-### Dobby — Apache-2.0; provenance locked
+### Dobby: Apache-2.0; provenance locked
 
 - The recorded pin resolves to upstream
   [`5dfc8546954ce3b3198132ab13fddb89ee92cdd7`](https://github.com/jmpews/Dobby/commit/5dfc8546954ce3b3198132ab13fddb89ee92cdd7).
@@ -53,7 +53,7 @@ distribution and future use.
 **Technical remediation:** the Apache-2.0 text and the machine-applicable
 patch/lock are now shipped or retained as above.
 
-### Frida Gum — top-level license and composite-devkit notices installed
+### Frida Gum: top-level license and composite-devkit notices installed
 
 - `vendor/gum/COPYING` is byte-identical to Frida Gum
   [`17.17.0`'s COPYING](https://github.com/frida/frida-gum/blob/17.17.0/COPYING),
@@ -64,7 +64,7 @@ patch/lock are now shipped or retained as above.
   [Gum README](https://github.com/frida/frida-gum#binaries).
 - Both lockfile URLs and checksums match the official Frida `17.17.0` release:
   arm64 `559f62d2…c35cdb` and arm64e `f3c2fe3c…28d29f`. The devkit archives
-  contain only `libfrida-gum.a`, `frida-gum.h`, and an example source file—no
+  contain only `libfrida-gum.a`, `frida-gum.h`, and an example source file, no
   license bundle.
 - The archive is not just Gum objects: its members include Capstone,
   liblzma/XZ, GLib/GObject/GIO, and other objects. The resulting universal
@@ -78,7 +78,7 @@ base package. Every optional Gum package has an exact dependency on that base,
 so the notices are installed without file ownership conflicts. This remains a
 factual inventory, not a legal compatibility conclusion.
 
-### Apple fixup-chain fixture — APSL-2.0; host-test-only
+### Apple fixup-chain fixture: APSL-2.0; host-test-only
 
 - `vendor/litehook/fixup-chains.h` is an Apple header and is byte-identical to
   the copy at LiteHook's recorded
@@ -89,7 +89,7 @@ factual inventory, not a legal compatibility conclusion.
   `vendor/litehook/APSL-2.0.txt` retains the full APSL-2.0 text.
 - The fixture is compiled only by `tests/host/test_chained_fixups.c`.
 
-### libhooker — BSD-4-Clause; content baseline verified, original copy pin absent
+### libhooker: BSD-4-Clause; content baseline verified, original copy pin absent
 
 - The documented OSS 1.6.9 revision resolves to
   [`4f85a68daebaf7456c66e1f55184dca118022397`](https://github.com/coolstar/libhooker/commit/4f85a68daebaf7456c66e1f55184dca118022397).
@@ -105,7 +105,7 @@ factual inventory, not a legal compatibility conclusion.
 **Source action:** preserve the license and record an immutable comparison pin
 when the next vendor refresh occurs.
 
-### Substitute — public-domain/CC0 header; inventory corrected
+### Substitute: public-domain/CC0 header; inventory corrected
 
 - The exact upstream commit is
   [`83442f9005c21de839b5ed69bd3e0b4e59032020`](https://github.com/comex/substitute/commit/83442f9005c21de839b5ed69bd3e0b4e59032020).

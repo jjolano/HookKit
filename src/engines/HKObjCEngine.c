@@ -1,186 +1,203 @@
-// Objective-C method engine. See HKObjCEngine.h for the phase split and why
-// the runtime is a seam.
-
 #include "HKObjCEngine.h"
 
-#include <string.h>
+#include <stdlib.h>
 
-// Every seam entry is required: a partially-filled runtime would fail at an
-// arbitrary point mid-resolution rather than up front.
-static bool runtime_complete(const hk_objc_runtime_t *rt) {
-    return rt && rt->get_class && rt->get_metaclass && rt->get_superclass &&
-           rt->register_selector && rt->get_instance_method &&
-           rt->method_get_imp && rt->method_get_types && rt->replace_method;
-}
+#include "HKEngineCommon.h"
 
-// A method is local to `cls` when resolving it from `cls` and resolving it
-// from `cls`'s superclass give different answers. class_getInstanceMethod
-// searches ancestors, so equal answers mean both found the same inherited
-// method. A root class has no superclass, and the seam contract says a NULL
-// class resolves to NULL, so anything found there is local -- which is
-// correct, and falls out rather than needing a special case.
-static bool method_is_local(const hk_objc_runtime_t *rt, void *cls, void *sel,
-                            void *method) {
-    void *super = rt->get_superclass(rt->ctx, cls);
-    return rt->get_instance_method(rt->ctx, super, sel) != method;
-}
-
-hk_objc_status_t hk_objc_prepare(const hk_objc_runtime_t *rt,
+hk_objc_status_t hk_objc_prepare(const hk_objc_runtime_t *runtime,
                                  const hk_objc_target_t *target,
                                  hk_objc_plan_t *out_plan) {
-    if (!runtime_complete(rt) || !target || !out_plan) {
-        return HK_OBJC_INVALID_ARGUMENT;
-    }
-    memset(out_plan, 0, sizeof(*out_plan));
+    const bool required = target->availability == HK_AVAILABILITY_REQUIRED_NOW;
 
-    // DEFER_UNTIL_AVAILABLE used to be refused here, because deferral needed
-    // somewhere to retry from and there was nowhere. Milestone 12 built that:
-    // the plan marks an absent deferred target PENDING and the runtime retries
-    // it on drain. So this engine's job is the same for both conditional
-    // forms -- report that the target is not here -- and the difference
-    // between "skip it" and "wait for it" is the plan's to make, not the
-    // engine's.
-    const bool optional = (target->availability == HK_AVAILABILITY_OPTIONAL_IF_PRESENT ||
-                           target->availability == HK_AVAILABILITY_DEFER_UNTIL_AVAILABLE);
-
-    // A pointer, when given, wins over the name -- the caller already did the
-    // lookup and may have a class the name would not reach.
     void *cls = target->cls;
     if (!cls) {
         if (!target->class_name) {
             return HK_OBJC_INVALID_ARGUMENT;
         }
-        cls = rt->get_class(rt->ctx, target->class_name);
-        if (!cls) {
-            return optional ? HK_OBJC_NOT_APPLICABLE : HK_OBJC_CLASS_NOT_FOUND;
-        }
+        cls = runtime->get_class(runtime->ctx, target->class_name);
     }
-
-    // Class methods live on the metaclass; resolving and replacing there is
-    // the whole of the difference between the two method kinds.
-    if (target->method_kind == HK_OBJC_CLASS_METHOD) {
-        cls = rt->get_metaclass(rt->ctx, cls);
-        if (!cls) {
-            return optional ? HK_OBJC_NOT_APPLICABLE : HK_OBJC_CLASS_NOT_FOUND;
-        }
+    if (cls && target->method_kind == HK_OBJC_CLASS_METHOD) {
+        cls = runtime->get_metaclass(runtime->ctx, cls);
+    }
+    if (!cls) {
+        return required ? HK_OBJC_CLASS_NOT_FOUND : HK_OBJC_NOT_APPLICABLE;
     }
 
     void *sel = target->sel;
+    if (!sel && target->selector_name) {
+        sel = runtime->register_selector(runtime->ctx, target->selector_name);
+    }
     if (!sel) {
-        if (!target->selector_name) {
-            return HK_OBJC_INVALID_ARGUMENT;
-        }
-        sel = rt->register_selector(rt->ctx, target->selector_name);
-        if (!sel) {
-            return HK_OBJC_INVALID_ARGUMENT;
-        }
+        return HK_OBJC_INVALID_ARGUMENT;
     }
-
-    void *method = rt->get_instance_method(rt->ctx, cls, sel);
+    void *method = runtime->get_instance_method(runtime->ctx, cls, sel);
     if (!method) {
-        return optional ? HK_OBJC_NOT_APPLICABLE : HK_OBJC_METHOD_NOT_FOUND;
+        return required ? HK_OBJC_METHOD_NOT_FOUND : HK_OBJC_NOT_APPLICABLE;
     }
 
-    const bool is_local = method_is_local(rt, cls, sel, method);
+    // Lookup searches ancestors, so an inherited method is found from the
+    // superclass as well.
+    void *superclass = runtime->get_superclass(runtime->ctx, cls);
+    const bool is_local =
+        runtime->get_instance_method(runtime->ctx, superclass, sel) != method;
     if (!is_local && target->inheritance_policy == HK_OBJC_LOCAL_METHOD_ONLY) {
-        // Honoring this would mean adding an override, which changes dispatch
-        // for every sibling subclass of the ancestor too -- a wider blast
-        // radius than was asked for.
         return HK_OBJC_INHERITED_REFUSED;
     }
-
-    void *imp = rt->method_get_imp(rt->ctx, method);
+    void *imp = runtime->method_get_imp(runtime->ctx, method);
     if (!imp) {
         return HK_OBJC_NO_IMPLEMENTATION;
     }
-
-    out_plan->cls = cls;
-    out_plan->sel = sel;
-    out_plan->method = method;
-    out_plan->original_imp = imp;
-    // The encoding is metadata for forwarding. A method with none gets a
-    // minimal non-NULL placeholder, which some runtime paths require.
-    out_plan->types = rt->method_get_types(rt->ctx, method);
-    if (!out_plan->types) {
-        out_plan->types = "@:@";
-    }
-    out_plan->is_local = is_local;
-    out_plan->captured = true;
+    const char *types = runtime->method_get_types(runtime->ctx, method);
+    *out_plan = (hk_objc_plan_t){
+        .cls = cls,
+        .sel = sel,
+        .original_imp = imp,
+        // Some runtime paths require an encoding even where the method has none.
+        .types = types ? types : "@:@",
+        .is_local = is_local,
+    };
     return HK_OBJC_OK;
 }
 
-bool hk_objc_revalidate(const hk_objc_runtime_t *rt,
-                        const hk_objc_plan_t *plan,
-                        const hk_artifact_sink_t *expected) {
-    if (!runtime_complete(rt) || !plan || !plan->captured) {
-        return false;
+hk_prepare_result_t hk_objc_prepare_result(hk_objc_status_t status,
+                                           hk_prepare_diag_t *diag) {
+    switch (status) {
+    case HK_OBJC_OK:
+        return HK_PREPARE_OK;
+    case HK_OBJC_NOT_APPLICABLE:
+        return HK_PREPARE_NOT_APPLICABLE;
+    case HK_OBJC_CLASS_NOT_FOUND:
+        return hk_engine_refuse(diag, status, "class not found");
+    case HK_OBJC_METHOD_NOT_FOUND:
+        return hk_engine_refuse(diag, status,
+            "selector not found on the class or its ancestors");
+    case HK_OBJC_INHERITED_REFUSED:
+        return hk_engine_refuse(diag, status,
+            "method is inherited and the request required a local method");
+    case HK_OBJC_NO_IMPLEMENTATION:
+        return hk_engine_refuse(diag, status,
+            "method has no implementation to publish as the original");
+    case HK_OBJC_INVALID_ARGUMENT:
+        break;
     }
-    if (expected && expected->require_predecessor_match &&
-        plan->original_imp != expected->required_predecessor) {
-        return false;
-    }
-    void *method = rt->get_instance_method(rt->ctx, plan->cls, plan->sel);
-    return method &&
-           rt->method_get_imp(rt->ctx, method) == plan->original_imp;
+    return hk_engine_refuse(diag, status, "invalid objc target");
 }
 
-hk_mutation_state_t hk_objc_commit(const hk_objc_runtime_t *rt,
-                                   const hk_objc_plan_t *plan,
-                                   void *replacement,
-                                   void **out_original,
+static void *current_imp(const hk_objc_runtime_t *runtime, const hk_objc_plan_t *plan) {
+    void *method = runtime->get_instance_method(runtime->ctx, plan->cls, plan->sel);
+    return method ? runtime->method_get_imp(runtime->ctx, method) : NULL;
+}
+
+bool hk_objc_revalidate(const hk_objc_runtime_t *runtime, const hk_objc_plan_t *plan,
+                        const hk_predecessor_t *expected) {
+    return (!expected->required || plan->original_imp == expected->head) &&
+           current_imp(runtime, plan) == plan->original_imp;
+}
+
+hk_mutation_state_t hk_objc_commit(const hk_objc_runtime_t *runtime,
+                                   const hk_objc_plan_t *plan, void *replacement,
                                    hk_artifact_sink_t *sink) {
-    if (!runtime_complete(rt) || !plan || !plan->captured || !replacement) {
+    if (!hk_objc_revalidate(runtime, plan, &sink->predecessor)) {
         return HK_MUTATION_NONE;
-    }
-
-    // Invariant #3: the method must still resolve to what prepare captured.
-    // If someone else replaced it in between, their implementation is the
-    // live original -- overwriting it while reporting ours would publish a
-    // predecessor that is no longer real.
-    if (!hk_objc_revalidate(rt, plan, sink)) {
-        return HK_MUTATION_NONE;
-    }
-
-    // Invariant #5: the original is published before the replacement can be
-    // reached, never after.
-    if (out_original) {
-        *out_original = plan->original_imp;
     }
     hk_artifact_sink_publish_original(sink, plan->original_imp);
-
-    void *replaced = rt->replace_method(rt->ctx, plan->cls, plan->sel,
-                                        replacement, plan->types);
-
-    // The return value is authoritative only when it is non-NULL, which the
-    // runtime does exactly when the method lived on this class. NULL means it
-    // ADDED an override over an inherited method and replaced nothing, so the
-    // inherited IMP read at prepare stands as the original.
-    void *original = replaced ? replaced : plan->original_imp;
-    if (replaced && out_original) {
-        *out_original = replaced;
+    void *replaced = runtime->replace_method(runtime->ctx, plan->cls, plan->sel,
+                                             replacement, plan->types);
+    // The runtime is a better witness than the earlier read.
+    if (replaced && replaced != plan->original_imp) {
+        hk_artifact_sink_publish_original(sink, replaced);
     }
-    if (original != plan->original_imp) {
-        hk_artifact_sink_publish_original(sink, original);
-    }
-
-    if (sink) {
-        hk_artifact_t a;
-        memset(&a, 0, sizeof(a));
-        a.struct_size = sizeof(a);
-        a.struct_version = HK_ABI_VERSION_3_0;
-        a.kind = HK_ARTIFACT_OBJC_METHOD_CHANGE;
-        a.state = HK_ARTIFACT_COMMITTED;
-        a.effects = HK_EFFECT_OBJC_METADATA_MUTATION;
-        a.original_pointer = original;
-        a.replacement_pointer = replacement;
-        // Reversibility is a per-artifact fact here, not a per-engine one, and
-        // the two cases genuinely differ. Replacing a LOCAL method back is a
-        // clean restore. Undoing an ADDED override is not: putting the
-        // inherited IMP back leaves the class holding a local method it never
-        // had, which changes what a later hook of the ancestor reaches.
-        a.mechanically_reversible = plan->is_local;
-        a.safe_to_reverse_after_activation = plan->is_local;
-        (void)hk_artifact_sink_record(sink, &a);
-    }
+    hk_artifact_t artifact = hk_artifact_make(
+        HK_ARTIFACT_OBJC_METHOD_CHANGE, HK_EFFECT_OBJC_METADATA_MUTATION,
+        HK_MUTATION_COMPLETE, plan->is_local);
+    artifact.original_pointer = sink->published_original;
+    artifact.replacement_pointer = replacement;
+    (void)hk_artifact_sink_record(sink, &artifact);
     return HK_MUTATION_COMPLETE;
 }
+
+static hk_prepare_result_t objc_prepare(void *engine_ctx, const hk_hook_spec_t *spec,
+                                        void **out_prepared,
+                                        hk_prepare_diag_t *out_diag) {
+    hk_objc_plan_t *plan = malloc(sizeof(*plan));
+    if (!plan) {
+        return hk_engine_refuse(out_diag, 0, "out of memory");
+    }
+    const hk_prepare_result_t result = hk_objc_prepare_result(
+        hk_objc_prepare(engine_ctx, &spec->target.objc, plan), out_diag);
+    if (result != HK_PREPARE_OK) {
+        free(plan);
+        return result;
+    }
+    *out_prepared = plan;
+    return HK_PREPARE_OK;
+}
+
+static bool objc_revalidate(void *engine_ctx, const hk_hook_spec_t *spec,
+                            void *prepared, const hk_predecessor_t *expected) {
+    (void)spec;
+    return hk_objc_revalidate(engine_ctx, prepared, expected);
+}
+
+static hk_mutation_state_t objc_commit(void *engine_ctx, const hk_hook_spec_t *spec,
+                                       void *prepared, hk_artifact_sink_t *sink) {
+    return hk_objc_commit(engine_ctx, prepared, spec->replacement, sink);
+}
+
+static hk_verify_result_t objc_verify(void *engine_ctx, const hk_hook_spec_t *spec,
+                                      void *prepared, hk_verify_diag_t *out_diag) {
+    if (current_imp(engine_ctx, prepared) != spec->replacement) {
+        out_diag->error_message = "objc method readback does not match the replacement";
+        return HK_VERIFY_FAILED;
+    }
+    return HK_VERIFY_OK;
+}
+
+static bool objc_inspect_continuation(void *engine_ctx, void *prepared,
+                                      hk_continuation_info_t *out) {
+    (void)engine_ctx;
+    const hk_objc_plan_t *plan = prepared;
+    *out = (hk_continuation_info_t){
+        .struct_size = sizeof(*out),
+        .struct_version = HK_ABI_VERSION_3_0,
+        .kind = HK_CONTINUATION_KIND_DIRECT_PREDECESSOR,
+        .address = (uintptr_t)plan->original_imp,
+        .mapping_kind = HK_MAPPING_UNKNOWN,
+        .readable = true,
+        .mechanically_reversible = plan->is_local,
+        .safe_to_reverse_after_activation = plan->is_local,
+        .fully_inspected = true,
+    };
+    return true;
+}
+
+static void objc_release(void *engine_ctx, void *prepared) {
+    (void)engine_ctx;
+    free(prepared);
+}
+
+const hk_engine_vtable_t hk_objc_engine = {
+    .capabilities = {
+        .engine_id = "objc",
+        HK_BUILTIN_BACKEND,
+        .target_kinds = HK_TARGET_KIND_BIT(HK_TARGET_OBJC_METHOD),
+        .certified_architectures = HK_ENGINE_ARCHITECTURE_ALL,
+        .minimum_ios_version = HK_ENGINE_IOS_VERSION(9, 0, 0),
+        // Method replacement has no compare-and-exchange, so the caller must
+        // serialize installs.
+        .install_contexts =
+            HK_INSTALL_CONTEXT_BIT(HK_INSTALL_CONTEXT_EARLY_PROCESS) |
+            HK_INSTALL_CONTEXT_BIT(HK_INSTALL_CONTEXT_MAIN_THREAD_SERIALIZED) |
+            HK_INSTALL_CONTEXT_BIT(HK_INSTALL_CONTEXT_RUNTIME_SERIALIZED),
+        .achievable_reach = HK_REACH_OBJC_DISPATCH,
+        .commit_effects = HK_EFFECT_OBJC_METADATA_MUTATION,
+        .chainable = true,
+        .always_eligible = true,
+    },
+    .prepare = objc_prepare,
+    .revalidate = objc_revalidate,
+    .commit = objc_commit,
+    .verify = objc_verify,
+    .release = objc_release,
+    .inspect_continuation = objc_inspect_continuation,
+};

@@ -1,240 +1,70 @@
-// Import slot resolution. See HKImportSlots.h for the mechanism and its
-// bounds-validation rationale.
-
 #include "HKImportSlots.h"
+
 #include "HKByteOrder.h"
 
-#include <string.h>
-
-// ---- table collection ---------------------------------------------------
-
-hk_import_status_t hk_import_tables_from_file_image(const void *image, size_t size,
-                                                    hk_import_tables_t *out_tables) {
-    if (!image || !out_tables) {
-        return HK_IMPORT_INVALID_ARGUMENT;
-    }
-    memset(out_tables, 0, sizeof(*out_tables));
-
-    hk_symbol_table_view_t symbols;
-    hk_macho_status_t status = hk_macho_find_symtab_view(image, size, &symbols);
-    if (status == HK_MACHO_OK) {
-        out_tables->symbols = symbols;
-    } else if (status != HK_MACHO_NOT_FOUND) {
-        return HK_IMPORT_MALFORMED;
-    }
-
-    uint32_t offset = 0, count = 0;
-    status = hk_macho_find_indirect_symbols(image, size, &offset, &count);
-    if (status == HK_MACHO_NOT_FOUND) {
-        return HK_IMPORT_OK;  // no indirect symbols: no import slots to report
-    }
-    if (status != HK_MACHO_OK) {
-        return HK_IMPORT_MALFORMED;
-    }
-
-
-    uint64_t bytes = (uint64_t)count * sizeof(uint32_t);
-    if (offset > size || bytes > (uint64_t)(size - offset)) {
-        return HK_IMPORT_MALFORMED;
-    }
-    out_tables->indirect_symbols = (const uint8_t *)image + offset;
-    out_tables->indirect_count = count;
-    return HK_IMPORT_OK;
-}
-
-hk_import_status_t hk_import_tables_from_loaded_image(const void *header,
-                                                      size_t header_region_size,
-                                                      uintptr_t slide,
-                                                      hk_import_tables_t *out_tables) {
-    if (!header || !out_tables) {
-        return HK_IMPORT_INVALID_ARGUMENT;
-    }
-    memset(out_tables, 0, sizeof(*out_tables));
-
-    hk_symbol_table_view_t symbols;
-    hk_macho_status_t status =
-        hk_macho_symtab_view_for_loaded_image(header, header_region_size, slide, &symbols);
-    if (status == HK_MACHO_OK) {
-        out_tables->symbols = symbols;
-    } else if (status != HK_MACHO_NOT_FOUND) {
-        return HK_IMPORT_MALFORMED;
-    }
-
-    uint32_t offset = 0, count = 0;
-    status = hk_macho_find_indirect_symbols(header, header_region_size, &offset, &count);
-    if (status == HK_MACHO_NOT_FOUND) {
-        return HK_IMPORT_OK;
-    }
-    if (status != HK_MACHO_OK) {
-        return HK_IMPORT_MALFORMED;
-    }
-
-    // The indirect table lives in __LINKEDIT like the symbol table, so its
-    // file offset needs the same translation and the same range validation.
-    hk_macho_segment_t linkedit;
-    uintptr_t linkedit_base = 0;
-    uint64_t le_start = 0, le_end = 0;
-    status = hk_macho_linkedit_mapping(header, header_region_size, slide, &linkedit,
-                                       &linkedit_base, &le_start, &le_end);
-    if (status != HK_MACHO_OK) {
-        // A loaded image that declares indirect symbols but no __LINKEDIT is
-        // malformed, not an image with nothing to report.
-        return HK_IMPORT_MALFORMED;
-    }
-    uint64_t bytes = (uint64_t)count * sizeof(uint32_t);
-    if (!hk_macho_within_linkedit(offset, bytes, le_start, le_end)) {
-        return HK_IMPORT_MALFORMED;
-    }
-
-    out_tables->indirect_symbols = (const uint8_t *)(linkedit_base + (uintptr_t)offset);
-    out_tables->indirect_count = count;
-    return HK_IMPORT_OK;
-}
-
-// ---- slot iteration -----------------------------------------------------
+#define POINTER_SIZE 8u
+// Entries for slots that need no symbol.
+#define INDIRECT_SYMBOL_LOCAL 0x80000000u
+#define INDIRECT_SYMBOL_ABS   0x40000000u
 
 typedef struct {
-    const hk_import_tables_t *tables;
+    const uint8_t *indirect;
+    uint32_t indirect_count;
+    hk_symbol_table_view_t symbols;
+    uintptr_t slide;
     hk_import_slot_visit_fn visit;
     void *ctx;
     bool malformed;
-} slots_ctx_t;
+} walk_t;
 
-static bool slots_visit_section(void *ctx, uint8_t n_sect, const hk_macho_section_t *section) {
-    slots_ctx_t *s = (slots_ctx_t *)ctx;
-
-    uint32_t type = section->flags & HK_SECTION_TYPE;
-    bool lazy = (type == HK_S_LAZY_SYMBOL_POINTERS);
-    if (type != HK_S_NON_LAZY_SYMBOL_POINTERS && !lazy) {
+static bool visit_section(void *opaque, uint8_t n_sect,
+                          const hk_macho_section_t *section) {
+    (void)n_sect;
+    walk_t *walk = opaque;
+    const uint32_t type = section->flags & HK_SECTION_TYPE;
+    if (type != HK_S_NON_LAZY_SYMBOL_POINTERS && type != HK_S_LAZY_SYMBOL_POINTERS) {
         return true;
     }
-    if (section->size % HK_IMPORT_POINTER_SIZE != 0) {
-        s->malformed = true;
+    const uint64_t slot_count = section->size / POINTER_SIZE;
+    if (section->size % POINTER_SIZE != 0 ||
+        section->reserved1 > walk->indirect_count ||
+        slot_count > walk->indirect_count - section->reserved1) {
+        walk->malformed = true;
         return false;
     }
-    uint64_t slot_count = section->size / HK_IMPORT_POINTER_SIZE;
-
-    // CHECK 1: the section's window into the indirect symbol
-    // table must actually fit inside it. `reserved1` is attacker-influenced
-    // data in a malformed image, not a trusted index.
-    if ((uint64_t)section->reserved1 + slot_count > (uint64_t)s->tables->indirect_count) {
-        s->malformed = true;
-        return false;
-    }
-
+    const uint8_t *entries =
+        walk->indirect + (size_t)section->reserved1 * sizeof(uint32_t);
     for (uint64_t i = 0; i < slot_count; i++) {
-        uint32_t entry = hk_read_u32(s->tables->indirect_symbols +
-                                     ((size_t)section->reserved1 + (size_t)i) * sizeof(uint32_t));
-        if ((entry & (HK_INDIRECT_SYMBOL_LOCAL | HK_INDIRECT_SYMBOL_ABS)) != 0) {
-            continue;  // names no symbol: not an import
+        const uint32_t index = hk_read_u32(entries + (size_t)i * sizeof(uint32_t));
+        if ((index & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) != 0) {
+            continue;
         }
-
-
-        // CHECK 2: the symbol table index must be in range.
-        if (entry >= s->tables->symbols.nlist_count) {
-            s->malformed = true;
+        hk_import_slot_t slot = {
+            .address = (uintptr_t)(section->addr + i * POINTER_SIZE) + walk->slide,
+            .symbol_name = hk_symbol_table_name(&walk->symbols, index),
+        };
+        if (!slot.symbol_name) {
+            walk->malformed = true;
             return false;
         }
-        const hk_macho_nlist64_t *sym = &s->tables->symbols.nlist[entry];
-
-        // CHECK 3: the name must be inside the string table
-        // AND terminated within it.
-        const char *name = hk_macho_string_in(
-            (const uint8_t *)s->tables->symbols.strings,
-            s->tables->symbols.strings_size, sym->n_strx);
-        if (!name) {
-            s->malformed = true;
-            return false;
-        }
-
-        hk_import_slot_t slot;
-        memset(&slot, 0, sizeof(slot));
-        slot.n_sect = n_sect;
         memcpy(slot.sectname, section->sectname, sizeof(slot.sectname));
-        slot.slot_index = (uint32_t)i;
-        slot.slot_vmaddr = section->addr + i * HK_IMPORT_POINTER_SIZE;
-        slot.symtab_index = entry;
-        slot.symbol_name = name;
-        slot.is_lazy = lazy;
-
-        if (!s->visit(s->ctx, &slot)) {
+        if (!walk->visit(walk->ctx, &slot)) {
             return false;
         }
     }
     return true;
 }
 
-hk_import_status_t hk_import_slots_iterate(const void *image, size_t image_size,
-                                           const hk_import_tables_t *tables,
-                                           hk_import_slot_visit_fn visit, void *ctx) {
-    if (!image || !tables || !visit) {
-        return HK_IMPORT_INVALID_ARGUMENT;
+hk_macho_status_t hk_import_slots_iterate(const hk_macho_image_t *image,
+                                          hk_import_slot_visit_fn visit, void *ctx) {
+    walk_t walk = { .slide = image->slide, .visit = visit, .ctx = ctx };
+    hk_macho_status_t status = hk_macho_symbol_table(image, &walk.symbols);
+    if (status == HK_MACHO_OK) {
+        status = hk_macho_indirect_symbols(image, &walk.indirect, &walk.indirect_count);
     }
-    if (!tables->indirect_symbols || tables->indirect_count == 0 ||
-        !tables->symbols.nlist || !tables->symbols.strings) {
-        return HK_IMPORT_OK;  // nothing to walk is not a failure
-    }
-    slots_ctx_t s;
-    s.tables = tables;
-    s.visit = visit;
-    s.ctx = ctx;
-    s.malformed = false;
-
-    hk_macho_status_t status =
-        hk_macho_iterate_sections(image, image_size, slots_visit_section, &s);
     if (status != HK_MACHO_OK) {
-        return HK_IMPORT_MALFORMED;
+        return status == HK_MACHO_NOT_FOUND ? HK_MACHO_OK : status;
     }
-    return s.malformed ? HK_IMPORT_MALFORMED : HK_IMPORT_OK;
-}
-
-typedef struct {
-    const hk_symbol_candidates_t *candidates;
-    hk_import_slot_t match;
-    bool found;
-} find_ctx_t;
-
-static bool find_visit(void *ctx, const hk_import_slot_t *slot) {
-    find_ctx_t *f = (find_ctx_t *)ctx;
-    if (hk_symbol_candidates_contain(f->candidates, slot->symbol_name)) {
-        f->match = *slot;
-        f->found = true;
-        return false;
-    }
-    return true;
-}
-
-hk_import_status_t hk_import_slots_find(const void *image, size_t image_size,
-                                        const hk_import_tables_t *tables,
-                                        const char *name,
-                                        hk_symbol_name_convention_t convention,
-                                        hk_import_slot_t *out_slot) {
-    if (!image || !tables || !name || !out_slot) {
-        return HK_IMPORT_INVALID_ARGUMENT;
-    }
-    // The same normalization rule as hk_resolve_symbol, from the same place.
-    hk_symbol_candidates_t candidates;
-    hk_resolve_status_t rc = hk_symbol_build_candidates(name, convention, &candidates);
-    if (rc == HK_RESOLVE_NAME_TOO_LONG) {
-        return HK_IMPORT_NAME_TOO_LONG;
-    }
-    if (rc != HK_RESOLVE_OK) {
-        return HK_IMPORT_INVALID_ARGUMENT;
-    }
-
-    find_ctx_t f;
-    f.candidates = &candidates;
-    f.found = false;
-    memset(&f.match, 0, sizeof(f.match));
-
-    hk_import_status_t status =
-        hk_import_slots_iterate(image, image_size, tables, find_visit, &f);
-    if (status != HK_IMPORT_OK) {
-        return status;
-    }
-    if (!f.found) {
-        return HK_IMPORT_NOT_FOUND;
-    }
-    *out_slot = f.match;
-    return HK_IMPORT_OK;
+    status = hk_macho_iterate_sections(image, visit_section, &walk);
+    return walk.malformed ? HK_MACHO_MALFORMED : status;
 }

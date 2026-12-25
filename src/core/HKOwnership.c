@@ -1,11 +1,7 @@
-// Process-lifetime target ownership ledger. Keys are canonical byte strings
-// built from target identity fields, not stable_hook_id or replacement
-// pointers, so two consumers can intentionally chain the same target.
-
 #include "HKOwnership.h"
-#include "HKImageCatalog.h"
 
-#include "../internal/HKPointerAuth.h"
+#include "HKHookSpec.h"
+#include "HKImageCatalog.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -20,7 +16,7 @@ typedef struct {
 typedef struct hk_ownership_record {
     size_t key_size;
     uint32_t hash;
-    char *engine_id;
+    const char *engine_id;
     void *head_replacement;
     struct hk_ownership_record *next;
     uint8_t key[];
@@ -81,8 +77,6 @@ static bool key_string(hk_key_builder_t *builder, const char *value) {
     return length == UINT64_MAX ||
            key_append(builder, value, (size_t)length);
 }
-
-
 
 typedef struct {
     uint8_t *data;
@@ -228,7 +222,7 @@ static bool key_selector(hk_key_builder_t *builder,
 
 static bool key_target(hk_key_builder_t *builder,
                         const hk_hook_spec_t *spec) {
-    if (!spec || !key_u32(builder, (uint32_t)spec->target_kind)) {
+    if (!key_u32(builder, (uint32_t)spec->target_kind)) {
         return false;
     }
     switch (spec->target_kind) {
@@ -241,9 +235,7 @@ static bool key_target(hk_key_builder_t *builder,
                key_selector(builder, &spec->target.symbol.caller_image_scope, 0);
     }
     case HK_TARGET_FUNCTION_ADDRESS:
-        return key_u64(builder, (uint64_t)(spec->target.address.may_strip_pac_or_thumb_state
-                            ? hk_pac_strip_code(spec->target.address.address)
-                            : spec->target.address.address));
+        return key_u64(builder, hk_address_target_entry(&spec->target.address));
     case HK_TARGET_OBJC_METHOD: {
         const hk_objc_target_t *objc = &spec->target.objc;
         return key_u8(builder, objc->cls != NULL) &&
@@ -266,11 +258,9 @@ static bool key_target(hk_key_builder_t *builder,
     }
 }
 
-static bool key_build(const hk_hook_spec_t *spec,
-                       uint8_t **out_key,
-                       size_t *out_size) {
-    *out_key = NULL;
-    *out_size = 0;
+bool hk_ownership_target_key_copy(const hk_hook_spec_t *spec,
+                                  uint8_t **out_key,
+                                  size_t *out_size) {
     hk_key_builder_t builder = {0};
     if (!key_target(&builder, spec)) {
         free(builder.data);
@@ -279,17 +269,6 @@ static bool key_build(const hk_hook_spec_t *spec,
     *out_key = builder.data;
     *out_size = builder.size;
     return true;
-}
-
-bool hk_ownership_target_key_copy(const hk_hook_spec_t *spec,
-                                  uint8_t **out_key,
-                                  size_t *out_size) {
-    if (!out_key || !out_size) {
-        return false;
-    }
-    *out_key = NULL;
-    *out_size = 0;
-    return key_build(spec, out_key, out_size);
 }
 
 uint32_t hk_hash_bytes(const void *data, size_t size) {
@@ -358,51 +337,26 @@ bool hk_ownership_record_locked(const hk_ownership_state_t *state,
                                 const char *engine_id,
                                 void *replacement) {
     hk_ownership_record_t *record = state->record;
-    if (record) {
-        if (engine_id &&
-            (!record->engine_id || strcmp(record->engine_id, engine_id) != 0)) {
-            size_t length = strlen(engine_id) + 1;
-            char *copy = malloc(length);
-            if (!copy) {
-                return false;
-            }
-            memcpy(copy, engine_id, length);
-            free(record->engine_id);
-            record->engine_id = copy;
-        } else if (!engine_id) {
-            free(record->engine_id);
-            record->engine_id = NULL;
-        }
-        record->head_replacement = replacement;
-        return true;
-    }
-
-    // A failed resize only costs longer chains, unless there is no table yet.
-    if (g_ownership_count >= g_ownership_capacity && !ownership_grow() &&
-        g_ownership_capacity == 0) {
-        return false;
-    }
-    record = calloc(1, sizeof(*record) + key_size);
     if (!record) {
-        return false;
-    }
-    memcpy(record->key, key, key_size);
-    if (engine_id) {
-        size_t length = strlen(engine_id) + 1;
-        record->engine_id = malloc(length);
-        if (!record->engine_id) {
-            free(record);
+        // A failed resize only costs longer chains, unless there is no table yet.
+        if (g_ownership_count >= g_ownership_capacity && !ownership_grow() &&
+            g_ownership_capacity == 0) {
             return false;
         }
-        memcpy(record->engine_id, engine_id, length);
+        record = calloc(1, sizeof(*record) + key_size);
+        if (!record) {
+            return false;
+        }
+        memcpy(record->key, key, key_size);
+        record->key_size = key_size;
+        record->hash = state->hash;
+        size_t bucket = record->hash & (g_ownership_capacity - 1);
+        record->next = g_ownership_buckets[bucket];
+        g_ownership_buckets[bucket] = record;
+        g_ownership_count++;
     }
-    record->key_size = key_size;
-    record->hash = state->hash;
+    record->engine_id = engine_id;
     record->head_replacement = replacement;
-    size_t bucket = record->hash & (g_ownership_capacity - 1);
-    record->next = g_ownership_buckets[bucket];
-    g_ownership_buckets[bucket] = record;
-    g_ownership_count++;
     return true;
 }
 
@@ -418,7 +372,6 @@ void hk_ownership_reset_for_testing(void) {
         hk_ownership_record_t *record = buckets[i];
         while (record) {
             hk_ownership_record_t *next = record->next;
-            free(record->engine_id);
             free(record);
             record = next;
         }

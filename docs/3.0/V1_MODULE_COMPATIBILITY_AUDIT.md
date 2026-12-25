@@ -1,9 +1,7 @@
-# HookKit 1.x Module API — Reverse-Dependency Audit
+# HookKit 1.x Module API: Reverse-Dependency Audit
 
-Status: **complete**, local and public-source evidence gathered. Required by
-spec §2.3 before ABI freeze (Milestone 3). Governs the
-policy stated in `LEGACY_ABI.md` and the `CompatibilityV1/` decision in
-`ARCHITECTURE.md`.
+Status: **complete**, local and public-source evidence gathered. Governs the
+policy stated in `LEGACY_ABI.md`.
 
 ## What's being audited
 
@@ -18,11 +16,11 @@ repositories: `shadow`, `AltList`,
 `libSandy`, `RootBridge`, `hksmoke`, `prebuilt`, `ios-repo`, `coder-connect`,
 `Modulous` itself. Also checked `ios-repo`'s package metadata
 (`.stage/releases.ndjson`, `.stage/changelog.json`,
-`depictions/ios/me.jjolano.shadow.json`) — real "package metadata" per the
+`depictions/ios/me.jjolano.shadow.json`); real "package metadata" per the
 spec's own audit-source list (§2.3: "public source repositories, package
 metadata, and known HookKit consumers"). Also confirmed current HookKit 2.x
 source has zero references
-to any of the six class names — the replacement described in `README.md`
+to any of the six class names; the replacement described in `README.md`
 ("This replaces the v1 Modulous plugin-bundle architecture") is complete on
 the provider side already.
 
@@ -43,7 +41,7 @@ Shadow consumer checkout,
    will migrate to using the Modulous Framework for its hooks... **Edit:
    This migration will be in version 4**"; v3.7.1 (2023-03-28) repeats "version
    4 will migrate to using the Modulous framework." No `v4` tag exists in the
-   release history — the highest tag ever published is `v3.7.6`
+   release history; the highest tag ever published is `v3.7.6`
    (2023-05, matching `v5-PLAN.md`'s own note that "Shadow upstream is
    abandoned, last release v3.7.6, May 2023"). **The Modulous migration was
    announced twice and shipped never.**
@@ -59,11 +57,11 @@ Shadow consumer checkout,
 3. **No other local sibling repo references the six class names or
    Modulous**, with one non-consuming mention: `RootBridge/README.md` cites
    "HookKit or Modulous frameworks as an example" of correct `@rpath`
-   install-name hygiene — a build-convention footnote, not an API dependency.
+   install-name hygiene; a build-convention footnote, not an API dependency.
    `AltList`, `libSandy`, `hksmoke`, `coder-connect` have no matches at all.
 
 4. **Current HookKit 2.x source has already fully removed the v1 module
-implementation** — confirmed by grep, zero matches for any of the six
+implementation**, confirmed by grep, zero matches for any of the six
 class names anywhere in the current source tree.
    There is nothing on the provider side left to accidentally keep binary
    compatibility with beyond the v1 `HKSubstitutor` subset, which is already
@@ -73,7 +71,7 @@ class names anywhere in the current source tree.
 ## Final conclusion
 
 **Preserve the v1 `HKSubstitutor` subset unconditionally** (already true
-today) and **do not preserve the full v1.x module ABI** — no real, shipped
+today) and **do not preserve the full v1.x module ABI**: no real, shipped
 consumer has been found anywhere, local or in the flagship consumer's own
 published history, and the one serious attempt at adopting Modulous was
 reversed before ever reaching a release.
@@ -89,15 +87,15 @@ Modulous out of HookKit 3.0.
 ## What HK3.0 does instead
 
 `CompatibilityV1/` (spec §5 repo layout) is not created. `LEGACY_ABI.md`'s
-policy — preserve `HKSubstitutor` exactly, do not implement
-the v1 module classes/bundle loading — stands unless the
+policy (preserve `HKSubstitutor` exactly, do not implement
+the v1 module classes and bundle loading) stands unless the
 public-source check surfaces a real consumer, in which case this document
 gets updated before freeze, not after.
 
 ## Superseded (2026-11-08)
 
-This audit is historical. The findings above still stand — no consumer of the
-six v1 module classes was ever found — and the earlier decision to ship them
+This audit is historical. The findings above still stand (no consumer of the
+six v1 module classes was ever found), and the earlier decision to ship them
 as translators has now been reversed. The current compatibility contract is
 exactly Shadow 3.7.6's `HKSubstitutor` usage plus the current Shadow C 3.0
 API.

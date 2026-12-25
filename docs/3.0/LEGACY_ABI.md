@@ -1,4 +1,4 @@
-# HookKit 3.0 — Legacy Compatibility Policy
+# HookKit 3.0 Legacy Compatibility Policy
 
 Status: **reduced to the Shadow contract**. The only Objective-C compatibility
 surface is the `HKSubstitutor` API that Shadow 3.7.6 actually calls. Current

@@ -1,11 +1,9 @@
-// bench_reloc.c — hk_arm64 relocator + branch emission (host)
-// ponytail: no device alloc, pure arithmetic.
+// bench_reloc.c: host hk_arm64 relocator and branch emission.
 #include "bench_common.h"
 #include "../../src/native/hk_arm64.h"
 #include <string.h>
 #include <stdint.h>
 
-// typical prologue: stp x29,x30,[sp,#-16]! ; mov x29,sp ; adrp x0,_ + ldr etc.
 static uint32_t g_prologue[] = {
     0xa9bf7bfd, // stp x29,x30,[sp,#-16]!
     0x910003fd, // mov x29,sp
@@ -35,7 +33,7 @@ static void bench_has_terminator(void *ctx){
 }
 static void bench_has_literal(void *ctx){
     (void)ctx;
-    (void)hk_arm64_has_aarch64_literal_load(g_prologue, sizeof(g_prologue));
+    (void)hk_arm64_has_literal(g_prologue, sizeof(g_prologue));
 }
 
 int main(int argc, char **argv){

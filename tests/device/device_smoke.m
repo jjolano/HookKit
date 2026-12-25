@@ -18,30 +18,10 @@ __attribute__((noinline)) static int dyldStubReplacement(void) {
     return 0;
 }
 
-// Trampoline page isolation — the regression test for the crash this release
-// fixes. The old allocator bump-allocated trampolines out of a shared page
-// and flipped that whole page to read-write to build each new one, stripping
-// EXECUTE from up to 127 already-published trampolines for the duration. Any
-// thread running an earlier hook during that window died on instruction
-// fetch. The fix gives every trampoline its own page, so the check is simply:
-// no two trampolines may share one.
-//
-// Deliberately NOT a live-concurrency test. The obvious version — hammer one
-// hook from threads while installing more — cannot be written inside a single
-// binary, because hk_write patches a target by flipping its page to
-// read-write, which drops EXECUTE for the duration. Any code sharing a page
-// with a patch target therefore faults if it runs during the install, patched
-// or not. That is the documented load-time rule, not the bug under test, and
-// it fires first: the hammer dies inside its own replacement function merely
-// for sharing a page with the targets being installed. Separating them needs
-// layout control that neither __attribute__((aligned(16384))) nor a >16KB pad
-// function delivers — the alignment gets the binary SIGKILLed by AMFI (a
-// __text alignment of 2^14 pushes the section off the start of __TEXT, and it
-// dies before main with no crash report), and the linker hoists the pad to
-// the front of __text regardless of source order. A second dylib would work;
-// it is not worth it, because the property that makes the crash impossible is
-// exactly what the page check below asserts, deterministically and with no
-// timing dependence.
+// Every trampoline gets its own page: patching a page clears execute
+// permission for the whole page and faults threads running code on it.
+// The check is sequential because patching one target page faults any code
+// sharing that page.
 #define STRESS_TARGETS(X) \
     X(0)  X(1)  X(2)  X(3)  X(4)  X(5)  X(6)  X(7) \
     X(8)  X(9)  X(10) X(11) X(12) X(13) X(14) X(15)
@@ -72,8 +52,6 @@ static const struct { void *target; void *replacement; } stressPairs[] = {
     STRESS_TARGETS(STRESS_ENTRY)
 };
 
-// Typed handles for verification, so the check calls through a real function
-// pointer rather than round-tripping one through void *.
 #define STRESS_CALLABLE(n) stressTarget##n,
 
 static int (*const stressCallable[])(int) = { STRESS_TARGETS(STRESS_CALLABLE) };
@@ -83,8 +61,6 @@ static int stressWant(int n) {
     return 5 * n + 6 + 1000;
 }
 
-// No two trampolines on one page. Under the old shared arena all 16 landed on
-// the same page and this returned NO.
 static BOOL stressDistinctPages(int installed) {
     for(int i = 0; i < installed; i++) {
         if(!stressOriginal[i]) {
@@ -102,9 +78,8 @@ static BOOL stressDistinctPages(int installed) {
     return YES;
 }
 
-// Automatic routing may select an installed provider, whose trampolines live
-// in that provider's arena. These checks are about HookKit's own relocating
-// allocator, so pin the HookKit group explicitly.
+// Pin the HookKit group: automatic routing may pick an installed provider
+// whose trampolines live in its own arena.
 static HKSubstitutor *nativeSubstitutor(void) {
     HKSubstitutor *substitutor = [HKSubstitutor new];
     hookkit_lib_t mask = [HKSubstitutor getAvailableSubstitutorTypes];
@@ -192,16 +167,11 @@ int main(void) {
             messageOK ? "PASS" : "FAIL", status, messageOriginal, (long)messageValue);
         failures += !messageOK;
 
-        // Entry patch shape: with a trampoline page placed within +/-128MB of
-        // the target, the entry is a single B (0b000101 in the top 6 bits),
-        // which is one aligned store and so atomic against a thread entering
-        // the function mid-install. A 16-byte LDR/BR sequence here means the
-        // near-page search fell back — correct, but torn-visible, so it is
-        // reported rather than counted as a failure.
         uint32_t entry = 0;
         memcpy(&entry, (const void *)nativeTarget, sizeof(entry));
-        printf("Entry patch: %s insn=0x%08x\n",
-            (entry & 0xFC000000u) == 0x14000000u ? "atomic B" : "16-byte fallback", entry);
+        BOOL entryOK = (entry & 0xFC000000u) == 0x14000000u;  // B
+        printf("Entry patch: %s insn=0x%08x\n", entryOK ? "PASS" : "FAIL", entry);
+        failures += !entryOK;
 
         HKSubstitutor *stress = nativeSubstitutor();
         int installed = 0;
@@ -218,9 +188,7 @@ int main(void) {
             installed++;
         }
 
-        // Each hook must work, and each must still work after the ones that
-        // followed it were installed — the sequential half of what the old
-        // shared arena broke.
+        // Each hook must still work after later hooks are installed.
         for(int i = 0; stressOK && i < installed; i++) {
             if(stressCallable[i](4) != stressWant(i) || stressHits[i] != 1) {
                 printf("Multi-hook: hook %d wrong (got %d want %d hits %d)\n",
@@ -239,14 +207,10 @@ int main(void) {
             pagesOK ? "all on distinct pages" : "SHARING pages — the old arena is back");
         failures += !pagesOK;
 
-        // Fail-soft on dyld-cache trap stubs + fast NULL-image lookup. The
-        // dyld shared cache stubs dyld's private APIs (dyld_image_get_installname
-        // and friends) with an entry instruction that raises SIGTRAP, so
-        // hooking one must return HK_ERR instead of crashing, and resolving
-        // it must not walk every loaded image (the old per-image scan took
-        // seconds per symbol). Both are version-dependent: on an iOS without
-        // the stub the symbol may not resolve at all, in which case the
-        // checks are skipped, not failed.
+        // The dyld shared cache stubs private APIs (dyld_image_get_installname
+        // and friends) with an instruction that raises SIGTRAP, so hooking one
+        // must return HK_ERR instead of crashing. Both are version-dependent:
+        // skip the checks when the symbol does not resolve.
         HKSubstitutor *dyld = [HKSubstitutor defaultSubstitutor];
         uint64_t lookupStart = mach_absolute_time();
         void *dyldSym = [dyld findSymbolInImage:NULL symbolName:@"dyld_image_get_installname"];
@@ -255,21 +219,11 @@ int main(void) {
             dyldSym ? "resolved" : "unresolved (skipping)", dyldSym, lookupNanos / 1000000.0);
 
         if(dyldSym) {
-            // The fast path must be fast: dlsym (exported) or the cache table
-            // scan (private) is milliseconds, not the old seconds-per-symbol
-            // per-image walk. 1s is a generous ceiling that still catches the
-            // walk regressing.
             BOOL lookupOK = lookupNanos < 1000000000ull;
             printf("Dyld lookup speed: %s\n", lookupOK ? "PASS" : "FAIL");
             failures += !lookupOK;
 
-            // hookFunction: on a trap stub must fail-soft (HK_ERR), never
-            // SIGTRAP. The guard reads the entry instruction before any
-            // backend is dispatched, so this call must simply return.
-            // Version-agnostic: on an iOS where the symbol is REAL code (not
-            // a stub), HK_OK is the correct outcome — only a trap entry is
-            // required to fail. Decode the entry ourselves so the assertion
-            // matches the actual target shape on this iOS.
+            // A trap entry must fail soft with HK_ERR; real code may succeed.
             void *stubOriginal = NULL;
             status = [dyld hookFunction:dyldSym
                 withReplacement:(void *)dyldStubReplacement

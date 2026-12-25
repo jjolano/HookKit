@@ -28,10 +28,8 @@ __attribute__((noinline)) static int substrate_alias_replacement(int value) {
     return value + 90;
 }
 
-static int fail(const char *stage) {
-    fprintf(stderr, "HookKit provider alias: FAIL: %s\n", stage);
-    return 1;
-}
+#include "device_test_support.h"
+#define fail(stage) device_test_fail("HookKit provider alias", (stage))
 
 int main(void) {
     void *handle = dlopen("/var/jb/usr/lib/libellekit.dylib", RTLD_LAZY | RTLD_LOCAL);

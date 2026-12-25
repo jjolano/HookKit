@@ -29,25 +29,13 @@ done
 [[ "$DOBBY_SOURCE_URL" == "https://codeload.github.com/jmpews/Dobby/tar.gz/$DOBBY_COMMIT" ]] ||
     die "unexpected DOBBY_SOURCE_URL"
 
-find_tool() {
-    local name candidate dir
-    for name in "$@"; do
-        for dir in "${THEOS:-/nonexistent}"/toolchain/*/bin \
-                   "${THEOS:-/nonexistent}"/toolchain/*/*/bin \
-                   "${THEOS:-/nonexistent}"/toolchain/*/*/*/bin; do
-            [[ -x "$dir/$name" ]] && { echo "$dir/$name"; return; }
-        done
-        candidate="$(command -v "$name" 2>/dev/null || true)"
-        [[ -n "$candidate" && -x "$candidate" ]] && { echo "$candidate"; return; }
-    done
-    return 1
-}
+. "$ROOT/tools/release/tools.sh"
 
-SHA256="$(find_tool shasum sha256sum)" || die "shasum or sha256sum is required"
-LIPO="$(find_tool lipo llvm-lipo)" || die "lipo is required"
-AR="$(find_tool ar llvm-ar)" || die "a Mach-O-aware ar is required"
-NM="$(find_tool nm llvm-nm)" || die "a Mach-O-aware nm is required"
-VTOOL="$(find_tool vtool)" || die "vtool is required"
+SHA256="$(find_tool 'theos path' shasum sha256sum)" || die "shasum or sha256sum is required"
+LIPO="$(find_tool 'theos path' lipo llvm-lipo)" || die "lipo is required"
+AR="$(find_tool 'theos path' ar llvm-ar)" || die "a Mach-O-aware ar is required"
+NM="$(find_tool 'theos path' nm llvm-nm)" || die "a Mach-O-aware nm is required"
+VTOOL="$(find_tool 'theos path' vtool)" || die "vtool is required"
 
 sha256() {
     case "$(basename "$SHA256")" in
@@ -88,7 +76,7 @@ check_shape() {
     [[ "$subtype" == 80 ]] || die "arm64e archive does not use the arm64e ABI"
     exports="$("$NM" -gU -arch arm64 "$archive" | awk '{print $NF}')"
     for symbol in _DobbyHook _DobbyDestroy _DobbyCodePatch _DobbyInstrument _DobbySymbolResolver; do
-        echo "$exports" | grep -Fxq "$symbol" ||
+        grep -Fxq "$symbol" <<< "$exports" ||
             die "$archive is missing $symbol"
     done
 }

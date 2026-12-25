@@ -1,239 +1,229 @@
-// Milestone 5 conformance harness: runs every resolver over a REAL Mach-O
-// image and reports what it found.
-//
-// Why this exists. Every parser in src/resolvers/ is verified against
-// synthetic fixtures written by the same person who wrote the parser. That
-// catches logic errors -- it has caught several -- but it cannot tell you
-// whether a binary Apple actually ships parses correctly, because the fixture
-// and the parser share every assumption. This tool closes that gap by running
-// the parsers over binaries pulled off a real device, so the input is one
-// nobody here constructed.
-//
-// It is a TOOL, not a test: the specimens are third-party binaries and are not
-// committed. Run it against images pulled from a device (see
-// docs/3.0/IMPLEMENTATION_STATUS.md for how the run was done and what it
-// found). Cross-check its output against nm/otool for independent ground truth.
+// Run the resolvers over a real Mach-O image as a file and as dyld maps it,
+// and cross-check the output against nm and otool.
 //
 //   make conformance IMAGE=/path/to/libfoo.dylib SYMBOLS="malloc free"
 //
-// Obtaining a specimen (the run recorded in IMPLEMENTATION_STATUS.md used a
-// jailbroken physical arm64 test device, read-only -- nothing was installed or
-// changed on it). Shared-cache dylibs are NOT files on disk and cannot be
-// pulled this way; use bootstrap libraries, app binaries, or an installed
-// framework:
-//
-//   scp <ssh-config-alias>:/var/jb/usr/lib/liblz4.1.dylib .
-//
-// Pick specimens that differ: a dylib, a PIE executable, and a fat framework
-// exercise different paths. For the [loaded] mode to prove anything the image
-// must have a segment whose VM offset differs from its file offset -- the tool
-// reports how many do, and a run where none diverge tests nothing extra.
+// Use a bootstrap library, app binary or installed framework; shared-cache
+// dylibs are not files on disk. CI greps this output.
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #include "../../src/resolvers/HKChainedFixups.h"
 #include "../../src/resolvers/HKImportSlots.h"
-#include "../../src/resolvers/HKMachO.h"
 #include "../../src/resolvers/HKSymbolResolve.h"
 
-// The library selects a slice from a thin, FAT32, or FAT64 file; this tool
-// only chooses the arm64 slice when the input is universal.
-static bool select_slice(const uint8_t *buf, size_t size, size_t *out_off,
-                         size_t *out_size, const char **out_note) {
-    *out_off = 0;
-    *out_size = size;
-    *out_note = "thin";
+#define CPU_ARM64 0x0100000Cu
+#define MAX_SEGMENTS 64u
 
-    hk_macho_header_t header;
-    if (hk_macho_read_header(buf, size, &header) == HK_MACHO_OK) {
-        return true;
-    }
+typedef struct {
+    hk_macho_segment_t items[MAX_SEGMENTS];
+    uint32_t count;
+} segments_t;
 
-    const void *slice = NULL;
-    size_t slice_size = 0;
-    if (hk_macho_select_slice(buf, size, 0x0100000Cu, 0, &slice,
-                              &slice_size) != HK_MACHO_OK &&
-        hk_macho_select_slice(buf, size, 0x0100000Cu, 2, &slice,
-                              &slice_size) != HK_MACHO_OK) {
+static bool collect_segment(void *ctx, uint32_t index,
+                            const hk_macho_segment_t *segment) {
+    segments_t *segments = ctx;
+    if (index >= MAX_SEGMENTS) {
         return false;
     }
-    *out_off = (size_t)((const uint8_t *)slice - buf);
-    *out_size = slice_size;
-    *out_note = "fat: selected arm64 slice";
+    segments->items[index] = *segment;
+    segments->count = index + 1;
     return true;
 }
 
-static int count_sections(const void *img, size_t size);
-static bool count_section_cb(void *ctx, uint8_t n_sect, const hk_macho_section_t *s) {
-    (void)n_sect; (void)s;
+static bool count_section(void *ctx, uint8_t n_sect,
+                          const hk_macho_section_t *section) {
+    (void)n_sect;
+    (void)section;
     (*(int *)ctx)++;
-    return true;
-}
-static int count_sections(const void *img, size_t size) {
-    int n = 0;
-    hk_macho_iterate_sections(img, size, count_section_cb, &n);
-    return n;
-}
-
-typedef struct { int count; char first[128]; } slot_tally_t;
-static bool slot_cb(void *ctx, const hk_import_slot_t *slot) {
-    slot_tally_t *t = (slot_tally_t *)ctx;
-    if (t->count == 0) {
-        snprintf(t->first, sizeof(t->first), "%s @ 0x%llx (%s)",
-                 slot->symbol_name, (unsigned long long)slot->slot_vmaddr,
-                 slot->is_lazy ? "lazy" : "non-lazy");
-    }
-    t->count++;
-    return true;
-}
-
-typedef struct { int count; uint32_t first_ordinal; uint64_t first_off; } bind_tally_t;
-static bool bind_cb(void *ctx, const hk_chained_bind_t *b) {
-    bind_tally_t *t = (bind_tally_t *)ctx;
-    if (t->count == 0) {
-        t->first_ordinal = b->import_ordinal;
-        t->first_off = b->slot_image_offset;
-    }
-    t->count++;
-    return true;
-}
-
-
-// ---- loaded-layout mode -------------------------------------------------
-//
-// The file-layout run leaves one thing unproven: chain traversal and the
-// __LINKEDIT translations were only ever exercised on file offsets, and they
-// happened to work because most binaries' VM and file offsets coincide for
-// the segments that matter. That is common, not guaranteed. This mode places
-// each segment at its vmaddr the way dyld would, then runs the LOADED code
-// paths -- so the two layouts are genuinely different and must still agree.
-
-typedef struct { uint64_t base_vmaddr; uint64_t max_end; bool found_text; } span_ctx_t;
-
-static bool span_cb(void *ctx, uint32_t i, const hk_macho_segment_t *s) {
-    (void)i;
-    span_ctx_t *sp = (span_ctx_t *)ctx;
-    if (s->filesize == 0) {
-        return true;  // __PAGEZERO and friends contribute no content
-    }
-    if (s->fileoff == 0 && !sp->found_text) {
-        sp->base_vmaddr = s->vmaddr;  // the segment holding the mach header
-        sp->found_text = true;
-    }
-    uint64_t end = s->vmaddr + s->vmsize;
-    if (end > sp->max_end) { sp->max_end = end; }
     return true;
 }
 
 typedef struct {
-    const uint8_t *file; size_t file_size;
-    uint8_t *mapped; uint64_t span; uint64_t base;
-    int placed;
-} map_ctx_t;
+    uintptr_t slide;
+    int count;
+    char first[128];
+} slot_tally_t;
 
-static bool map_cb(void *ctx, uint32_t i, const hk_macho_segment_t *s) {
-    (void)i;
-    map_ctx_t *m = (map_ctx_t *)ctx;
-    if (s->filesize == 0 || s->vmaddr < m->base) { return true; }
-    uint64_t off = s->vmaddr - m->base;
-    if (off + s->filesize > m->span) { return true; }
-    if (s->fileoff + s->filesize > (uint64_t)m->file_size) { return true; }
-    memcpy(m->mapped + off, m->file + s->fileoff, (size_t)s->filesize);
-    m->placed++;
-    return true;
-}
-
-typedef struct { uint64_t base; int diverging; int total; } divergence_ctx_t;
-static bool divergence_cb(void *ctx, uint32_t i, const hk_macho_segment_t *s) {
-    (void)i;
-    divergence_ctx_t *d = (divergence_ctx_t *)ctx;
-    if (s->filesize == 0 || s->vmaddr < d->base) { return true; }
-    d->total++;
-    if ((s->vmaddr - d->base) != s->fileoff) {
-        d->diverging++;
-        printf("     seg %-12s vm_off=0x%-8llx fileoff=0x%-8llx  DIFFER\n",
-               s->segname, (unsigned long long)(s->vmaddr - d->base),
-               (unsigned long long)s->fileoff);
+static bool count_slot(void *ctx, const hk_import_slot_t *slot) {
+    slot_tally_t *tally = ctx;
+    if (tally->count++ == 0) {
+        snprintf(tally->first, sizeof(tally->first), "%s @ 0x%llx (%s)",
+                 slot->symbol_name,
+                 (unsigned long long)(slot->address - tally->slide), slot->sectname);
     }
     return true;
 }
 
-static void run_loaded(const uint8_t *img, size_t size, int argc, char **argv) {
-    span_ctx_t sp = {0, 0, false};
-    if (hk_macho_iterate_segments(img, size, span_cb, &sp) != HK_MACHO_OK || !sp.found_text) {
-        printf("   [loaded] could not determine VM span\n");
-        return;
+typedef struct {
+    int count;
+    uint32_t first_import;
+    uint64_t first_offset;
+} bind_tally_t;
+
+static bool count_bind(void *ctx, const hk_chained_bind_t *bind) {
+    bind_tally_t *tally = ctx;
+    if (tally->count++ == 0) {
+        tally->first_import = bind->import_index;
+        tally->first_offset = bind->image_offset;
     }
-    uint64_t span = sp.max_end - sp.base_vmaddr;
-    if (span == 0 || span > (64u << 20)) {
-        printf("   [loaded] implausible span 0x%llx\n", (unsigned long long)span);
-        return;
+    return true;
+}
+
+// The chains exist only in the file: dyld overwrites them while loading.
+static void report_binds(const hk_macho_image_t *image, const segments_t *segments,
+                         const hk_chained_fixups_t *fixups) {
+    const uint64_t text_vmaddr = (uintptr_t)image->base - image->slide;
+    hk_chained_segment_t chained[MAX_SEGMENTS] = {0};
+    for (uint32_t i = 0; i < segments->count; i++) {
+        const hk_macho_segment_t *s = &segments->items[i];
+        if (strcmp(s->segname, "__PAGEZERO") != 0) {
+            chained[i] = (hk_chained_segment_t){
+                .image_offset = s->vmaddr - text_vmaddr,
+                .file_offset = s->fileoff,
+                .file_size = s->filesize,
+            };
+        }
     }
-    size_t alloc = (size_t)((span + 0x3fff) & ~(uint64_t)0x3fff);
-    uint8_t *mapped = (uint8_t *)aligned_alloc(0x4000, alloc);
-    if (!mapped) { printf("   [loaded] out of memory\n"); return; }
-    memset(mapped, 0, alloc);
+    bind_tally_t binds = {0};
+    const hk_chained_status_t status = hk_chained_fixups_iterate_binds(
+        fixups, image->base, image->size, chained, segments->count, count_bind, &binds);
+    printf("     binds:           status=%d n=%d (first import=%u @0x%llx)\n",
+           status, binds.count, binds.first_import,
+           (unsigned long long)binds.first_offset);
+}
 
-    map_ctx_t m = { img, size, mapped, span, sp.base_vmaddr, 0 };
-    hk_macho_iterate_segments(img, size, map_cb, &m);
-    // Does the mapped layout actually DIFFER from the file layout? If every
-    // segment lands at the same offset either way, this mode re-tests the file
-    // path under another name and proves nothing. Report it rather than assume.
-    { divergence_ctx_t d = {sp.base_vmaddr, 0, 0};
-      hk_macho_iterate_segments(img, size, divergence_cb, &d);
-      printf("   [loaded] layout diverges from file in %d of %d segments\n",
-             d.diverging, d.total); }
-    uintptr_t slide = (uintptr_t)mapped - (uintptr_t)sp.base_vmaddr;
-    printf("   [loaded] base_vmaddr=0x%llx span=0x%llx segments placed=%d\n",
-           (unsigned long long)sp.base_vmaddr, (unsigned long long)span, m.placed);
+static void report(const hk_macho_image_t *image, bool loaded, int argc, char **argv) {
+    const char *tag = loaded ? "[loaded] " : "";
 
-    hk_symbol_table_view_t lv;
-    hk_macho_status_t ls = hk_macho_symtab_view_for_loaded_image(mapped, alloc, slide, &lv);
-    printf("   [loaded] symtab:   status=%d nsyms=%u strsize=%zu\n",
-           ls, lv.nlist_count, lv.strings_size);
+    segments_t segments = {0};
+    hk_macho_status_t status =
+        hk_macho_iterate_segments(image, collect_segment, &segments);
+    printf("   %ssegments:   status=%d n=%u\n", tag, status, segments.count);
+    int sections = 0;
+    status = hk_macho_iterate_sections(image, count_section, &sections);
+    printf("   %ssections:   status=%d n=%d\n", tag, status, sections);
 
-    const void *ltrie = NULL; size_t ltrie_size = 0;
-    printf("   [loaded] trie:     status=%d size=%zu\n",
-           hk_macho_export_trie_for_loaded_image(mapped, alloc, slide, &ltrie, &ltrie_size),
-           ltrie_size);
+    hk_symbol_table_view_t table = {0};
+    status = hk_macho_symbol_table(image, &table);
+    printf("   %ssymtab:     status=%d nsyms=%u strsize=%zu\n", tag, status,
+           table.nlist_count, table.strings_size);
+    const uint8_t *trie = NULL;
+    size_t trie_size = 0;
+    status = hk_macho_export_trie(image, &trie, &trie_size);
+    printf("   %strie:       status=%d size=%zu\n", tag, status, trie_size);
 
-    hk_import_tables_t lt;
-    hk_import_status_t lis = hk_import_tables_from_loaded_image(mapped, alloc, slide, &lt);
-    slot_tally_t lslots = {0, ""};
-    if (lis == HK_IMPORT_OK && lt.indirect_symbols) {
-        hk_import_slots_iterate(mapped, alloc, &lt, slot_cb, &lslots);
-    }
-    printf("   [loaded] slots:    status=%d n=%d  %s\n", lis, lslots.count, lslots.first);
+    slot_tally_t slots = { .slide = image->slide };
+    status = hk_import_slots_iterate(image, count_slot, &slots);
+    printf("   %sslots:      status=%d n=%d  %s\n", tag, status, slots.count, slots.first);
 
-    const void *cblob = NULL; size_t cblob_size = 0;
-    if (hk_macho_chained_fixups_for_loaded_image(mapped, alloc, slide, &cblob, &cblob_size)
-        == HK_MACHO_OK) {
-        hk_chained_fixups_t cf;
-        if (hk_chained_fixups_parse(cblob, cblob_size, &cf) == HK_CHAINED_OK) {
-            bind_tally_t b = {0, 0, 0};
-            hk_chained_status_t bs =
-                hk_chained_fixups_iterate_binds(&cf, mapped, alloc, bind_cb, &b);
-            printf("   [loaded] binds:    status=%d n=%d (first ord=%u @0x%llx)\n",
-                   bs, b.count, b.first_ordinal, (unsigned long long)b.first_off);
+    const uint8_t *blob = NULL;
+    size_t blob_size = 0;
+    status = hk_macho_chained_fixups(image, &blob, &blob_size);
+    printf("   %schained fixups: status=%d size=%zu\n", tag, status, blob_size);
+    if (status == HK_MACHO_OK) {
+        hk_chained_fixups_t fixups = {0};
+        const hk_chained_status_t parsed =
+            hk_chained_fixups_parse(blob, blob_size, &fixups);
+        printf("   %s  parse:    status=%d imports=%u fmt=%u\n", tag, parsed,
+               fixups.imports_count, fixups.imports_format);
+        for (uint32_t i = 0; i < fixups.imports_count && i < 3; i++) {
+            hk_chained_import_t import;
+            if (hk_chained_import_at(&fixups, i, &import) == HK_CHAINED_OK) {
+                printf("   %s  import[%u]: %s weak=%d\n", tag, i, import.symbol_name,
+                       import.weak_import);
+            }
+        }
+        if (parsed == HK_CHAINED_OK && !loaded) {
+            report_binds(image, &segments, &fixups);
         }
     }
 
-    hk_symbol_sources_t lsrc;
-    if (hk_symbol_sources_from_loaded_image(mapped, alloc, slide, &lsrc) == HK_RESOLVE_OK) {
-        for (int i = 2; i < argc; i++) {
-            hk_symbol_resolution_t r;
-            hk_resolve_status_t st = hk_resolve_symbol(&lsrc, argv[i], HK_SYMBOL_NAME_C,
-                                                       HK_SYMBOL_VISIBILITY_ANY, &r);
-            // raw_value is the UNSLID value, so it must equal the file-layout
-            // answer exactly even though the two layouts differ.
-            printf("   [loaded] resolve %-20s status=%d src=%d raw=0x%llx\n",
-                   argv[i], st, r.source, (unsigned long long)r.raw_value);
+    hk_symbol_sources_t sources;
+    const hk_resolve_status_t found = hk_symbol_sources(image, &sources);
+    printf("   %ssources:    status=%d\n", tag, found);
+    for (int i = 2; i < argc; i++) {
+        hk_symbol_resolution_t r;
+        const hk_resolve_status_t resolved = hk_resolve_symbol(
+            &sources, argv[i], HK_SYMBOL_NAME_C, HK_SYMBOL_VISIBILITY_ANY, &r);
+        // Unslid, so that the two layouts must print the same value.
+        const bool absolute = (r.export_flags & HK_EXPORT_FLAGS_KIND_MASK) ==
+                              HK_EXPORT_FLAGS_KIND_ABSOLUTE;
+        const uintptr_t raw =
+            resolved != HK_RESOLVE_OK ? 0 : r.address - (absolute ? 0 : image->slide);
+        printf("%sresolve %-24s status=%d src=%d raw=0x%llx\n",
+               loaded ? "   [loaded] " : "     ", argv[i], resolved, r.source,
+               (unsigned long long)raw);
+    }
+}
+
+// Places each segment at its vmaddr, so that the two layouts differ wherever
+// the file's offsets and addresses do.
+static void report_loaded(const hk_macho_image_t *file, int argc, char **argv) {
+    hk_macho_loaded_image_t extent;
+    segments_t segments = {0};
+    if (hk_macho_describe_loaded_image(file->base, 0, &extent) != HK_MACHO_OK ||
+        hk_macho_iterate_segments(file, collect_segment, &segments) != HK_MACHO_OK ||
+        !extent.mapped || extent.end - extent.start > (64u << 20)) {
+        printf("   [loaded] no plausible VM span\n");
+        return;
+    }
+    const size_t span = extent.end - extent.start;
+    const size_t text = (uintptr_t)file->base - file->slide - extent.start;
+    uint8_t *mapped = aligned_alloc(0x4000, (span + 0x3fff) & ~(size_t)0x3fff);
+    if (!mapped || text >= span) {
+        printf("   [loaded] cannot map\n");
+        free(mapped);
+        return;
+    }
+    memset(mapped, 0, span);
+
+    int total = 0, diverging = 0;
+    for (uint32_t i = 0; i < segments.count; i++) {
+        const hk_macho_segment_t *s = &segments.items[i];
+        const uint64_t at = s->vmaddr - extent.start;
+        if (s->filesize == 0 || s->vmaddr < extent.start || at > span ||
+            s->filesize > span - at || s->fileoff > file->size ||
+            s->filesize > file->size - s->fileoff) {
+            continue;
         }
+        memcpy(mapped + at, file->base + s->fileoff, (size_t)s->filesize);
+        total++;
+        diverging += at != s->fileoff;
+    }
+    // With no divergence this pass repeats the file one and proves nothing.
+    printf("   [loaded] layout diverges from file in %d of %d segments\n",
+           diverging, total);
+
+    hk_macho_image_t image;
+    const hk_macho_status_t status = hk_macho_open_loaded(
+        mapped + text, (uintptr_t)mapped - extent.start, &image);
+    printf("   [loaded] header:     status=%d\n", status);
+    if (status == HK_MACHO_OK) {
+        report(&image, true, argc, argv);
     }
     free(mapped);
+}
+
+static uint8_t *read_file(const char *path, size_t *out_size) {
+    FILE *f = fopen(path, "rb");
+    uint8_t *bytes = NULL;
+    long size = -1;
+    if (f && fseek(f, 0, SEEK_END) == 0 && (size = ftell(f)) > 0) {
+        rewind(f);
+        bytes = malloc((size_t)size);
+        if (bytes && fread(bytes, 1, (size_t)size, f) != (size_t)size) {
+            free(bytes);
+            bytes = NULL;
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    *out_size = bytes ? (size_t)size : 0;
+    return bytes;
 }
 
 int main(int argc, char **argv) {
@@ -241,103 +231,34 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s <mach-o image> [symbol...]\n", argv[0]);
         return 2;
     }
-    FILE *f = fopen(argv[1], "rb");
-    if (!f) { perror("open"); return 2; }
-    struct stat st;
-    if (stat(argv[1], &st) != 0) { perror("stat"); fclose(f); return 2; }
-    size_t file_size = (size_t)st.st_size;
-    uint8_t *file_buf = (uint8_t *)malloc(file_size);
-    if (!file_buf || fread(file_buf, 1, file_size, f) != file_size) {
-        fprintf(stderr, "read failed\n"); fclose(f); free(file_buf); return 2;
+    size_t size;
+    uint8_t *bytes = read_file(argv[1], &size);
+    if (!bytes) {
+        fprintf(stderr, "cannot read %s\n", argv[1]);
+        return 2;
     }
-    fclose(f);
 
-    size_t off = 0, size = 0;
-    const char *note = "";
-    if (!select_slice(file_buf, file_size, &off, &size, &note)) {
-        fprintf(stderr, "no arm64 slice\n"); free(file_buf); return 1;
-    }
-    const uint8_t *img = file_buf + off;
-    printf("== %s\n   %zu bytes, %s\n", argv[1], file_size, note);
-
-    hk_macho_header_t hdr;
-    hk_macho_status_t ms = hk_macho_read_header(img, size, &hdr);
-    printf("   header:            status=%d filetype=%u ncmds=%u sizeofcmds=%u\n",
-           ms, hdr.filetype, hdr.ncmds, hdr.sizeofcmds);
-    if (ms != HK_MACHO_OK) { free(file_buf); return 1; }
-
-    hk_macho_segment_t seg;
-    printf("   __TEXT:            status=%d\n",
-           hk_macho_find_segment(img, size, "__TEXT", &seg));
-    ms = hk_macho_find_segment(img, size, "__LINKEDIT", &seg);
-    printf("   __LINKEDIT:        status=%d fileoff=0x%llx filesize=0x%llx\n",
-           ms, (unsigned long long)seg.fileoff, (unsigned long long)seg.filesize);
-    printf("   sections:          %d\n", count_sections(img, size));
-
-    hk_symbol_table_view_t sym;
-    ms = hk_macho_find_symtab_view(img, size, &sym);
-    printf("   LC_SYMTAB:         status=%d nsyms=%u strsize=%zu\n",
-           ms, sym.nlist_count, sym.strings_size);
-
-    size_t t_off = 0, t_size = 0;
-    ms = hk_macho_find_export_trie(img, size, &t_off, &t_size);
-    printf("   export trie:       status=%d size=%zu\n", ms, t_size);
-
-    // Import slots via the older LC_DYSYMTAB mechanism.
-    hk_import_tables_t tables;
-    hk_import_status_t is = hk_import_tables_from_file_image(img, size, &tables);
-    slot_tally_t slots = {0, ""};
-    hk_import_status_t iter = HK_IMPORT_OK;
-    if (is == HK_IMPORT_OK && tables.indirect_symbols) {
-        iter = hk_import_slots_iterate(img, size, &tables, slot_cb, &slots);
-    }
-    printf("   indirect symbols:  status=%d n=%u  slots: status=%d n=%d\n",
-           is, tables.indirect_count, iter, slots.count);
-    if (slots.count) printf("     first slot:      %s\n", slots.first);
-
-    // Chained fixups: the modern mechanism.
-    size_t c_off = 0, c_size = 0;
-    ms = hk_macho_find_chained_fixups(img, size, &c_off, &c_size);
-    printf("   chained fixups:    status=%d size=%zu\n", ms, c_size);
-    if (ms == HK_MACHO_OK) {
-        hk_chained_fixups_t cf;
-        hk_chained_status_t cs = hk_chained_fixups_parse(img + c_off, c_size, &cf);
-        printf("     parse:           status=%d imports=%u fmt=%u syms_fmt=%u\n",
-               cs, cf.imports_count, cf.imports_format, cf.symbols_format);
-        if (cs == HK_CHAINED_OK) {
-            for (uint32_t i = 0; i < cf.imports_count && i < 3; i++) {
-                hk_chained_import_t im;
-                if (hk_chained_import_at(&cf, i, &im) == HK_CHAINED_OK) {
-                    printf("     import[%u]:       %-28s ord=%d weak=%d\n",
-                           i, im.symbol_name, im.lib_ordinal, im.weak_import);
-                }
-            }
-            // Traversal needs the LOADED layout; a file image's segment_offset
-            // is a VM offset, so this is expected to be inconsistent here and
-            // is reported rather than hidden.
-            bind_tally_t binds = {0, 0, 0};
-            hk_chained_status_t bs =
-                hk_chained_fixups_iterate_binds(&cf, img, size, bind_cb, &binds);
-            printf("     binds (file lay): status=%d n=%d\n", bs, binds.count);
+    hk_macho_image_t image;
+    hk_macho_status_t status = hk_macho_open_file(bytes, size, &image);
+    const bool universal = status == HK_MACHO_FAT_UNSUPPORTED;
+    if (universal) {
+        status = hk_macho_open_slice(bytes, size, CPU_ARM64, 0, &image);
+        if (status == HK_MACHO_NOT_FOUND) {
+            status = hk_macho_open_slice(bytes, size, CPU_ARM64, 2, &image);  // arm64e
         }
     }
-
-    // Symbol resolution over whichever sources this image actually has.
-    hk_symbol_sources_t sources;
-    hk_resolve_status_t rs = hk_symbol_sources_from_file_image(img, size, &sources);
-    printf("   sources:           status=%d symtab=%s trie=%s\n", rs,
-           sources.symbol_table.nlist ? "yes" : "no",
-           sources.export_trie ? "yes" : "no");
-    for (int i = 2; i < argc; i++) {
-        hk_symbol_resolution_t r;
-        hk_resolve_status_t st = hk_resolve_symbol(&sources, argv[i], HK_SYMBOL_NAME_C,
-                                                   HK_SYMBOL_VISIBILITY_ANY, &r);
-        printf("     resolve %-24s status=%d src=%d raw=0x%llx\n",
-               argv[i], st, r.source, (unsigned long long)r.raw_value);
+    printf("== %s\n   %zu bytes, %s\n", argv[1], size,
+           universal ? "universal: arm64 slice" : "thin");
+    printf("   header:     status=%d", status);
+    if (status == HK_MACHO_OK) {
+        printf(" filetype=%u ncmds=%u sizeofcmds=%u\n", image.header.filetype,
+               image.header.ncmds, image.header.sizeofcmds);
+        report(&image, false, argc, argv);
+        report_loaded(&image, argc, argv);
+    } else {
+        printf("\n");
     }
 
-    run_loaded(img, size, argc, argv);
-
-    free(file_buf);
-    return 0;
+    free(bytes);
+    return status == HK_MACHO_OK ? 0 : 1;
 }

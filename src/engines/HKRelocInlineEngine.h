@@ -1,198 +1,114 @@
-// Native RELOCATING inline engine -- Milestone 8. Overwrites a function's
-// entry with a branch, and preserves the displaced prologue in a trampoline so
-// the original stays callable.
-//
-// Reach: HK_REACH_ENTRYPOINT, same as the terminal engine. The difference is
-// not reach, it is the original: terminal inline serves HK_ORIGINAL_NONE only,
-// this one serves HK_ORIGINAL_CALLABLE_CONTINUATION. That is the entire reason
-// to pay its costs.
-//
-// WHAT IT COSTS, stated against Milestone 7's list of what terminal inline
-// buys by refusing to do this:
-//   - the displaced instructions are relocated, so PC-relative forms must be
-//     rewritten and anything unrelocatable is fatal;
-//   - an executable page is allocated, so there is a resource to seal, leak,
-//     and account for;
-//   - the install is TWO writes, not one (seal the trampoline, then patch the
-//     entry), which is what makes the phase split below load-bearing.
-//
-// THE PHASE SPLIT, and why it differs from the terminal engine's:
-//   prepare  allocates and seals the trampoline. That is an executable
-//            allocation -- a non-target effect, which ARCHITECTURE.md
-//            invariant #2 permits at prepare (prepare is forbidden from
-//            mutating a TARGET, not from having declared effects). It is also
-//            what makes the original publishable before any replacement is
-//            reachable (invariant #5): the sealed trampoline IS the original,
-//            and it exists before anything branches anywhere.
-//   commit   revalidates the entry against what prepare read, then patches it.
-//            One aligned store where possible -- see the thunk below.
-//
-// A direct `B` to a reachable replacement uses one atomic aligned store. If
-// the replacement is too far, a nearby trampoline page can instead carry an
-// inbound thunk so the entry still uses one atomic store. Otherwise the entry
-// needs a 16-byte sequence, which a thread can enter halfway through. The plan
-// records which patch form was used.
-//
-// TWO DEVICE-ONLY SEAMS, and they are narrower than "the trampoline":
-//   hk_reloc_alloc_fn   obtain an executable page (vm_allocate on device)
-//   hk_reloc_seal_fn    R-W -> R-X once the page is built (vm_protect)
-// Everything else -- relocation, layout, thunk and jump-back emission,
-// preflight, revalidation -- is arithmetic over buffers and runs on the host.
-// The relocation core needed no adaptation at all: hk_arm64_relocate already
-// writes into a caller-provided buffer and resolves every rewrite to an
-// absolute address, so where the trampoline lands does not affect it.
-//
-// Two device-only facts about that page, recorded because a host cannot check
-// them and this engine's seam contract depends on them (see
-// src/native/hk_native.c, which learned them the hard way): each trampoline wants
-// its OWN page, because flipping a shared arena to R-W strips EXECUTE from
-// already-published trampolines and faults any thread running one; and a
-// permanently R-W-X page does not work on iOS -- vm_protect(RWX) returns
-// KERN_SUCCESS and the first instruction fetch then dies. The R-W -> R-X
-// transition is the one iOS honours, which is why sealing is its own seam
-// rather than a flag on the allocation.
+// Relocating inline engine: overwrites a function's entry with a branch and
+// keeps the displaced instructions callable in a trampoline.
 
 #ifndef HK_ENGINES_RELOC_INLINE_H
 #define HK_ENGINES_RELOC_INLINE_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-
-#include "../../include/HookKit/HookKitResults.h"
-#include "../core/HKArtifactLedger.h"
 #include "../native/hk_arm64.h"
+#include "HKEngineCommon.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-// Trampoline layout:
-//   [0 .. THUNK)  reserved for an inbound thunk when needed
-//   [THUNK .. )   body -- the relocated prologue followed by a jump back
+// The longest entry span a caller can have relocated, and the buffer that
+// holds its trampoline: a thunk, the relocated instructions, a jump back.
+#define HK_RELOC_MAX_PATCH HK_A64_MAX_BRANCH_BYTES
 #define HK_RELOC_THUNK_BYTES HK_A64_MAX_BRANCH_BYTES
-// Worst case: 4 relocated instructions at 24 bytes each, plus a 16-byte jump
-// back. The 4 is the most instructions an entry patch can displace.
-#define HK_RELOC_MAX_DISPLACED 4u
-#define HK_RELOC_BODY_BYTES (HK_RELOC_MAX_DISPLACED * HK_A64_MAX_RELOC_BYTES + \
+#define HK_RELOC_BODY_BYTES (HK_RELOC_MAX_PATCH / 4u * HK_A64_MAX_RELOC_BYTES + \
                              HK_A64_MAX_BRANCH_BYTES)
 #define HK_RELOC_PAGE_BYTES (HK_RELOC_THUNK_BYTES + HK_RELOC_BODY_BYTES)
 
-// The longest entry patch, same as the terminal engine's.
-#define HK_RELOC_MAX_PATCH HK_A64_MAX_BRANCH_BYTES
-
+// Reported to callers as error codes.
 typedef enum {
     HK_RELOC_OK = 0,
-    HK_RELOC_INVALID_ARGUMENT,
-    HK_RELOC_MISALIGNED,
-    // A displaced instruction ends the function. Unlike terminal inline, this
-    // is fatal wherever it appears in the window -- the relocated copy would
-    // return or branch away from the middle of the trampoline body.
-    HK_RELOC_TARGET_TOO_SHORT,
-    HK_RELOC_TRAP_STUB,
-    HK_RELOC_PRECONDITION_FAILED,
-    // A displaced instruction cannot be rewritten to run from a new address,
-    // or its branch target lands inside the bytes being overwritten.
-    HK_RELOC_UNRELOCATABLE,
-    // The page seam refused, or handed back something unusable.
-    HK_RELOC_NO_TRAMPOLINE,
+    HK_RELOC_INVALID_ARGUMENT = 1,
+    HK_RELOC_MISALIGNED = 2,
+    // A displaced instruction returns or branches away, so the relocated copy
+    // would never reach the jump back.
+    HK_RELOC_TARGET_TOO_SHORT = 3,
+    HK_RELOC_TRAP_STUB = 4,
+    HK_RELOC_PRECONDITION_FAILED = 5,
+    HK_RELOC_UNRELOCATABLE = 6,
+    HK_RELOC_NO_TRAMPOLINE = 7,
+    HK_RELOC_NON_ATOMIC = HK_ENGINE_DIAG_NON_ATOMIC_PATCH,
 } hk_reloc_status_t;
 
-// Obtain an executable page of `size` bytes. `near` is a placement HINT, not a
-// requirement -- landing within a B's reach of it lets the entry patch be a
-// single atomic store, and failing to is handled rather than fatal. Returns 0
-// on failure. On success, fill mapping kind/base/size with the actual backing
-// extent (reserved pool slot or anonymous allocation), not the buffer request.
-// The engine supplies identity and final R-X protection after successful seal.
-typedef uintptr_t (*hk_reloc_alloc_fn)(void *ctx, size_t size, uintptr_t near,
-                                      hk_artifact_mapping_t *mapping);
-// Transition the page from writable to executable. Returns false if refused.
-typedef bool (*hk_reloc_seal_fn)(void *ctx, uintptr_t page, size_t size);
-// Give a page back. Called ONLY for a page nothing can be executing: one whose
-// preparation failed after allocating, or whose entry patch never landed. A
-// page reached by a live entry patch is never passed here -- reclaiming that
-// would free code a thread may be inside. On device this is vm_deallocate.
-typedef void (*hk_reloc_free_fn)(void *ctx, uintptr_t page, size_t size);
-// Write the entry patch. NONE proves no write; COMPLETE includes protection
-// restoration. PARTIAL/UNKNOWN forbid reclaiming backing or retrying the hook.
-typedef hk_mutation_state_t (*hk_reloc_write_fn)(void *ctx, uintptr_t address,
-                                  const uint8_t *data, size_t size);
+// Where trampolines live. A trampoline is built while its page is writable and
+// only then made executable: iOS refuses to execute a page that is both.
+typedef struct {
+    // Writable memory for `size` bytes, preferably within a B's reach of
+    // `near`. Returns 0 on failure, else fills the mapping's kind, base and
+    // size with the whole backing extent.
+    uintptr_t (*alloc)(void *ctx, size_t size, uintptr_t near,
+                       hk_artifact_mapping_t *mapping);
+    bool (*seal)(void *ctx, uintptr_t page, size_t size);
+    // Only ever called for a page no entry patch can have reached.
+    void (*free_page)(void *ctx, uintptr_t page, size_t size);
+    void *ctx;
+} hk_reloc_pages_t;
 
 typedef struct {
-    uintptr_t address;
-    uintptr_t replacement;
-    uintptr_t trampoline;                  // the page, as handed back
-    size_t trampoline_size;
-    hk_artifact_mapping_t mapping;         // actual backing, distinct from buffer span
-    // What a caller invokes to reach the original: the body, not the page.
-    uintptr_t original_entry;
-    uint8_t original[HK_RELOC_MAX_PATCH];
-    uint8_t patch[HK_RELOC_MAX_PATCH];
-    size_t patch_size;
-    uint32_t displaced_count;
-    // True when the entry patch is a single 4-byte B, and so
-    // an atomic aligned store. False means a 16-byte sequence, which a thread
-    // can enter part-written -- surfaced rather than hidden.
-    bool atomic_entry_patch;
-    bool captured;
-    bool activated;                       // entry may have been published; never reclaim
+    uintptr_t target;
+    size_t span;
+    uint8_t displaced[HK_RELOC_MAX_PATCH];
+    uintptr_t page;            // starts with the thunk, when there is one
+    uintptr_t original_entry;  // unsigned; call it to run the original
+    hk_artifact_mapping_t mapping;
+} hk_reloc_continuation_t;
+
+// Relocates the first `span` bytes of `target` into a sealed trampoline without
+// touching the target. A non-zero `thunk_to` also puts a branch to it at the
+// start of the page. `expected` optionally pins the entry's bytes.
+hk_reloc_status_t hk_reloc_build_continuation(uintptr_t target, size_t span,
+                                              const uint8_t *expected,
+                                              size_t expected_size,
+                                              uintptr_t thunk_to,
+                                              const hk_reloc_pages_t *pages,
+                                              hk_reloc_continuation_t *out);
+void hk_reloc_free_continuation(const hk_reloc_continuation_t *continuation,
+                                const hk_reloc_pages_t *pages);
+hk_continuation_info_t hk_reloc_describe_continuation(
+    const hk_reloc_continuation_t *continuation);
+// `mechanism_id` is optional.
+void hk_reloc_record_continuation(hk_artifact_sink_t *sink,
+                                  const hk_reloc_continuation_t *continuation,
+                                  const char *mechanism_id);
+// The effect of the continuation's backing: a static slot or new executable memory.
+hk_effects_t hk_reloc_continuation_effect(const hk_reloc_continuation_t *continuation);
+
+typedef struct {
+    hk_reloc_continuation_t continuation;
+    void *replacement;
+    uint32_t patch;
+    bool activated;  // the entry may branch here, so the page is permanent
 } hk_reloc_plan_t;
 
-// Phase 1. Allocates and seals the trampoline, relocates the prologue into it,
-// and works out the entry patch. Does NOT touch the target.
-// `free_page` may be NULL, but then a preparation that fails after the page is
-// allocated LEAKS it -- which is what ASan caught when this parameter did not
-// exist. Supply it.
-hk_reloc_status_t hk_reloc_prepare(uintptr_t target, uintptr_t replacement,
-                                   const uint8_t *expected_initial_bytes,
-                                   size_t expected_size,
-                                   hk_reloc_alloc_fn alloc, hk_reloc_seal_fn seal,
-                                   hk_reloc_free_fn free_page, void *seam_ctx,
+// `replacement` may be signed. The entry branches to it directly when it is
+// within a B's reach, else through the trampoline page's thunk.
+hk_reloc_status_t hk_reloc_prepare(uintptr_t target, void *replacement,
+                                   const uint8_t *expected, size_t expected_size,
+                                   const hk_reloc_pages_t *pages,
                                    hk_reloc_plan_t *out_plan);
 
-// Build only the callable continuation, relocating exactly
-// `overwrite_size` bytes. The caller owns target activation and promises its
-// patch cannot extend beyond that audited span. This is the provider-hybrid
-// path: HookKit preserves the prologue; the provider performs the write.
-hk_reloc_status_t hk_reloc_prepare_continuation(
-    uintptr_t target, size_t overwrite_size,
-    const uint8_t *expected_initial_bytes, size_t expected_size,
-    hk_reloc_alloc_fn alloc, hk_reloc_seal_fn seal,
-    hk_reloc_free_fn free_page, void *seam_ctx,
-    hk_reloc_plan_t *out_plan);
-
-// Shared description for every HookKit-built relocation continuation.
-void hk_reloc_describe_continuation(const hk_reloc_plan_t *plan,
-                                    hk_continuation_info_t *out_info);
-
-// Records the trampoline/static-continuation artifact for a built plan.
-// `mechanism_id` may be NULL for the native adapters.
-void hk_reloc_record_continuation(hk_artifact_sink_t *sink,
-                                  const hk_reloc_plan_t *plan,
-                                  const char *mechanism_id,
-                                  bool fully_inspected);
-
-// True while the entry still holds what prepare read. Mutates nothing.
 bool hk_reloc_revalidate(const hk_reloc_plan_t *plan);
 
-// Phase 2. Revalidates the entry against what prepare read, then patches it.
-// Records HK_ARTIFACT_TARGET_TEXT_PATCH plus the continuation artifact
-// (trampoline or static continuation, depending on the mapping). `sink` may
-// be NULL.
-// Only when the write is proven NONE is the trampoline RECLAIMED via `free_page`
-// rather than left behind: nothing branches to it, so nothing can be executing
-// in it, and keeping it would be a leaked executable page for a hook that
-// never happened. Nothing is recorded either -- MUTATION_NONE with no
-// artifacts is the honest report when nothing persists. `free_page` may be
-// NULL, in which case the page is kept and an artifact IS recorded, so it
-// stays accounted for even though it cannot be reclaimed.
 hk_mutation_state_t hk_reloc_commit(hk_reloc_plan_t *plan,
-                                    hk_reloc_write_fn write, void *write_ctx,
-                                    hk_reloc_free_fn free_page, void *seam_ctx,
+                                    hk_engine_write_fn write, void *write_ctx,
                                     hk_artifact_sink_t *sink);
 
-#ifdef __cplusplus
-}
-#endif
+typedef struct {
+    hk_reloc_pages_t pages;
+    hk_engine_write_fn write;
+    void *write_ctx;
+    const hk_image_catalog_t *catalog;  // optional; enforces expected_image/_uuid
+} hk_reloc_engine_ctx_t;
+
+// Backing may come from the static pool or from new executable memory.
+#define HK_RELOC_DYNAMIC_EFFECTS \
+    (HK_EFFECT_STATIC_CONTINUATION_USE | HK_EFFECT_EXECUTABLE_ALLOCATION)
+
+extern const hk_engine_vtable_t hk_reloc_inline_engine;
+
+// The same engine for requests that forbid new executable memory. Its context's
+// `alloc` must only ever hand out memory that was executable at load, since
+// that is what these capabilities promise.
+extern const hk_engine_vtable_t hk_static_inline_engine;
 
 #endif // HK_ENGINES_RELOC_INLINE_H

@@ -1,4 +1,4 @@
-# HookKit 3.0 — Implementation Status
+# HookKit 3.0 Implementation Status
 
 HookKit 3 ships the native `hk_*` runtime API and a reduced Objective-C
 compatibility facade. `HKSubstitutor` remains exported with exactly the

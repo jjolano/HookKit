@@ -5,11 +5,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 GUM_DIR="$ROOT/vendor/gum"
 LOCK="$GUM_DIR/gum.lock"
+. "$ROOT/tools/release/tools.sh"
 
 die() { echo "error: $*" >&2; exit 1; }
 
-[[ $# -eq 0 || ( $# -eq 1 && $1 == --check ) ]] ||
-    die "usage: $0 [--check]"
+[[ $# -eq 0 ]] || die "usage: $0"
 [[ -r "$LOCK" ]] || die "missing $LOCK"
 # shellcheck disable=SC1090
 . "$LOCK"
@@ -29,30 +29,28 @@ done
 [[ "$GUM_ARM64E_URL" == "https://github.com/frida/frida/releases/download/$GUM_VERSION/frida-gum-devkit-$GUM_VERSION-ios-arm64e.tar.xz" ]] ||
     die "unexpected arm64e URL in $LOCK"
 
-if [[ ${1:-} == --check ]]; then
-    exit 0
-fi
-
-STAMP="$GUM_DIR/.devkit-$GUM_VERSION"
-STAMP_CONTENTS="$GUM_VERSION $GUM_ARM64_SHA256 $GUM_ARM64E_SHA256"
-# A CI cache hit restores these files without re-running the download path,
-# so the stamp alone proves nothing about their contents. The download hashes
-# below cover the original tarballs, which are gone by now -- so record hashes
-# of the extracted artifacts at fetch time (in the stamp file itself) and
-# re-verify them on every stamp hit. That makes a poisoned cache fail here
-# instead of linking a foreign libfrida-gum.a into the shipped HKGum.dylib.
-STAMP_ARTIFACTS="$GUM_DIR/.devkit-$GUM_VERSION.artifacts"
-if [[ -f "$GUM_DIR/frida-gum.h" && -f "$GUM_DIR/libfrida-gum.a" &&
-      -f "$STAMP" && $(<"$STAMP") == "$STAMP_CONTENTS" &&
-      -f "$STAMP_ARTIFACTS" ]]; then
+sha256() {
     if command -v shasum >/dev/null; then
-        _sha() { shasum -a 256 "$1" | awk '{print $1}'; }
+        shasum -a 256 "$1" | awk '{print $1}'
     elif command -v sha256sum >/dev/null; then
-        _sha() { sha256sum "$1" | awk '{print $1}'; }
+        sha256sum "$1" | awk '{print $1}'
     else
         die "shasum or sha256sum is required"
     fi
-    if [[ "$(_sha "$GUM_DIR/frida-gum.h") $(_sha "$GUM_DIR/libfrida-gum.a")" == "$(<"$STAMP_ARTIFACTS")" ]]; then
+}
+
+command -v shasum >/dev/null || command -v sha256sum >/dev/null ||
+    die "shasum or sha256sum is required"
+
+# The stamp records the download hashes and the hashes of the extracted
+# artifacts, so a restored CI cache is verified before use.
+STAMP="$GUM_DIR/.devkit-$GUM_VERSION"
+STAMP_CONTENTS="$GUM_VERSION $GUM_ARM64_SHA256 $GUM_ARM64E_SHA256"
+artifact_hashes() {
+    printf '%s %s' "$(sha256 "$GUM_DIR/frida-gum.h")" "$(sha256 "$GUM_DIR/libfrida-gum.a")"
+}
+if [[ -f "$GUM_DIR/frida-gum.h" && -f "$GUM_DIR/libfrida-gum.a" && -f "$STAMP" ]]; then
+    if [[ "$(<"$STAMP")" == "$STAMP_CONTENTS $(artifact_hashes)" ]]; then
         exit 0
     fi
     echo "note: cached Gum artifacts fail verification; re-fetching" >&2
@@ -60,30 +58,8 @@ fi
 
 command -v curl >/dev/null || die "curl is required to fetch Frida Gum"
 command -v tar >/dev/null || die "tar with xz support is required"
-command -v shasum >/dev/null || command -v sha256sum >/dev/null ||
-    die "shasum or sha256sum is required"
 
-find_lipo() {
-    local candidate dir
-    candidate=$(command -v lipo 2>/dev/null || true)
-    [ -n "$candidate" ] && [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return; }
-    for dir in "${THEOS:-/nonexistent}"/toolchain/*/bin \
-               "${THEOS:-/nonexistent}"/toolchain/*/*/bin \
-               "${THEOS:-/nonexistent}"/toolchain/*/*/*/bin; do
-        [ -x "$dir/lipo" ] && { printf '%s\n' "$dir/lipo"; return; }
-    done
-    return 1
-}
-
-LIPO=$(find_lipo) || die "Xcode's or Theos's lipo is required"
-
-sha256() {
-    if command -v shasum >/dev/null; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        sha256sum "$1" | awk '{print $1}'
-    fi
-}
+LIPO=$(find_tool 'path theos' lipo) || die "Xcode's or Theos's lipo is required"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/hookkit-gum.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -121,8 +97,5 @@ cmp -s "$ARM64_HEADER" "$ARM64E_HEADER" ||
 cp "$ARM64_HEADER" "$GUM_DIR/frida-gum.h.tmp"
 mv "$GUM_DIR/frida-gum.h.tmp" "$GUM_DIR/frida-gum.h"
 mv "$TMP/libfrida-gum.a" "$GUM_DIR/libfrida-gum.a"
-printf '%s\n' "$STAMP_CONTENTS" > "$STAMP.tmp"
+printf '%s\n' "$STAMP_CONTENTS $(artifact_hashes)" > "$STAMP.tmp"
 mv "$STAMP.tmp" "$STAMP"
-# Hashes of the extracted artifacts, for the stamp-hit verification above.
-printf '%s\n' "$(sha256 "$GUM_DIR/frida-gum.h") $(sha256 "$GUM_DIR/libfrida-gum.a")" > "$STAMP_ARTIFACTS.tmp"
-mv "$STAMP_ARTIFACTS.tmp" "$STAMP_ARTIFACTS"
