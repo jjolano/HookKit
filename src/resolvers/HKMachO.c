@@ -155,6 +155,10 @@ static hk_macho_status_t walk_load_commands(const uint8_t *base,
     const bool is_64_bit = header->magic == HK_MH_MAGIC_64;
     const uint32_t alignment = is_64_bit ? 8u : 4u;
     size_t offset = is_64_bit ? HK_MACHO_HEADER_64_SIZE : HK_MACHO_HEADER_32_SIZE;
+    // Only a 32-bit size_t can wrap here, and then the checks below pass.
+    if (header->sizeofcmds > SIZE_MAX - offset) {
+        return HK_MACHO_MALFORMED;
+    }
     const size_t end = offset + header->sizeofcmds;
 
     for (uint32_t i = 0; i < header->ncmds; i++) {
