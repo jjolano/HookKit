@@ -116,28 +116,27 @@ make -j1 device-objc-smoke device-static-smoke device-smoke \
 
 ## Last device run
 
-2026-09-07, iPhone 7 (iPhone9,3), iOS 15.8.3, rootless, arm64, before the sources
-were reorganized into `src/platform` and one file per engine. **It has not been
-repeated since.**
+2026-12-25, iPhone 7 (iPhone9,3), iOS 15.8.3, rootless, arm64. Commit `80a661d`,
+with the `rootless` framework that `make install-theos` staged. Every test ran five
+times, each in a new process, and all 160 processes passed.
 
-| Coverage | Linkage | Result |
-| --- | --- | --- |
-| Native lifetime and writer checks | Source-linked | 10 modes x 5 passed |
-| This probe, including `prepare-refusal` | Packaged framework | 5 modes x 5 passed |
-| Dobby, Gum and ElleKit | Packaged framework | 5 passed each |
-| ElleKit with the trampoline pool used up | Packaged framework | 5 passed |
-| Rebind writer smoke | Source-linked | 5 passed |
-| Rebind adapter smoke | Packaged framework | 5 passed |
-| Swift synthetic, real and facade | Packaged framework | 5 passed each |
-| 2.x facade | Packaged framework | 5 passed |
-| 2.x bridge with injected failures | Source-linked | 5 passed |
+| Coverage | Linkage |
+| --- | --- |
+| Image catalog; import rebinding | Source-linked |
+| Trampoline lifetime, pool use and simulated failures, 10 modes | Source-linked |
+| 2.x bridge with injected failures | Source-linked |
+| This probe, 5 modes including `prepare-refusal` | Packaged framework |
+| Plan lifecycle, Objective-C, symbol lookup, rebind adapter | Packaged framework |
+| Swift: synthetic metadata; a real class by index and by name | Packaged framework |
+| Dobby, Gum and ElleKit, also with the trampoline pool used up | Packaged framework |
+| 2.x facade, Shadow 3.7.6 profile, 1.x ABI, 16 hooks at once | Packaged framework |
+| The provider libraries by themselves | Neither |
 
 There were 101 images. The executable regions went from 17 to 20 for an inline hook
 and stayed at 17 for memory and Objective-C ones.
 
-Framework SHA-256, for all but the facade and bridge rows:
-`e427d29b06a1ed087decd8525fb39ac6a37b4623933eb0843e88909b6d86bd6a`; for those two
-`b5dfbed00b64c1d9897efd584f3f78633aebdc85829762ef3bde6a5b64781d17`.
+Framework SHA-256:
+`112e3c9fea8d359b70b7f39813ebdb722eda6697f1a70a122202a972f2824874`.
 
 Never run on a device: arm64e, armv7 and armv7s, a kernel that refuses or fails a
 write halfway, and hooking a function while another thread executes it.
